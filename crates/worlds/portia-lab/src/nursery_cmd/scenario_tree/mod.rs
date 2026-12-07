@@ -63,7 +63,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
 use portia_core::CartridgeRequestSpec;
 use portia_nursery::procedural_sql::{
-    EvalDifficultyTier, InteractionChannel, NurseryAct, NurseryDialect, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
+    EntityNameStyle, EvalDifficultyTier, InteractionChannel, NurseryAct, NurseryDialect, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
     SubagentBriefStyle, XHardFlavor,
 };
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,7 @@ pub struct ProceduralTreeRunConfig {
     pub self_check: bool,
     pub structural_only: bool,
     pub blind_schema: bool,
+    pub entity_names: EntityNameStyle,
     pub rewriter: Option<SharedRewriteTransport>,
     pub luna_concurrency: usize,
     pub run_coroner: bool,
@@ -191,6 +192,7 @@ impl Default for ProceduralTreeRunConfig {
             self_check: false,
             structural_only: false,
             blind_schema: false,
+            entity_names: EntityNameStyle::RealisticCorporate,
             rewriter: None,
             luna_concurrency: 8,
             run_coroner: false,
@@ -615,6 +617,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub scale_band: Option<BiasedScaleBand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_filter: Option<NurseryActFilter>,
+    #[serde(default, skip_serializing_if = "EntityNameStyle::is_realistic")]
+    pub entity_names: EntityNameStyle,
     pub seed: u64,
     pub jobs: usize,
     /// Requested generation limit, including when the source is a fixed portfolio.

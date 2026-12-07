@@ -17,10 +17,10 @@ pub use calibration::DEFAULT_CALIBRATION_WORLD_COUNT;
 pub use portfolio::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
-    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
-    calibration_corpus_for_channel,
-    BranchTreeConfig,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+    build_three_act_eval_portfolio, build_three_act_eval_portfolio_for_channel,
+    build_transfer_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    calibration_corpus_for_channel, BranchTreeConfig,
 };
 
 use serde::{Deserialize, Serialize};
@@ -449,11 +449,11 @@ fn direct_tree_deserialization_never_bypasses_topology_validation() {
 #[cfg(test)]
 fn loaded_operational_tree() -> ScenarioBranchTree {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
-    let state = CausalWorldState {
-        disturbances: Default::default(),
-        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
-        operational_rows: 25.try_into().unwrap(),
-    };
+    let state = CausalWorldState::new(
+        DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted },
+        25.try_into().unwrap(),
+        Default::default(),
+    );
     let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
     serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap()
@@ -583,11 +583,11 @@ fn loaded_operational_named_rooms_regenerate_selected_blind_lineages() {
 fn loaded_operational_ipc_twin_restores_the_recorded_clarification_language() {
     use crate::procedural_sql::prompts::{apply_operational_prompt_overlay, OperationalPromptFlavor};
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
-    let state = CausalWorldState {
-        disturbances: Default::default(),
-        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
-        operational_rows: 25.try_into().unwrap(),
-    };
+    let state = CausalWorldState::new(
+        DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
+        25.try_into().unwrap(),
+        Default::default(),
+    );
     let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
     let mut source = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
     apply_operational_prompt_overlay(

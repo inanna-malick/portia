@@ -382,15 +382,20 @@ fn multi_operand_physical_projection_qwen_masks() {
                 "SELECT * FROM (SELECT t1.a FROM t1);",
                 true, tier == AnalyticalWithCteAndAliases,
             ),
+            // Six relations exceed MAX_SCOPED_QUALIFIER_RELATIONS (4), so analytical
+            // derived/CTE projections defer frame membership to bind_sql_for_dialect
+            // (matching `missing` below); the 4-relation scoped check below asserts mask rejection.
             (
                 "derived_missing",
                 "SELECT * FROM (SELECT t3.a FROM t1);",
-                false,false,
+                false,
+                tier == AnalyticalWithCteAndAliases,
             ),
             (
                 "cte_missing",
                 "WITH operands AS (SELECT t1.a AS x,t3.b AS y FROM t1 JOIN t2 ON t1.id=t2.id) SELECT SUM(x*y) FROM operands;",
-                false,false,
+                false,
+                tier == AnalyticalWithCteAndAliases,
             ),
             (
                 "cte_unnamed_aggregate",
@@ -467,6 +472,32 @@ fn multi_operand_physical_projection_qwen_masks() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+    let limits = lark_bpe_proptest::worker_parser_limits();
+    let scoped = specialize_portable_lark_for_schemas_with_tier(
+        &schemas[..4],
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        AnalyticalWithCteAndAliases,
+    );
+    let scoped_verifier = GrammarVerifier::with_limits(
+        tokenizer,
+        GrammarUnderTest::Lark(extract_lark(scoped)),
+        limits.clone(),
+    )
+    .unwrap();
+    for rejected in [
+        "SELECT * FROM (SELECT t3.a FROM t1);",
+        "WITH operands AS (SELECT t1.a AS x,t3.b AS y FROM t1 JOIN t2 ON t1.id=t2.id) SELECT SUM(x*y) FROM operands;",
+        "SELECT SUM(t1.a*t3.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
+    ] {
+        let trace = scoped_verifier
+            .verify_str_with_item_ceiling(rejected, limits.step_max_items)
+            .unwrap();
+        assert!(!trace.is_accepted(), "4-table scoped mask accepted {rejected}: {trace:?}");
+    }
 }
 
 #[test]

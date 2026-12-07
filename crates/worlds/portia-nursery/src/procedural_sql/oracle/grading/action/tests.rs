@@ -7,14 +7,14 @@ fn tree() -> ScenarioBranchTree {
     let world = ProceduralSqlWorld::from_causal(
         WorldPartition::CalibrationTrain,
         77,
-        CausalWorldState {
-            projection: DbProjectionOp::Rollup {
+        CausalWorldState::new(
+            DbProjectionOp::Rollup {
                 retry_fanout: false,
                 period_closed: false,
             },
-            operational_rows: 24.try_into().unwrap(),
-            disturbances: Default::default(),
-        },
+            24.try_into().unwrap(),
+            Default::default(),
+        ),
     );
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
 }

@@ -127,10 +127,28 @@ fn run_report_diagnosis(
         effective_bank.and_then(|b| b.content_identity().ok()).map(|id| id.bank_content_sha256)
     });
 
+    let effective_entity_names = if !report.entity_names.is_realistic() {
+        ensure!(
+            config.entity_names.is_realistic() || config.entity_names == report.entity_names,
+            "requested entity_names {:?} differs from report entity_names {:?}",
+            config.entity_names,
+            report.entity_names,
+        );
+        report.entity_names
+    } else {
+        config.entity_names
+    };
+    let effective_act_filter = config.act_filter.or(report.act_filter);
     let mut reconstructed_trees = BTreeMap::new();
     if effective_bank.is_none() {
-        if let Some(act_filter) = config.act_filter {
-            for tree in build_act_trees_for_filter_and_channel(report.channel, act_filter, report.seed, config.blind_schema) {
+        if let Some(act_filter) = effective_act_filter {
+            for tree in build_act_trees_for_filter_and_channel(
+                report.channel,
+                act_filter,
+                report.seed,
+                config.blind_schema,
+                effective_entity_names,
+            ) {
                 reconstructed_trees.insert(tree.episode_index, tree);
             }
         } else {
@@ -138,13 +156,14 @@ fn run_report_diagnosis(
                 let tree = BranchTreeConfig {
                     partition: WorldPartition::HeldOutEval,
                     channel: report.channel,
-                    scale_band: config.scale_band,
+                    scale_band: config.scale_band.or(report.scale_band),
                     episode_index: ep.episode_index,
                     seed: report.seed,
                     branch_factor: config.branch_factor,
                     max_depth: config.max_depth,
                     max_total_nodes: config.max_total_nodes,
                     blind_schema: config.blind_schema,
+                    entity_names: effective_entity_names,
                 }
                 .materialize();
                 reconstructed_trees.insert(ep.episode_index, tree);
@@ -158,6 +177,7 @@ fn run_report_diagnosis(
     let mut cfg = config.clone();
     cfg.channel = report.channel;
     cfg.seed = report.seed;
+    cfg.entity_names = effective_entity_names;
     cfg.decode_policy_override = Some(report.decode_policy.unwrap_or_else(|| config.decode_policy()));
     let max_turns = report.max_turns.unwrap_or(config.max_turns);
     let grading_mode = rubric::GradingMode::sweep(false, cfg.structural_only);

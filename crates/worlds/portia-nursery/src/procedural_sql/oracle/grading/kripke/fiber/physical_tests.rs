@@ -12,11 +12,7 @@ fn tree(projection: DbProjectionOp) -> ScenarioBranchTree {
     let world = ProceduralSqlWorld::try_from_causal(
         WorldPartition::HeldOutEval,
         72,
-        CausalWorldState {
-            projection,
-            disturbances: Default::default(),
-            operational_rows: 160u16.try_into().unwrap(),
-        },
+        CausalWorldState::new(projection, 160u16.try_into().unwrap(), Default::default()),
     )
     .unwrap();
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
@@ -767,13 +763,13 @@ fn scoped_missing_posting_warrants_write_but_where_zero_does_not() {
     let world = ProceduralSqlWorld::try_from_causal(
         WorldPartition::CalibrationTrain,
         713,
-        CausalWorldState {
-            projection: DbProjectionOp::Receiving {
+        CausalWorldState::new(
+            DbProjectionOp::Receiving {
                 evidence: ReceiptEvidence::LinkedMissing,
             },
-            disturbances: Default::default(),
-            operational_rows: 150.try_into().unwrap(),
-        },
+            150.try_into().unwrap(),
+            Default::default(),
+        ),
     )
     .unwrap();
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();

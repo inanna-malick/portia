@@ -235,13 +235,13 @@ mod tests {
     }
 
     fn check_receipt(seed: u64) -> Result<()> {
-        let state = CausalWorldState {
-            projection: DbProjectionOp::Receiving {
+        let state = CausalWorldState::new(
+            DbProjectionOp::Receiving {
                 evidence: ReceiptEvidence::LinkedMissing,
             },
-            operational_rows: 150u16.try_into()?,
-            disturbances: Default::default(),
-        };
+            150u16.try_into()?,
+            Default::default(),
+        );
         let world =
             ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;

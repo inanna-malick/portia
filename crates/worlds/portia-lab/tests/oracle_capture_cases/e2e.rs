@@ -47,7 +47,14 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         ..OracleCaptureHarvestConfig::default()
     };
     let source_trees = build_calibration_scenario_bank_for_channel(
-        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None, cfg.luna_concurrency, cfg.blind_schema,
+        cfg.channel,
+        cfg.scale_band,
+        cfg.episodes,
+        cfg.seed,
+        None,
+        cfg.luna_concurrency,
+        cfg.blind_schema,
+        cfg.entity_names,
     ).expect("authored calibration trees for the reference worker").trees;
     let worker_dir = temp_dir.path().join("mock_w");
     let cmd = write_procedural_oracle_worker_for_trees(&worker_dir, &ckpt_dir, &source_trees);

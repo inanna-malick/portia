@@ -480,7 +480,6 @@ fn schema_ident_terminal<'a>(
 
 /// A path through the batch remembers the physical identities of its previous
 /// targets. With four targets only three indices need to cross a separator.
-#[allow(dead_code)]
 pub(in crate::grammar_trie) fn compile_describe_batch<'a>(
     idents: impl IntoIterator<Item = &'a str>,
     dialect: SqlDialectKind,
@@ -567,14 +566,15 @@ fn specialize_portable_lark_for_schemas(
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
 ) -> portia_core::GrammarCartridgeSpec {
-    specialize_portable_lark_for_schemas_with_tier(
+    super::dml_builder::assemble_specialized_portable_lark(
         schemas,
         start_rule,
         empty_fallback_mode,
         dialect,
-        executed_epoch_reads,
-        required_unread_tables,
+        &super::EpochReadScope::new(executed_epoch_reads, dialect, required_unread_tables.cloned()),
+        &[],
         super::ReadGrammarTier::AnalyticalWithCteAndAliases,
+        true,
     )
 }
 
@@ -590,7 +590,14 @@ pub fn specialize_portable_lark_for_schemas_with_tier(
     tier: super::ReadGrammarTier,
 ) -> portia_core::GrammarCartridgeSpec {
     super::dml_builder::assemble_specialized_portable_lark(
-        schemas, start_rule, mode, dialect, &super::EpochReadScope::new(executed_epoch_reads, dialect, required_unread_tables.cloned()), &[], tier,
+        schemas,
+        start_rule,
+        mode,
+        dialect,
+        &super::EpochReadScope::new(executed_epoch_reads, dialect, required_unread_tables.cloned()),
+        &[],
+        tier,
+        schemas.is_empty(),
     )
 }
 

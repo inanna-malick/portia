@@ -29,6 +29,5 @@ pub use keywords_and_idents::{
     specialize_portable_lark_for_schemas_with_tier,
     PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS, SQLITE_RESERVED_KEYWORDS,
 };
-#[allow(unused_imports)]
 pub(in crate::grammar_trie) use keywords_and_idents::compile_describe_batch;
 pub(in crate::grammar_trie) use keywords_and_idents::compile_open_describe_batch;

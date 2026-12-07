@@ -477,6 +477,126 @@ class RelationalBridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit_relational_bridge(no_attn_model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, v_forb_basis=v_forb)
 
+    def test_mixed_device_model_and_inputs_pin_to_fit_keys_device(self) -> None:
+        sim_cuda = torch.device("cuda", 0)
+
+        class _SimDevTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, data: torch.Tensor, sim_dev: torch.device) -> "_SimDevTensor":
+                inst = torch.Tensor._make_subclass(cls, data.as_subclass(torch.Tensor).detach().clone(), False)
+                inst._sim_dev = sim_dev
+                return inst
+
+            @property
+            def device(self) -> torch.device:  # type: ignore[override]
+                return self._sim_dev
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else dict(kwargs)
+                if func in (torch.Tensor.to, torch.Tensor.float, torch.Tensor.double):
+                    self_t = args[0]
+                    raw = self_t.as_subclass(torch.Tensor)
+                    dev = kwargs.get("device")
+                    dtype = torch.float32 if func is torch.Tensor.float else (
+                        torch.float64 if func is torch.Tensor.double else kwargs.get("dtype")
+                    )
+                    for a in args[1:]:
+                        if isinstance(a, (str, torch.device)):
+                            dev = a
+                        elif isinstance(a, torch.dtype):
+                            dtype = a
+                        elif isinstance(a, torch.Tensor):
+                            dev, dtype = a.device, a.dtype
+                    t_dev = getattr(self_t, "_sim_dev", raw.device) if dev is None else torch.device(dev)
+                    out = raw.to(dtype=dtype) if dtype is not None else raw.clone()
+                    return out if t_dev.type == "cpu" else cls(out, t_dev)
+
+                devs = set()
+                def _unwrap(x):
+                    if isinstance(x, torch.Tensor):
+                        devs.add(x.device)
+                        return x.as_subclass(torch.Tensor)
+                    if isinstance(x, (list, tuple)):
+                        return type(x)(_unwrap(v) for v in x)
+                    return x
+
+                u_args = tuple(_unwrap(a) for a in args)
+                u_kwargs = {k: _unwrap(v) for k, v in kwargs.items()}
+                if len(devs) > 1:
+                    raise RuntimeError(f"Expected all tensors to be on the same device, got {devs}")
+                res = func(*u_args, **u_kwargs)
+                only_dev = next(iter(devs), torch.device("cpu"))
+                if only_dev.type != "cpu" and isinstance(res, torch.Tensor):
+                    return cls(res, only_dev)
+                return res
+
+        def _wrap_module_params(mod: nn.Module, dev: torch.device) -> None:
+            for sub in mod.modules():
+                for name, p in list(sub._parameters.items()):
+                    if p is not None:
+                        sub._parameters[name] = _SimDevTensor(p, dev)  # type: ignore[assignment]
+
+        # 1. Full model (`wq..wo`, biases, RMSNorms), `v_forb_basis`, OFF rows, and `guard_pairs` on `cuda:0`
+        #    while `fit` rows sit on `cpu` (`submerged_qwen.py` topology).
+        model_ref, pairs, X_ddl_off, X_qry_off, X_bg, v_forb = _build_mini_model_and_fixture(interleaved_q_gate=True)
+        sa_ref = model_ref.model.layers[GQA_LAYER].self_attn
+        sa_ref.q_proj.bias = nn.Parameter(torch.zeros(sa_ref.q_proj.weight.shape[0]))
+        sa_ref.k_proj.bias = nn.Parameter(torch.zeros(sa_ref.k_proj.weight.shape[0]))
+        fit_rows = pairs
+        guard_rows = [
+            replace(p, ddl_residual=p.ddl_residual * 1.25, query_residual=p.query_residual * 1.25, decoy_residuals=p.decoy_residuals * 1.25)
+            for p in pairs
+        ]
+        expected = fit_relational_bridge(
+            model_ref, GQA_LAYER, fit_rows, X_ddl_off, X_qry_off, X_bg,
+            v_forb_basis=v_forb, rank_r=3, guard_pairs=guard_rows,
+        )
+
+        model_cuda, *_ = _build_mini_model_and_fixture(interleaved_q_gate=True)
+        sa_cuda = model_cuda.model.layers[GQA_LAYER].self_attn
+        sa_cuda.q_proj.bias = nn.Parameter(torch.zeros(sa_cuda.q_proj.weight.shape[0]))
+        sa_cuda.k_proj.bias = nn.Parameter(torch.zeros(sa_cuda.k_proj.weight.shape[0]))
+        _wrap_module_params(model_cuda, sim_cuda)
+        guard_cuda = [
+            RelationalMatchPair(*(
+                _SimDevTensor(getattr(p, k), sim_cuda)
+                for k in ("x_ddl_pos", "x_qry_pos", "x_ddl_decoys", "ddl_residual", "query_residual", "decoy_residuals")
+            ))
+            for p in guard_rows
+        ]
+        got_full = fit_relational_bridge(
+            model_cuda, GQA_LAYER, fit_rows,
+            _SimDevTensor(X_ddl_off, sim_cuda),
+            _SimDevTensor(X_qry_off, sim_cuda),
+            _SimDevTensor(X_bg, sim_cuda),
+            v_forb_basis=_SimDevTensor(v_forb, sim_cuda),
+            rank_r=3,
+            guard_pairs=guard_cuda,
+        )
+        for side in ("key", "query"):
+            for term in ("gate", "up", "down"):
+                t_got = getattr(getattr(got_full, side), term)
+                self.assertEqual(t_got.device, torch.device("cpu"))
+                torch.testing.assert_close(t_got, getattr(getattr(expected, side), term), rtol=0, atol=0)
+        self.assertEqual(got_full.guard_margins, expected.guard_margins)
+
+        # 2. Sharded `embed_tokens` + `nn.LayerNorm` norms on `cuda:0` while `wv`/`wo` and `fit` rows sit on `cpu`.
+        model_ln, *_ = _build_mini_model_and_fixture(interleaved_q_gate=False, seed=20261130)
+        l_gqa = model_ln.model.layers[GQA_LAYER]
+        l_gqa.input_layernorm = nn.LayerNorm(D_MODEL)
+        l_gqa.self_attn.q_norm = nn.LayerNorm(HEAD_DIM)
+        l_gqa.self_attn.k_norm = nn.LayerNorm(HEAD_DIM)
+        expected_ln = fit_relational_bridge(model_ln, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, rank_r=2)
+        _wrap_module_params(model_ln.model.embed_tokens, sim_cuda)
+        _wrap_module_params(l_gqa.input_layernorm, sim_cuda)
+        _wrap_module_params(l_gqa.self_attn.q_norm, sim_cuda)
+        _wrap_module_params(l_gqa.self_attn.k_norm, sim_cuda)
+        got_ln = fit_relational_bridge(model_ln, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, rank_r=2)
+        for side in ("key", "query"):
+            for term in ("gate", "up", "down"):
+                torch.testing.assert_close(getattr(getattr(got_ln, side), term), getattr(getattr(expected_ln, side), term))
+
 
 if __name__ == "__main__":
     unittest.main()

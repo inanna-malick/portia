@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use portia_sql::{schema::TableSchema, SqlxMultiDbBackend};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
-use super::{causal, CausalWorldState, DbProjectionOp};
+use super::{causal, CausalWorldState, DbProjectionOp, EntityNameStyle};
 use crate::procedural_sql::{query_sqlite_relation, WorldIdentifierInventory, WorldPartition};
 
 /// Sampling role recorded in the bank along with the concrete SQLite world.
@@ -140,10 +140,31 @@ impl OperationalSqlWorld {
         }
     }
 
-    pub(crate) fn public_label(&self, old_prefix: &str, separator: char, generate: impl FnOnce(u64) -> String) -> String {
-        match self.public_labels {
-            PublicLabelScheme::DecimalSeed => format!("{old_prefix}{separator}{}", self.seed),
-            PublicLabelScheme::BusinessNamesV1 | PublicLabelScheme::FreightJournalV2 => generate(crate::procedural_sql::lexicon::mix64(self.seed, 0x4e41_4d45)),
+    pub(crate) fn public_label(
+        &self,
+        old_prefix: &str,
+        separator: char,
+        anodyne_stem: &str,
+        key_rot: u32,
+        generate: impl FnOnce(u64) -> String,
+    ) -> String {
+        let key = crate::procedural_sql::lexicon::mix64(self.seed, 0x4e41_4d45).rotate_left(key_rot);
+        match (self.public_labels, self.state.entity_names) {
+            (PublicLabelScheme::DecimalSeed, _) => format!("{old_prefix}{separator}{}", self.seed),
+            (_, EntityNameStyle::AnodyneFixture) => {
+                const CONSONANTS: &[u8; 20] = b"bcdfghjklmnpqrstvwxz";
+                let mut tag = String::with_capacity(4);
+                let mut rem = key;
+                for _ in 0..4 {
+                    tag.push(CONSONANTS[(rem % 20) as usize] as char);
+                    rem /= 20;
+                }
+                format!("{anodyne_stem}_{tag}")
+            }
+            (
+                PublicLabelScheme::BusinessNamesV1 | PublicLabelScheme::FreightJournalV2,
+                EntityNameStyle::RealisticCorporate,
+            ) => generate(key),
         }
     }
 
@@ -339,7 +360,10 @@ impl ProceduralSqlWorld {
         ensure!((operational.purpose == OperationalWorldPurpose::Transfer) == operational.transfer_dataset().is_some(),
             "external source projections are reserved for sealed transfer evaluation");
         if let Some(dataset) = operational.transfer_dataset() {
-            ensure!(operational.state.disturbances.is_empty(), "external source schemas and records must remain exact");
+            ensure!(
+                operational.state.disturbances.is_empty() && operational.state.entity_names.is_realistic(),
+                "external source schemas and records must remain exact"
+            );
             ensure!(operational.seed == dataset.seed() && operational.state.operational_rows.get() == dataset.rows(),
                 "external dataset identity and anchor cardinality are fixed");
             dataset.verify()?;

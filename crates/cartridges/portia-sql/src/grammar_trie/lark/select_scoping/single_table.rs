@@ -22,7 +22,6 @@ pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: 
         "having_expr",
         "agg_having_expr",
         "sc_ordering_term",
-        "agg_ordering_term",
         "ordering_term",
         wildcard_seen,
         OrderedEnd::OrderOrCompound,
@@ -147,7 +146,6 @@ pub(super) fn emit_single_table_select_rules(
                 &format!("{p}having_expr"),
                 &format!("{p}agg_having_expr"),
                 &format!("{p_sc}ordering_term"),
-                &format!("{p}agg_ordering_term"),
                 &format!("{p}ordering_term"),
                 rspec.unscoped_wildcard_seen,
                 ending,
@@ -234,14 +232,13 @@ pub(super) fn emit_single_table_select_rules(
             .collect();
 
         emit_bounded_comma_tail(out, "w5_osc", "sc_ordering_term", 4);
-        emit_bounded_comma_tail(out, "w5_oag", "agg_ordering_term", 4);
         emit_bounded_comma_tail(out, "w5_oan", "ordering_term", 4);
 
         let _ = writeln!(
         out,
         concat!(
             "w5_end_sc\t: ( K_ORDER K_BY sc_ordering_term w5_osc_1 )? limit_tail? | compound_tail\n",
-            "w5_end_agg\t: ( K_ORDER K_BY agg_ordering_term w5_oag_1 )? limit_tail? | compound_tail\n",
+            "w5_end_agg\t: limit_tail? | compound_tail\n",
             "w5_end_any\t: ( K_ORDER K_BY ordering_term w5_oan_1 )? limit_tail? | compound_tail\n",
             "w5_f_sc_ord\t: K_FROM ( ( {sc_t} ) w5_end_sc | ( {grp_t} ) w5_end_any )\n",
             "w5_f_agg_ord\t: K_FROM ( ( {agg_t} ) w5_end_agg | ( {grp_t} ) w5_end_any )\n",

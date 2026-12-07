@@ -160,6 +160,9 @@ fn step_single_op(
             let Some(obs) = probe_or_read(Mode::Probe, "SHOW TABLES;")? else { return Ok(()); };
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
+            for tbl in ShadowSqliteEpistemicModel::ALL_TABLES {
+                shadow.surfaced_tables.insert(TableName::from(tbl));
+            }
             shadow.task_probes_executed += 1;
         }
         DriverTestOp::ProbeTableAccounts => {

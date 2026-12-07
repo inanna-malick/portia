@@ -131,10 +131,18 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
             ["editing_payee", "invoice_holder", "billed_collective"],
             ["billing_addressee", "debtor_caption", "recipient_ref"],
         ),
-        name: super::organization(w, prefix, match w.partition {
-            WorldPartition::CalibrationTrain => &["Studio", "Animation", "Pictures", "Edit House"],
-            WorldPartition::HeldOutEval => &["Labs", "Research", "Systems", "Engineering"],
-        }),
+        name: super::organization(
+            w,
+            prefix,
+            match w.partition {
+                WorldPartition::CalibrationTrain => "fixture_studio",
+                WorldPartition::HeldOutEval => "fixture_workspace",
+            },
+            match w.partition {
+                WorldPartition::CalibrationTrain => &["Studio", "Animation", "Pictures", "Edit House"],
+                WorldPartition::HeldOutEval => &["Labs", "Research", "Systems", "Engineering"],
+            },
+        ),
         customer,
         endpoint,
         prod,

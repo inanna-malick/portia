@@ -107,7 +107,14 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
     write_synthetic_oracle_checkpoint_dir(&ckpt);
     let worker = tmp.path().join("worker");
     let seed = DEFAULT_ORACLE_CAPTURE_SEED;
-    let trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, seed, None);
+    let trees = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        seed,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     let cmd = write_procedural_oracle_worker_for_trees(&worker, &ckpt, &trees);
     let tree_id = trees[0].tree_id.clone();
     let cfg = OracleCaptureHarvestConfig {
@@ -224,7 +231,14 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
 
     let worker_dir = temp_dir.path().join("mock_w");
-    let trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    let trees = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        3,
+        DEFAULT_ORACLE_CAPTURE_SEED,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     let cmd = write_procedural_oracle_worker_for_trees(&worker_dir, &ckpt_dir, &trees);
 
     let resumed = temp_dir.path().join("resumed");

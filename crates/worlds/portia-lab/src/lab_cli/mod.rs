@@ -22,7 +22,8 @@ pub use self::trace_cli::{
     render_trace_subcommand, TraceCliError, TraceDataSources, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
 };
 use crate::nursery_cmd::{
-    build_calibration_scenario_bank_for_channel, build_eval_scenario_bank_for_channel,
+    build_calibration_scenario_bank_for_channel,
+    build_eval_scenario_bank_for_channel,
     init_playtest_session, load_scenario_bank_json, parse_nursery_act_filter,
     parse_nursery_scale_band, run_oracle_capture_harvest_configured,
     run_procedural_nursery_tree_sweep, save_verified_scenario_bank_json,
@@ -73,7 +74,7 @@ use portia_compiler::model_identity::{
 };
 use portia_core::domain::BiasedScaleBand;
 use portia_core::exo::{CartridgeRequestSpec, D1ExperimentArm, WorkerEndpointSpec};
-use portia_nursery::procedural_sql::{InteractionChannel, WorldPartition};
+use portia_nursery::procedural_sql::{EntityNameStyle, InteractionChannel, WorldPartition};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -196,6 +197,11 @@ pub enum LabCommands {
         /// Generate blind SQL user requests. Replaying named rooms as blind requires an explicit Luna/OpenAI rewriter.
         #[arg(long)]
         blind_schema: bool,
+        /// Entity/customer name lexical style for generated SQL worlds (`anodyne-fixture` or `realistic-corporate`).
+        #[arg(long, value_name = "anodyne-fixture|realistic-corporate", conflicts_with_all = [
+            "load_bank_json", "from_report_json", "shrink_failures_from", "diagnose_failures_from", "rebind_capture_from"
+        ])]
+        entity_names: Option<EntityNameStyle>,
         #[arg(long)]
         failures_jsonl: Option<PathBuf>,
         /// Export confirmed spec defects from scored SQL rooms, independent of agent failures.

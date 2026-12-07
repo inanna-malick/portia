@@ -956,7 +956,11 @@ mod tests {
     #[test]
     fn rejected_raw_response_is_retained_and_only_accepted_bytes_are_selectable() -> Result<()> {
         let channel = InteractionChannel::HumanColleague;
-        let mut trees = build_development_eval_portfolio_for_channel(channel, 321);
+        let mut trees = build_development_eval_portfolio_for_channel(
+            channel,
+            321,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        );
         trees.truncate(1);
         author_personas(&mut trees)?;
         let tree = &trees[0];
@@ -1065,7 +1069,14 @@ fn calibration_commissions_publish_and_reload_with_their_reference_language() ->
     let channel = InteractionChannel::HumanColleague;
     // The erased-contract child in the third sampled physical family was the first
     // default-seed publication failure. Exercise the real generator and native saver.
-    let tree = calibration_corpus_for_channel(channel, None, 5, DEFAULT_ORACLE_CAPTURE_SEED, None)
+    let tree = calibration_corpus_for_channel(
+        channel,
+        None,
+        5,
+        DEFAULT_ORACLE_CAPTURE_SEED,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )
         .into_iter().find(|t| matches!(t.world.causal_state().projection, DbProjectionOp::Billing { retained_history: false }))
         .context("missing the erased-contract calibration arm")?;
     let language = tree.nodes[0].language();

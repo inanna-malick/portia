@@ -9,11 +9,18 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
         InteractionChannel, ProceduralSqlWorld, WorldPartition,
     };
     let channel = InteractionChannel::HumanColleague;
-    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
-        projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
-        operational_rows: std::num::NonZeroU16::new(160).unwrap(),
-        disturbances: Default::default(),
-    });
+    let world = ProceduralSqlWorld::from_causal(
+        WorldPartition::HeldOutEval,
+        77,
+        CausalWorldState::new(
+            DbProjectionOp::Workspace {
+                open_invoice: false,
+                staging_failure: false,
+            },
+            std::num::NonZeroU16::new(160).unwrap(),
+            Default::default(),
+        ),
+    );
     let mut tree = try_operational_tree(world, channel, 0).unwrap();
     assert_eq!(tree.nodes.len(), 3);
     let mut sibling = tree.nodes[1].clone();

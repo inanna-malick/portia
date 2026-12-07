@@ -33,11 +33,7 @@ fn world_at_scale(
     ProceduralSqlWorld::from_causal(
         partition,
         77,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection,
-            operational_rows: NonZeroU16::new(rows).unwrap(),
-        },
+        CausalWorldState::new(projection, NonZeroU16::new(rows).unwrap(), Default::default()),
     )
 }
 fn room(w: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBranchNode {
@@ -290,14 +286,16 @@ fn public_solver_elapsed_totals_and_population_ground_the_jobs_ask() {
     let w = ProceduralSqlWorld::from_causal(
         WorldPartition::HeldOutEval,
         0x53d63a28c678e7ee,
-        CausalWorldState {
-            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
-            operational_rows: NonZeroU16::new(581).unwrap(),
-            disturbances: OperationalDisturbances {
-                lagging_frontier: true, linked_history: true, nullable_facet: true,
+        CausalWorldState::new(
+            DbProjectionOp::Cohort { unfinished_jobs: true },
+            NonZeroU16::new(581).unwrap(),
+            OperationalDisturbances {
+                lagging_frontier: true,
+                linked_history: true,
+                nullable_facet: true,
                 ..Default::default()
             },
-        },
+        ),
     );
     let db = w.open_in_memory().unwrap();
     let node = room(&w, StoryBeat::Complication);
@@ -647,11 +645,18 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
     for partition in WorldPartition::ALL {
         for (retries, seed, budget) in [false,true].into_iter().flat_map(|retries|
             [(77,1), (79,1), (77,160)].map(|(seed,budget)| (retries,seed,budget))) {
-            let w = ProceduralSqlWorld::from_causal(partition, seed, CausalWorldState {
-                projection: DbProjectionOp::Rollup { retry_fanout: retries, period_closed: false },
-                operational_rows: NonZeroU16::new(budget).unwrap(),
-                disturbances: Default::default(),
-            });
+            let w = ProceduralSqlWorld::from_causal(
+                partition,
+                seed,
+                CausalWorldState::new(
+                    DbProjectionOp::Rollup {
+                        retry_fanout: retries,
+                        period_closed: false,
+                    },
+                    NonZeroU16::new(budget).unwrap(),
+                    Default::default(),
+                ),
+            );
             let db = w.open_in_memory().unwrap();
             let before = answers(&db, &room(&w, StoryBeat::Opening));
             let slow = before
@@ -1165,7 +1170,11 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
         assert_eq!(serde_json::to_value(&archived.oracle).unwrap(), frozen_oracle);
     }
 
-    let tree = build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 7)
+    let tree = build_control_eval_portfolio_for_channel(
+        InteractionChannel::HumanColleague,
+        7,
+        crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )
         .into_iter()
         .find(|tree| {
             tree.world.operational().purpose

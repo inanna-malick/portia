@@ -3,9 +3,9 @@
 use anyhow::{bail, Result};
 use portia_core::{GrammarCartridgeSpec, Mode};
 
-use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
+use super::automaton::{CatalogDiscovery, DiscoveryPhase, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
-    assemble_specialized_portable_lark, compile_open_describe_batch,
+    assemble_specialized_portable_lark, compile_describe_batch, compile_open_describe_batch,
     ReadGrammarTier,
 };
 
@@ -62,14 +62,16 @@ impl EpistemicSqlGrammarCartridge<'_> {
         &self,
         scope: &crate::grammar_trie::EpochReadScope,
     ) -> GrammarCartridgeSpec {
+        let schemas = self.effective_schemas();
         assemble_specialized_portable_lark(
-            self.probed_schemas(),
+            &schemas,
             "start: select_stmt \";\\n</sql>\"",
             Mode::Read,
             self.dialect,
             scope,
             &[],
             ReadGrammarTier::AnalyticalWithCteAndAliases,
+            self.allow_open_relations(),
         )
     }
 }
@@ -97,11 +99,41 @@ pub fn compile_epistemic_span_grammar(
                         || cart.surfaced_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS
                 }
             };
-            let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
+            let allow_open = cart.allow_open_relations();
+            let omit_show_tables = cart.catalog.is_discovered()
+                && !paged
+                && cart.has_unprobed_catalog_tables()
+                && cart.phase.discovery != DiscoveryPhase::TaskStart;
+            let catalog_rule = (!omit_show_tables).then_some(if paged {
+                "catalog_page"
+            } else {
+                "(\"SHOW TABLES\" | \"show tables\")"
+            });
             let describe = "(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{1,4}/ probe_at_0";
-            let start_rhs = format!("({catalog_rule} | ({describe}))");
-            let term_suffix = compile_open_describe_batch(cart.dialect);
-            let page_rules = if paged { concat!(
+            let term_suffix = if allow_open {
+                Some(compile_open_describe_batch(cart.dialect))
+            } else {
+                let unprobed = cart.unprobed_tables();
+                if !unprobed.is_empty() {
+                    compile_describe_batch(unprobed.into_iter().map(String::as_str), cart.dialect)?
+                } else {
+                    compile_describe_batch(
+                        cart.surfaced_table_names
+                            .iter()
+                            .map(String::as_str)
+                            .chain(cart.probed_schemas().iter().map(|s| s.table_name.as_str())),
+                        cart.dialect,
+                    )?
+                }
+            };
+            let start_rhs = match (catalog_rule, &term_suffix) {
+                (Some(cat), Some(_)) => format!("({cat} | ({describe}))"),
+                (Some(cat), None) => cat.to_string(),
+                (None, Some(_)) => format!("({describe})"),
+                (None, None) => "(\"SHOW TABLES\" | \"show tables\")".to_string(),
+            };
+            let term_suffix = term_suffix.unwrap_or_default();
+            let page_rules = if catalog_rule == Some("catalog_page") { concat!(
                 "\ncatalog_page: (\"SHOW TABLES\" | \"show tables\") ((\" LIKE \" | \" like \") LIKE_PATTERN)? ((\" LIMIT \" | \" limit \") PAGE_LIMIT)? ((\" OFFSET \" | \" offset \") PAGE_OFFSET)?",
                 "\nLIKE_PATTERN: /'(?:[^'\\p{Cc}]|''){1,64}'/",
                 "\nPAGE_LIMIT: /[1-9]|[1-3][0-9]|40/",
@@ -132,19 +164,23 @@ pub fn compile_epistemic_span_grammar(
                         == super::automaton::PendingWriteObligation::UnresolvedRollback
                     {
                         "a blind pre-read write rolled back; inspect schema or read rows before retrying Mode::Write"
+                    } else if !cart.has_writable_target() {
+                        "all discovered writable base tables have unverified writes or are read-only views"
                     } else {
                         "the discovered catalog contains zero tables"
                     }
                 );
             }
+            let schemas = cart.effective_schemas();
             Ok(assemble_specialized_portable_lark(
-                cart.probed_schemas(),
+                &schemas,
                 "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
                 mode,
                 cart.dialect,
                 &crate::grammar_trie::EpochReadScope::default(),
                 cart.pending_write_targets,
                 ReadGrammarTier::AnalyticalWithCteAndAliases,
+                cart.allow_open_relations(),
             ))
         }
         Mode::Ask => {

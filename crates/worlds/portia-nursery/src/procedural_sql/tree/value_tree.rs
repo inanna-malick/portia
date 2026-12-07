@@ -1,7 +1,8 @@
 //! Fixed-anchor shrinkers shared by property tests and recorded SQL failure replay.
 use super::{operational::try_tree_with_training_language, ScenarioBranchNode, ScenarioBranchTree};
 use crate::procedural_sql::{
-    CausalWorldState, OperationalDisturbances, ProceduralSqlWorld, ShrinkCoordinate,
+    CausalWorldState, EntityNameStyle, OperationalDisturbances, ProceduralSqlWorld,
+    ShrinkCoordinate, SqlPromptLexemeScanner,
 };
 use proptest::{num::u16::BinarySearch, strategy::ValueTree};
 use std::{
@@ -33,21 +34,28 @@ pub struct CausalStateValueTree {
     previous: Option<CausalWorldState>,
     axis: usize,
     removable: OperationalDisturbances,
+    can_shrink_entity_names: bool,
+    shrank_entity_names: bool,
     rows: BinarySearch,
 }
 
 impl CausalStateValueTree {
     pub fn new(state: CausalWorldState, policy: RowShrinkPolicy) -> Self {
-        Self::with_removable(state, policy, state.disturbances)
+        let can_shrink_entity_names =
+            state.projection.uses_entity_names() && state.entity_names.is_realistic();
+        Self::with_removable(state, policy, state.disturbances, can_shrink_entity_names)
     }
 
     fn with_removable(
         state: CausalWorldState,
         policy: RowShrinkPolicy,
         removable: OperationalDisturbances,
+        can_shrink_entity_names: bool,
     ) -> Self {
         Self {
             removable,
+            can_shrink_entity_names,
+            shrank_entity_names: false,
             state,
             previous: None,
             axis: 0,
@@ -71,6 +79,14 @@ impl ValueTree for CausalStateValueTree {
             if self.removable.get_axis(axis) {
                 self.previous = Some(self.state);
                 self.state.disturbances = self.state.disturbances.with_axis(axis, false);
+                return true;
+            }
+        }
+        if self.can_shrink_entity_names && !self.shrank_entity_names {
+            self.shrank_entity_names = true;
+            if self.state.entity_names.is_realistic() {
+                self.previous = Some(self.state);
+                self.state.entity_names = EntityNameStyle::AnodyneFixture;
                 return true;
             }
         }
@@ -100,6 +116,8 @@ impl ValueTree for CausalStateValueTree {
 pub struct ScenarioTreeValueTree {
     anchor: ScenarioBranchTree,
     retained_surfaces: BTreeSet<usize>,
+    unrebindable_surfaces: BTreeSet<usize>,
+    shift_handoff: bool,
     row_policy: RowShrinkPolicy,
     inner: CausalStateValueTree,
     current: ScenarioBranchTree,
@@ -125,43 +143,113 @@ impl ScenarioTreeValueTree {
         // Compare the recorded bank to the canonical reconstruction on the *source* world.
         // A rewritten task can replace both prompt fields with the same new wording.
         let original = rebuild(tree, tree.world.clone());
+        let mut unrebindable_surfaces = BTreeSet::new();
+        let mut shift_handoff = false;
         for displayed in &tree.nodes {
-            let canonical = original
-                .as_ref()
-                .and_then(|t| t.nodes.get(displayed.node_id()));
-            if canonical.is_none_or(|n| {
+            let id = displayed.node_id();
+            let canonical = original.as_ref().and_then(|t| t.nodes.get(id));
+            let differs_from_canonical = canonical.is_none_or(|n| {
                 n.user_prompt != displayed.user_prompt
                     || n.canonical_spec != displayed.canonical_spec
                     || n.reference_steps != displayed.reference_steps
                     || n.session != displayed.session
-            }) || displayed.public_commission_source.is_some()
-            {
-                retained_surfaces.insert(displayed.node_id());
+            });
+            if differs_from_canonical || displayed.public_commission_source.is_some() {
+                retained_surfaces.insert(id);
+            }
+            let shifted_overlay = canonical.and_then(|n| {
+                use crate::procedural_sql::prompts::{
+                    apply_operational_node_overlay, OperationalPromptFlavor,
+                };
+                let mut shifted = n.clone();
+                apply_operational_node_overlay(
+                    &tree.world,
+                    &mut shifted,
+                    tree.channel,
+                    displayed.language(),
+                    OperationalPromptFlavor::ShiftHandoff,
+                )
+                .ok()?;
+                Some(shifted)
+            });
+            match &displayed.public_commission_source {
+                Some(src) => {
+                    if displayed.canonical_spec.as_ref() != Some(&displayed.user_prompt)
+                        || canonical.is_none_or(|n| n.reference_steps != displayed.reference_steps)
+                    {
+                        unrebindable_surfaces.insert(id);
+                    } else if canonical.is_some_and(|n| {
+                        n.user_prompt == src.prompt && n.canonical_spec == src.task_spec
+                    }) {
+                    } else if shifted_overlay.as_ref().is_some_and(|s| {
+                        s.user_prompt == src.prompt && s.canonical_spec == src.task_spec
+                    }) {
+                        shift_handoff = true;
+                    } else {
+                        unrebindable_surfaces.insert(id);
+                    }
+                }
+                None if differs_from_canonical => {
+                    if shifted_overlay.as_ref().is_some_and(|s| {
+                        s.user_prompt == displayed.user_prompt
+                            && s.canonical_spec == displayed.canonical_spec
+                            && s.reference_steps == displayed.reference_steps
+                    }) {
+                        shift_handoff = true;
+                    } else {
+                        unrebindable_surfaces.insert(id);
+                    }
+                }
+                None => {}
             }
         }
         for &id in &retained_surfaces {
             let displayed = &tree.nodes[id];
             validate_surfaces(displayed, &tree.world)?;
         }
-        Ok(Self::new(tree.clone(), retained_surfaces, policy))
+        Ok(Self::new(
+            tree.clone(),
+            retained_surfaces,
+            unrebindable_surfaces,
+            shift_handoff,
+            policy,
+        ))
     }
 
     pub(crate) fn sampled(tree: ScenarioBranchTree) -> Self {
-        Self::new(tree, BTreeSet::new(), RowShrinkPolicy::PreserveRows)
+        Self::new(
+            tree,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            false,
+            RowShrinkPolicy::PreserveRows,
+        )
     }
 
     fn new(
         tree: ScenarioBranchTree,
         retained_surfaces: BTreeSet<usize>,
+        unrebindable_surfaces: BTreeSet<usize>,
+        shift_handoff: bool,
         row_policy: RowShrinkPolicy,
     ) -> Self {
         let state = *tree.world.causal_state();
         let removable = state.disturbances.for_projection(state.projection);
+        let can_shrink_entity_names = state.projection.uses_entity_names()
+            && tree.world.operational().uses_business_names()
+            && state.entity_names.is_realistic();
         Self {
-            inner: CausalStateValueTree::with_removable(state, row_policy, removable),
+            inner: CausalStateValueTree::with_removable(
+                state,
+                row_policy,
+                removable,
+                can_shrink_entity_names,
+            ),
             current: tree.clone(),
             anchor: tree,
             retained_surfaces,
+            unrebindable_surfaces,
+            shift_handoff,
             row_policy,
             previous: None,
         }
@@ -186,6 +274,15 @@ impl ScenarioTreeValueTree {
                     },
                 ));
             }
+        }
+        if self.inner.can_shrink_entity_names && state.entity_names.is_realistic() {
+            steps.push((
+                ShrinkCoordinate::EntityNames,
+                CausalWorldState {
+                    entity_names: EntityNameStyle::AnodyneFixture,
+                    ..state
+                },
+            ));
         }
         if state.operational_rows
             > self
@@ -214,12 +311,27 @@ impl ScenarioTreeValueTree {
         if state.projection != root.projection
             || state.operational_rows > root.operational_rows
             || state.operational_rows < self.row_policy.floor(root.operational_rows)
+            || (state.entity_names != root.entity_names
+                && (!self.inner.can_shrink_entity_names
+                    || state.entity_names != EntityNameStyle::AnodyneFixture))
             || OperationalDisturbances::ALL_AXES.into_iter().any(|axis| {
                 state.disturbances.get_axis(axis) != root.disturbances.get_axis(axis)
                     && !self.inner.removable.get_axis(axis)
             })
         {
             return None;
+        }
+        if state.entity_names != root.entity_names && !self.unrebindable_surfaces.is_empty() {
+            return None;
+        }
+        if state.entity_names != root.entity_names
+            && (state.disturbances != root.disturbances
+                || state.operational_rows != root.operational_rows)
+        {
+            self.try_materialize_state(CausalWorldState {
+                entity_names: root.entity_names,
+                ..state
+            })?;
         }
         let world = source.world.with_causal_state(state).ok()?;
         world.verify_witnesses().ok()?;
@@ -231,6 +343,77 @@ impl ScenarioTreeValueTree {
             .filter(|t| !tables.contains(t))
             .collect();
         let mut tree = rebuild(source, world)?;
+        if state.entity_names != root.entity_names {
+            for displayed in &source.nodes {
+                let id = displayed.node_id();
+                let node = &mut tree.nodes[id];
+                if node.channel() != displayed.channel()
+                    || node.session.access_mode != displayed.session.access_mode
+                    || node.session.actor.schema_visibility
+                        != displayed.session.actor.schema_visibility
+                    || node.language() != displayed.language()
+                    || node.scenario.observation_fork.map(|f| f.family)
+                        != displayed.scenario.observation_fork.map(|f| f.family)
+                    || std::mem::discriminant(&node.oracle)
+                        != std::mem::discriminant(&displayed.oracle)
+                {
+                    return None;
+                }
+                if self.shift_handoff {
+                    use crate::procedural_sql::prompts::{
+                        apply_operational_node_overlay, OperationalPromptFlavor,
+                    };
+                    apply_operational_node_overlay(
+                        &tree.world,
+                        node,
+                        source.channel,
+                        displayed.language(),
+                        OperationalPromptFlavor::ShiftHandoff,
+                    )
+                    .ok()?;
+                }
+                node.session.actor.clone_from(&displayed.session.actor);
+                node.english_opening = displayed.english_opening;
+                node.subagent_brief_style = displayed.subagent_brief_style;
+                node.opening_hint = displayed.opening_hint;
+                node.diagnostic_style = displayed.diagnostic_style;
+                node.turn_hazards.clone_from(&displayed.turn_hazards);
+                node.floor_relics.clone_from(&displayed.floor_relics);
+                if let Some(src) = &displayed.public_commission_source {
+                    let rebound_prompt = node.user_prompt.clone();
+                    let rebound_task_spec = node.canonical_spec.take();
+                    let variants =
+                        crate::procedural_sql::prompts::operational_commission_variants(
+                            &tree.world,
+                            node,
+                            src.address_form,
+                        )
+                        .ok()?;
+                    if variants.len() != src.available_bodies {
+                        return None;
+                    }
+                    let chosen = variants.get(src.canonical_body)?;
+                    node.public_commission_source = Some(super::PublicCommissionSource {
+                        prompt: rebound_prompt,
+                        task_spec: rebound_task_spec,
+                        treatment: src.treatment,
+                        address_form: src.address_form,
+                        available_bodies: variants.len(),
+                        canonical_body: src.canonical_body,
+                    });
+                    node.user_prompt.clone_from(chosen);
+                    node.canonical_spec = Some(chosen.clone());
+                }
+                validate_surfaces(node, &tree.world).ok()?;
+                SqlPromptLexemeScanner::verify_prompt_contract(
+                    &node.prompt_contract,
+                    &node.user_prompt,
+                )
+                .ok()?;
+            }
+            tree.validate_topology().ok()?;
+            return Some(tree);
+        }
         for &id in &self.retained_surfaces {
             let displayed = &source.nodes[id];
             let node = &mut tree.nodes[id];
@@ -282,10 +465,9 @@ fn validate_surfaces(node: &ScenarioBranchNode, world: &ProceduralSqlWorld) -> a
 }
 
 fn rebuild(source: &ScenarioBranchTree, world: ProceduralSqlWorld) -> Option<ScenarioBranchTree> {
-    let language = source
-        .nodes
-        .first()
-        .map(|n| n.language())
+    let language = (world.partition() == crate::procedural_sql::WorldPartition::CalibrationTrain)
+        .then(|| source.nodes.first().map(|n| n.language()))
+        .flatten()
         .filter(|l| *l != Default::default());
     let mut tree = try_tree_with_training_language(
         world,

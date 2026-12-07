@@ -286,6 +286,7 @@ fn compile_table_dml_specs(
     dedup: &[&TableSchema],
     dialect: SqlDialectKind,
     excluded_write_targets: &[TableName],
+    allow_open_relations: bool,
 ) -> Vec<CompiledTableDmlSpec> {
     let mut specs = Vec::with_capacity(dedup.len() + 1);
     for (idx, sc) in dedup
@@ -384,14 +385,20 @@ fn compile_table_dml_specs(
             insert_spec,
         });
     }
-    specs.push(CompiledTableDmlSpec {
-        tbl_term_name: "UNPROBED_WRITE_TBL_IDENT".to_string(),
-        tbl_term_def: compile_unprobed_write_table_terminal(dedup, excluded_write_targets, dialect),
-        expr_cols: TableColTermPartition::default(),
-        has_known_columns: false,
-        update_spec: TableUpdateSpec::UntypedAny,
-        insert_spec: TableInsertSpec::UntypedAny,
-    });
+    if allow_open_relations {
+        specs.push(CompiledTableDmlSpec {
+            tbl_term_name: "UNPROBED_WRITE_TBL_IDENT".to_string(),
+            tbl_term_def: compile_unprobed_write_table_terminal(
+                dedup,
+                excluded_write_targets,
+                dialect,
+            ),
+            expr_cols: TableColTermPartition::default(),
+            has_known_columns: false,
+            update_spec: TableUpdateSpec::UntypedAny,
+            insert_spec: TableInsertSpec::UntypedAny,
+        });
+    }
     specs
 }
 
@@ -588,6 +595,7 @@ fn emit_per_table_write_dml_rules(
     analytical: bool,
     has_schemas: bool,
     has_catalog_columns: bool,
+    allow_open_relations: bool,
 ) {
     let default = if dialect == SqlDialectKind::Sqlite { "" } else { " | K_DEFAULT" };
     let numeric = if dialect == SqlDialectKind::Postgres {
@@ -666,7 +674,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
     };
     if analytical {
         // An INSERT source can declare its own CTE only when the write has no leading WITH.
-        if has_schemas {
+        if has_schemas && allow_open_relations {
             out.push_str(concat!(
                 "insert_select::_: ( select_single_ordered | analytical_without_with | op_dml_select ) %if bit_clear(0)",
                 " | ( anal_with_query | op_non_cte_with_query ) %if bit_set(0)",
@@ -689,7 +697,7 @@ insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
             );
         }
         cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
-        let first_cte = if has_schemas {
+        let first_cte = if has_schemas && allow_open_relations {
             "( anal_first_cte | op_first_cte )"
         } else {
             "anal_first_cte"
@@ -988,6 +996,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     epoch_scope: &EpochReadScope,
     excluded_write_targets: &[TableName],
     tier: super::ReadGrammarTier,
+    allow_open_relations: bool,
 ) -> GrammarCartridgeSpec {
     let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     let table_term_def = compile_schema_ident_terminal(
@@ -1025,7 +1034,12 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     };
 
     let dml_specs = if matches!(mode, Mode::Write) {
-        Some(compile_table_dml_specs(&dedup, dialect, excluded_write_targets))
+        Some(compile_table_dml_specs(
+            &dedup,
+            dialect,
+            excluded_write_targets,
+            allow_open_relations,
+        ))
     } else {
         None
     };
@@ -1071,6 +1085,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
             tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
             has_schemas,
             has_catalog_columns,
+            allow_open_relations,
         );
         out.push('\n');
     }
@@ -1128,6 +1143,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         has_catalog_columns,
         scoped_read,
         wide_read,
+        allow_open_relations,
     );
     let qualified = if wide_read && qual_rules.has_qual_any { " | qual_any_col" } else { "" };
     let _ = writeln!(out, "physical_col: column_name | qualifier_dot column_name{qualified}");
@@ -1167,12 +1183,13 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     for term_def in terminal_defs {
         let _ = writeln!(catalog, "{term_def}");
     }
-    // Compact parser graphs whenever catalog schemas or analytical/open scopes
-    // are present to bound static Lark size, native matcher construction, and
-    // Earley frontier width; empty-schema strict reads stay on bounded_read.
+    // On small read catalogs the lexer already shares every SQL terminal; keep
+    // them on prelowered bounded_read for sub-5ms cold specialization and low
+    // Earley frontier counts, while compacting empty-analytical and larger graphs.
     let compact_parser = mode != Mode::Read
-        || has_schemas
-        || tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases;
+        || tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases
+        || dedup.len() > 2
+        || dedup.iter().map(|schema| schema.columns.len()).sum::<usize>() > 12;
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);
@@ -1256,6 +1273,7 @@ mod tests {
                     &EpochReadScope::default(),
                     &[],
                     tier,
+                    true,
                 ));
                 assert!(
                     read_lark.len() < MAX_OPEN_SKIN_LARK_BYTES,
@@ -1316,6 +1334,7 @@ mod tests {
                 &EpochReadScope::default(),
                 &excluded,
                 ReadGrammarTier::AnalyticalWithCteAndAliases,
+                true,
             ));
             assert!(write_lark.len() < MAX_OPEN_SKIN_LARK_BYTES);
             let w_verifier = GrammarVerifier::with_limits(
@@ -1396,6 +1415,7 @@ mod tests {
                     &EpochReadScope::default(),
                     &excluded,
                     ReadGrammarTier::AnalyticalWithCteAndAliases,
+                    true,
                 ));
                 let w_verifier = GrammarVerifier::with_limits(
                     tokenizer.clone(),
@@ -1451,6 +1471,7 @@ mod tests {
                     &EpochReadScope::default(),
                     &[],
                     ReadGrammarTier::StrictContextFree,
+                    true,
                 ));
                 let s_verifier = GrammarVerifier::with_limits(
                     tokenizer.clone(),
@@ -1477,6 +1498,7 @@ mod tests {
                     &EpochReadScope::default(),
                     &[],
                     ReadGrammarTier::AnalyticalWithCteAndAliases,
+                    true,
                 ));
                 if extra_tables >= 7 {
                     assert!(

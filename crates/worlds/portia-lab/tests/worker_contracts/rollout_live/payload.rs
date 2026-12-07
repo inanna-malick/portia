@@ -52,14 +52,14 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         ProceduralSqlWorld::from_causal(
             WorldPartition::CalibrationTrain,
             77,
-            CausalWorldState {
-                projection: DbProjectionOp::Rollup {
+            CausalWorldState::new(
+                DbProjectionOp::Rollup {
                     retry_fanout: false,
                     period_closed: false,
                 },
-                operational_rows: 24.try_into()?,
-                disturbances: Default::default(),
-            },
+                24.try_into()?,
+                Default::default(),
+            ),
         ),
         InteractionChannel::HumanColleague,
         0,
@@ -73,6 +73,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         None,
         1,
         false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )?;
     let node = &tree.nodes[0];
     let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else {

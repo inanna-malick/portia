@@ -140,10 +140,18 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
         ]),
         customer,
         unit,
-        focal: super::organization(w, prefix, match w.partition {
-            WorldPartition::CalibrationTrain => &["Freight", "Haulage", "Transport", "Logistics"],
-            WorldPartition::HeldOutEval => &["Compute", "Hosting", "Networks", "Cloud Services"],
-        }),
+        focal: super::organization(
+            w,
+            prefix,
+            match w.partition {
+                WorldPartition::CalibrationTrain => "fixture_shipper",
+                WorldPartition::HeldOutEval => "fixture_tenant",
+            },
+            match w.partition {
+                WorldPartition::CalibrationTrain => &["Freight", "Haulage", "Transport", "Logistics"],
+                WorldPartition::HeldOutEval => &["Compute", "Hosting", "Networks", "Cloud Services"],
+            },
+        ),
         key,
         rows,
         operating_statement_offset,

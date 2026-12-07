@@ -19,7 +19,7 @@ fn physical_disturbances_are_independent_and_visible_to_the_live_driver() -> Res
     ];
     for partition in [WorldPartition::CalibrationTrain, WorldPartition::HeldOutEval] {
         for projection in projections {
-            let state = CausalWorldState { projection, disturbances: Default::default(), operational_rows: 15.try_into()? };
+            let state = CausalWorldState::new(projection, 15.try_into()?, Default::default());
             let base = ProceduralSqlWorld::try_from_causal(partition, 179, state)?;
             let base_rows = base.operational_physical_rows();
             let entity = causal::entity::BusinessEntity::for_world(base.operational()).unwrap();
@@ -84,8 +84,11 @@ fn physical_disturbances_preserve_reference_grades_and_calibration_branches() ->
         DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
         DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
     ] {
-        let state = CausalWorldState { projection, disturbances: OperationalDisturbances::from_stratum(3),
-            operational_rows: 160.try_into()? };
+        let state = CausalWorldState::new(
+            projection,
+            160.try_into()?,
+            OperationalDisturbances::from_stratum(3),
+        );
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 179, state)?;
         let tree = crate::procedural_sql::tree::try_operational_tree(world, InteractionChannel::HumanColleague, 1)?;
         for node in &tree.nodes {
@@ -106,8 +109,14 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
     use portia_sql::SqlScalar;
     for partition in WorldPartition::ALL {
         let make = |disturbances| {
-            let state = CausalWorldState { projection: DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
-                operational_rows: 160.try_into()?, disturbances };
+            let state = CausalWorldState::new(
+                DbProjectionOp::Rollup {
+                    retry_fanout: true,
+                    period_closed: false,
+                },
+                160.try_into()?,
+                disturbances,
+            );
             ProceduralSqlWorld::try_from_causal(partition, 180, state)
         };
         let base = make(OperationalDisturbances::default())?;
@@ -175,11 +184,7 @@ fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize])
         disturbances.three_valued_null_exclusion = true;
         disturbances.join_fanout = true;
     }
-    let state = CausalWorldState {
-        projection,
-        operational_rows: 160.try_into()?,
-        disturbances,
-    };
+    let state = CausalWorldState::new(projection, 160.try_into()?, disturbances);
     let world = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 180, state)?;
     let tree = crate::procedural_sql::tree::try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     let mut reads = 0;
@@ -227,9 +232,11 @@ fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
         let make = |enabled| -> Result<ScenarioBranchTree> {
             let mut disturbances = OperationalDisturbances::default();
             modifier.set(&mut disturbances, enabled);
-            let w = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 180_077, CausalWorldState {
-                projection, disturbances, operational_rows: 155.try_into()?,
-            })?;
+            let w = ProceduralSqlWorld::try_from_causal(
+                WorldPartition::HeldOutEval,
+                180_077,
+                CausalWorldState::new(projection, 155.try_into()?, disturbances),
+            )?;
             try_operational_tree(w, InteractionChannel::HumanColleague, 0)
         };
         let (old, new) = (make(false)?, make(true)?);
@@ -349,5 +356,82 @@ fn freight_posting_statuses_are_partition_disjoint_and_replay_v1_records() -> Re
     let restored_slugs = restored.identifier_inventory().slugs_lower;
     assert!(restored_slugs.contains("posted") && restored_slugs.contains("void"));
     assert!(!restored_slugs.contains("freight posted"));
+    Ok(())
+}
+
+#[test]
+fn anodyne_fixture_names_are_alpha_only_partition_disjoint_and_serde_clean() -> Result<()> {
+    use crate::procedural_sql::{
+        EntityNameStyle, ExternalTransferCase, ExternalTransferFixture, OperationalWorldPurpose,
+        RemittanceAllocation, StatementRecipientStorage,
+    };
+
+    assert!(EntityNameStyle::AnodyneFixture < EntityNameStyle::RealisticCorporate);
+    assert_eq!(EntityNameStyle::default(), EntityNameStyle::RealisticCorporate);
+    assert_eq!("anodyne-fixture".parse::<EntityNameStyle>().unwrap(), EntityNameStyle::AnodyneFixture);
+    assert_eq!("anodyne".parse::<EntityNameStyle>().unwrap(), EntityNameStyle::AnodyneFixture);
+    assert_eq!("realistic-corporate".parse::<EntityNameStyle>().unwrap(), EntityNameStyle::RealisticCorporate);
+    assert_eq!(EntityNameStyle::AnodyneFixture.to_string(), "anodyne-fixture");
+
+    let domain_projections = [
+        DbProjectionOp::Billing { retained_history: true },
+        DbProjectionOp::BillingRemittance { allocation: RemittanceAllocation::OneCustomerStatement },
+        DbProjectionOp::Cohort { unfinished_jobs: true },
+        DbProjectionOp::CohortRollup { window_scoped_cap: false },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
+        DbProjectionOp::WorkspaceDirectory {
+            statement_recipient: StatementRecipientStorage::InAccountDirectory,
+        },
+    ];
+
+    for projection in domain_projections {
+        assert!(projection.uses_entity_names());
+        let realistic_state = CausalWorldState::new(projection, 24.try_into()?, Default::default());
+        let anodyne_state = realistic_state.with_entity_names(EntityNameStyle::AnodyneFixture);
+        assert!(serde_json::to_value(realistic_state)?.get("entity_names").is_none());
+        assert_eq!(serde_json::to_value(anodyne_state)?["entity_names"], "anodyne_fixture");
+
+        let train = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 841, anodyne_state)?;
+        let eval = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 841, anodyne_state)?;
+        let corp = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 841, realistic_state)?;
+        assert!(train.seed_sql().contains("fixture_") && eval.seed_sql().contains("fixture_"));
+        assert!(!eval.seed_sql().contains("Limebank"));
+
+        let train_slugs = train.identifier_inventory().slugs_lower;
+        let eval_slugs = eval.identifier_inventory().slugs_lower;
+        let corp_slugs = corp.identifier_inventory().slugs_lower;
+        assert!(train_slugs.is_disjoint(&eval_slugs), "{projection:?} train/eval overlap");
+        for slug in train_slugs.iter().chain(&eval_slugs).filter(|s| s.starts_with("fixture_")) {
+            assert!(!slug.bytes().any(|b| b.is_ascii_digit()), "digit in anodyne slug {slug}");
+            assert!(!corp_slugs.contains(slug), "corporate slug collision on {slug}");
+        }
+    }
+
+    assert!(!DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::ShiftComplete,
+        observed_miss: false,
+    }
+    .uses_entity_names());
+    assert!(!DbProjectionOp::Receiving {
+        evidence: ReceiptEvidence::LinkedPosted,
+    }
+    .uses_entity_names());
+
+    let bad_transfer = CausalWorldState::new(
+        DbProjectionOp::Transfer {
+            fixture: ExternalTransferFixture::Chinook,
+            case: ExternalTransferCase::TimingA,
+        },
+        ExternalTransferFixture::Chinook.rows().try_into()?,
+        Default::default(),
+    )
+    .with_entity_names(EntityNameStyle::AnodyneFixture);
+    assert!(ProceduralSqlWorld::for_purpose(
+        OperationalWorldPurpose::Transfer,
+        ExternalTransferFixture::Chinook.seed(),
+        bad_transfer,
+    )
+    .is_err());
     Ok(())
 }

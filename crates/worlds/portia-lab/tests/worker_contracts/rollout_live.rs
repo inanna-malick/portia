@@ -320,6 +320,7 @@ fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_g
         None,
         1,
         false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )?;
     let (unit, node) = units
         .iter()

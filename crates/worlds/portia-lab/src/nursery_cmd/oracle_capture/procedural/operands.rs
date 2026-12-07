@@ -1042,6 +1042,7 @@ mod thinking_subcone_rebind_tests {
             None,
             1,
             true,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
         )?;
         // Pick one Fit unit (even world_id) and one Guard unit (odd world_id).
         let fit_unit = units

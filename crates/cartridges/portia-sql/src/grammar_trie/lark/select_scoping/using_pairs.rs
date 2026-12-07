@@ -421,7 +421,6 @@ fn emit_using_tails(out: &mut String, p: &str, source: Option<&str>) {
         &format!("{p}having_expr"),
         &format!("{p}agg_having_expr"),
         &format!("{p}sc_ordering_term"),
-        &format!("{p}agg_ordering_term"),
         &format!("{p}ordering_term"),
         false,
         OrderedEnd::OrderOrCompound,
@@ -531,11 +530,16 @@ struct SharedPost {
 }
 
 impl SharedPost {
-    fn new(dialect: SqlDialectKind, width: usize, share_keys: bool) -> Self {
+    fn new(
+        dialect: SqlDialectKind,
+        width: usize,
+        scope: super::PhysicalScope,
+        share_keys: bool,
+    ) -> Self {
         Self {
             empty: ScopedColumnTyping {
                 dialect,
-                physical_scope: Some(super::PhysicalScope::WideFrame(width)),
+                physical_scope: Some(scope),
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: None,
                 text_col_ref_rhs: None,
@@ -1020,8 +1024,10 @@ pub(super) fn emit_shared_using_pair_rules(
     let multiple_groups = pairs.first().is_some_and(|first| {
         all_shared.is_some() || pairs.iter().any(|pair| pair.group_idx != first.group_idx)
     });
-    let mut compact = (wide_typing.is_some() && rel_specs.len() <= GROUP_SHIFT)
-        .then(|| SharedPost::new(dialect, rel_specs.len(), multiple_groups));
+    let mut compact = wide_typing
+        .filter(|_| rel_specs.len() <= GROUP_SHIFT)
+        .and_then(|wt| wt.physical_scope)
+        .map(|scope| SharedPost::new(dialect, rel_specs.len(), scope, multiple_groups));
     let mut nested = BTreeMap::new();
     let mut group_clauses: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut group_meta: BTreeMap<usize, (Vec<&TableSchema>, Vec<DiscoveredUsingCol>)> =

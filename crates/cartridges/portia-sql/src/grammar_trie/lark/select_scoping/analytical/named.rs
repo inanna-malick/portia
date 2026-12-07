@@ -13,7 +13,7 @@ pub(super) fn emit(
     for (i, alias) in relations.iter().enumerate() {
         let table = &alias.tbl_term_name;
         let p = format!("named_{i}");
-        let _ = writeln!(out, "NAMED_IMPLICIT_{i}: /[ \\n]/ {table}\n{p}_decl: K_AS {table} | NAMED_IMPLICIT_{i}");
+        let _ = writeln!(out, "NAMED_IMPLICIT_{i}: \" \" {table}\n{p}_decl: K_AS {table} | NAMED_IMPLICIT_{i}");
         for (j, source) in relations
             .iter()
             .enumerate()
@@ -55,17 +55,18 @@ pub(super) fn emit(
             let _ = writeln!(out, "{scalar}: {scope}_scalar | {wildcard}\n{any}: {scalar} | {aggregate}");
             let _ = writeln!(out, "{scope}_from: K_FROM {actual} {p}_decl\n{scope}_where: K_WHERE {scope}_value ( cmp_op literal_value | IS_PRED )\n{scope}_group: K_GROUP K_BY {scope}_field ( \",\" {scope}_field ){{0,4}}\n{scope}_end: ( K_ORDER K_BY {scope}_field SORT_DIR? )? limit_tail?");
             let ordinary = format!("{scope}_ordinary_from");
+            let agg_from = format!("{scope}_agg_from");
             let grouped = format!("{scope}_grouped_from");
-            let _ = writeln!(out, "{ordinary}: {scope}_from {scope}_where? {scope}_group? {scope}_end\n{grouped}: {scope}_from {scope}_where? {scope}_group {scope}_end");
+            let _ = writeln!(out, "{ordinary}: {scope}_from {scope}_where? {scope}_group? {scope}_end\n{agg_from}: {scope}_from {scope}_where? ( {scope}_group ( K_ORDER K_BY {scope}_field SORT_DIR? )? )? limit_tail?\n{grouped}: {scope}_from {scope}_where? {scope}_group {scope}_end");
             let prefix = format!("{scope}_");
             if source.unscoped_wildcard_seen {
                 let filtered = format!("{scope}_wild_from");
                 let _ = writeln!(out, "{filtered}: {scope}_from {scope}_where {scope}_group? {scope}_end");
                 emit_wildcard_gated_mealy_select(out, &scope, &prefix, &format!("{scope}_scalar"), &wildcard,
-                    &aggregate, &any, &ordinary, &filtered, &ordinary, &grouped);
+                    &aggregate, &any, &ordinary, &filtered, &agg_from, &grouped);
             } else {
                 emit_single_head_mealy_select(out, &scope, &prefix, &scalar, &aggregate,
-                    &any, &ordinary, &ordinary, &grouped);
+                    &any, &ordinary, &agg_from, &grouped);
             }
             aliases.push(scope);
         }
@@ -75,14 +76,15 @@ pub(super) fn emit(
 
 /// A wide analytical frame carries the *visible spelling*, including a catalog
 /// name introduced by AS. The source's original name disappears when aliased.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
     dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
-    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool, allow_open: bool) {
     let mut qualified = vec!["( OPEN_QUALIFIER_IDENT QUALIFIER_DOT ) %if le(_, 0xffffffffffffffff)".to_owned()];
     let mut stars = vec!["( OPEN_QUALIFIER_IDENT QUALIFIED_STAR ) %if le(_, 0xffffffffffffffff)".to_owned()];
     for (i, rel) in relations.iter().enumerate() {
         let table = &rel.tbl_term_name;
-        let _ = writeln!(out, "WIDE_IMPLICIT_ALIAS_{i}: IMPLICIT_ALIAS & ( /[ \\n]/ {table} )\nwide_alias_decl_{i}: K_AS {table} | WIDE_IMPLICIT_ALIAS_{i}");
+        let _ = writeln!(out, "WIDE_IMPLICIT_ALIAS_{i}: IMPLICIT_ALIAS & ( \" \" {table} )\nwide_alias_decl_{i}: K_AS {table} | WIDE_IMPLICIT_ALIAS_{i}");
         qualified.push(format!("( {table} QUALIFIER_DOT ) %if bit_set({i})"));
         stars.push(format!("( {table} QUALIFIED_STAR ) %if bit_set({i})"));
     }
@@ -92,8 +94,8 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
     out.push_str(r#"AW_CATALOG_STAR: SCHEMA_TABLE_IDENT /\.\*/
 AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /\.[ \n]?/ ( IDENTIFIER | QUOTED_IDENT )
 "#);
-    out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( /[ \\n]/ OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" anal_flat_source_stmt \")\"\naw_derived: aw_derived_query aw_alias?\naw_derived_compound_query: \"(\" anal_flat_compound \")\"\naw_derived_compound: aw_derived_compound_query aw_alias?\naw_cte: CTE_NAME aw_alias?\n");
-    emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns);
+    out.push_str("AW_OPEN_IMPLICIT: IMPLICIT_ALIAS & ( \" \" OPEN_QUALIFIER_IDENT )\naw_alias: K_AS OPEN_QUALIFIER_IDENT | AW_OPEN_IMPLICIT\naw_aliased: table_name aw_alias\naw_derived_query: \"(\" anal_flat_source_stmt \")\"\naw_derived: aw_derived_query aw_alias?\naw_derived_compound_query: \"(\" anal_flat_compound \")\"\naw_derived_compound: aw_derived_compound_query aw_alias?\naw_cte: CTE_NAME aw_alias?\n");
+    emit_post_expressions(out, relations, schemas, dialect, partition, unique, has_catalog_columns, allow_open);
     emit_inner_predicate(out, has_catalog_columns, relations.len());
     // Each projection class returns to the clause tail inside its actual FROM
     // frame. Inner sources inherit the outer names for correlation.
@@ -287,7 +289,9 @@ fn emit_inner_predicate(out: &mut String, has_catalog_columns: bool, width: usiz
         "wi_atom_pred: wi_cmp | EXISTS_OPEN pne_nested_exists \")\"\nwi_where: K_WHERE wi_pred\n",
         "wi_where_only: wi_where?\n",
         "wi_s: wi_where? aw_group? aw_order? limit_tail?\n",
-        "wi_a: wi_where? ( aw_group | K_HAVING aw_agg_having_expr )? aw_order? limit_tail?\n",
+        "wi_grp_ord: aw_group aw_order?\n",
+        "wi_a_body: wi_grp_ord | K_HAVING aw_agg_having_expr\n",
+        "wi_a: wi_where? wi_a_body? limit_tail?\n",
         "wi_g: wi_where? aw_group aw_order? limit_tail?\n",
     ));
     super::super::expr_family::emit_inherited_predicate(&mut template, "wi_pred", "wi_atom_pred", r#"wi_value wi_cmp_tail | EXISTS_OPEN pne_nested_exists ")" | K_TRUE | K_FALSE"#, width);
@@ -301,9 +305,10 @@ fn emit_inner_predicate(out: &mut String, has_catalog_columns: bool, width: usiz
 /// An open CTE can define new columns. A physical alias retains the catalog
 /// type partition; a physical JOIN also requires bare columns to be unique.
 /// Keep that distinction at the column leaves of a shared expression family.
+#[allow(clippy::too_many_arguments)]
 fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec], schemas: &[&super::TableSchema],
     dialect: super::SqlDialectKind, partition: &super::super::SelectExprColumnPartition,
-    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool) {
+    unique: Option<&std::collections::BTreeSet<&str>>, has_catalog_columns: bool, allow_open: bool) {
     use super::super::{PhysicalScope, SelectExprColumnPartition, SubqueryBudget};
     use super::super::super::numeric_exprs::{column_homonym_key, partition_columns_by_homonym};
     let types = match partition {
@@ -350,7 +355,9 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             joined.push(leaf);
         }
         let repeated = (!joined.is_empty()).then(|| joined.join(" | "));
-        if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str()))) {
+        if !relations.iter().any(|r| r.untyped_any)
+            && unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str())))
+        {
             joined.push(unique_terms[i].to_owned());
         }
         let choices = [open, single, (!joined.is_empty()).then(|| joined.join(" | ")), repeated];
@@ -384,8 +391,11 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             continue;
         }
         let [num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs]: [Option<String>; 4] = columns.try_into().unwrap_or_else(|_| unreachable!("four column types"));
-        let typing = super::ScopedColumnTyping { dialect, physical_scope: Some(PhysicalScope::WideFrame(relations.len())),
-            num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs };
+        let typing = super::ScopedColumnTyping {
+            dialect,
+            physical_scope: Some(PhysicalScope::WideFrame { width: relations.len(), allow_open }),
+            num_col_ref_rhs, non_num_col_ref_rhs, text_col_ref_rhs, bool_col_ref_rhs,
+        };
         let mut template = String::new();
         super::emit_full_scoped_select_exprs(&mut template, &format!("{prefix}_"), &format!("{prefix}_sc_"), &typing, "aw_leaf_star", true);
         let group_key = format!("{prefix}_group_key");
@@ -394,11 +404,22 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
         let using = if has_catalog_columns { " | anal_using" } else { "" };
         let _ = writeln!(template, "{group_key}: {prefix}_sc_proj_expr | {output_name}\n{order_key}: {prefix}_ordering_term | {output_name} SORT_DIR?");
         let _ = writeln!(template, "{prefix}_on: K_ON {prefix}_sc_expr{using}\n{prefix}_where: K_WHERE {prefix}_sc_expr\n{prefix}_group: K_GROUP K_BY {group_key} ( \",\" {group_key} )* ( K_HAVING {prefix}_expr )?\n{prefix}_order: K_ORDER K_BY {order_key} ( \",\" {order_key} )*");
-        for (name, tail) in [("s", "where? group? order?"), ("a", "where? ( group | K_HAVING agg_having_expr )? order?"),
-            ("g", "where? group order?"), ("w", "( where group? | group ) order?"), ("so", "where? group? order"), ("ao", "where? ( group | K_HAVING agg_having_expr )? order"), ("end", "order?")] {
+        for (name, tail) in [("s", "where? group? order?"), ("g", "where? group order?"), ("w", "( where group? | group ) order?"), ("so", "where? group? order"), ("end", "order?")] {
             let body = tail.split(' ').map(|w| if w.as_bytes()[0].is_ascii_lowercase() { format!("{prefix}_{w}") } else { w.to_owned() }).collect::<Vec<_>>().join(" ");
             let _ = writeln!(template, "{prefix}_{name}: {body} limit_tail?");
         }
+        let _ = writeln!(
+            template,
+            concat!(
+                "{prefix}_grp_ord: {prefix}_group {prefix}_order?\n",
+                "{prefix}_ao_body: {prefix}_group {prefix}_order | K_HAVING {prefix}_agg_having_expr K_ORDER K_BY {output_name} SORT_DIR? | K_ORDER K_BY {output_name} SORT_DIR?\n",
+                "{prefix}_a_body: {prefix}_grp_ord | K_HAVING {prefix}_agg_having_expr\n",
+                "{prefix}_a: {prefix}_where? {prefix}_a_body? limit_tail?\n",
+                "{prefix}_ao: {prefix}_where? {prefix}_ao_body limit_tail?"
+            ),
+            prefix = prefix,
+            output_name = output_name,
+        );
         let _ = writeln!(template, "{prefix}_where_only: {prefix}_where?");
         if packed {
             let fields = (1u64 << relations.len()) - 1;

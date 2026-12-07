@@ -104,20 +104,18 @@ pub(super) fn emit_subquery(
     single_expr: &str,
     projections: [&str; 3],
     [predicate, group, having, agg_having]: [&str; 4],
-    ordering: [&str; 3],
+    [sc_ord, any_ord]: [&str; 2],
     allow_correlation: bool,
     scoped_physical: bool,
 ) {
     emit_subquery_heads(out, prefix, single_expr, projections, allow_correlation, scoped_physical, false);
     let sub = format!("{prefix}subq_");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");
-    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(ordering) {
-        let _ = writeln!(
-            out,
-            "{sub}ord_{kind}: ( K_ORDER K_BY {term} ( \",\" {term} )? )? subq_limit_opt"
-        );
-    }
-    let _ = writeln!(out, "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n{sub}from_agg: {sub}source ( {sub}group {sub}ord_any | ( K_HAVING {agg_having} )? {sub}ord_agg )\n{sub}from_grp: {sub}source {sub}group {sub}ord_any");
+    let _ = writeln!(
+        out,
+        "{sub}ord_sc: ( K_ORDER K_BY {sc_ord} ( \",\" {sc_ord} )? )? subq_limit_opt\n{sub}ord_any: ( K_ORDER K_BY {any_ord} ( \",\" {any_ord} )? )? subq_limit_opt"
+    );
+    let _ = writeln!(out, "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n{sub}from_agg: {sub}source ( {sub}group ( K_ORDER K_BY {any_ord} ( \",\" {any_ord} )? )? | K_HAVING {agg_having} )? subq_limit_opt\n{sub}from_grp: {sub}source {sub}group {sub}ord_any");
 }
 
 pub(super) fn emit_subquery_heads(
@@ -226,7 +224,6 @@ pub(super) fn emit_from_tails_ord_and_core(
     having_nt: &str,
     agg_having_nt: &str,
     sc_ord_nt: &str,
-    agg_ord_nt: &str,
     any_ord_nt: &str,
     emit_wild_req_where: bool,
     ending: OrderedEnd,
@@ -238,7 +235,6 @@ pub(super) fn emit_from_tails_ord_and_core(
     };
     emit_bounded_comma_tail(out, &format!("{p}gt"), grp_term_nt, 5);
     emit_bounded_comma_tail(out, &format!("{p}osc"), sc_ord_nt, 4);
-    emit_bounded_comma_tail(out, &format!("{p}oag"), agg_ord_nt, 4);
     emit_bounded_comma_tail(out, &format!("{p}oan"), any_ord_nt, 4);
 
     let _ = writeln!(
@@ -246,7 +242,7 @@ pub(super) fn emit_from_tails_ord_and_core(
         concat!(
             "{p}grp_clause\t: K_GROUP K_BY {grp} {p}gt_1 ( K_HAVING {hav} )?\n",
             "{p}end_sc\t: ( K_ORDER K_BY {osc} {p}osc_1 )? limit_tail?{compound}\n",
-            "{p}end_agg\t: ( K_ORDER K_BY {oag} {p}oag_1 )? limit_tail?{compound}\n",
+            "{p}end_agg\t: limit_tail?{compound}\n",
             "{p}order_or_limit\t: ( K_ORDER K_BY {oan} {p}oan_1 )? limit_tail?\n",
             "{p}end_any\t: {p}order_or_limit{compound}\n",
             "{p}f_sc_ord\t: {source}( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | {p}end_sc )\n",
@@ -254,7 +250,7 @@ pub(super) fn emit_from_tails_ord_and_core(
             "{p}f_grp_plain\t: {source}( K_WHERE {whr} )? {p}grp_clause {p}order_or_limit\n",
             "{p}f_grp_ord\t: {source}( K_WHERE {whr} )? {p}grp_clause {p}end_any\n",
             "{p}f_sc_core\t: {source}( K_WHERE {whr} )? {p}grp_clause?\n",
-            "{p}f_agg_core\t: {source}( K_WHERE {whr} )? ( {p}grp_clause | ( K_HAVING {ahav} )? )\n",
+            "{p}f_agg_core\t: {source}( K_WHERE {whr} )? ( {p}grp_clause | K_HAVING {ahav} )?\n",
             "{p}f_grp_core\t: {source}( K_WHERE {whr} )? {p}grp_clause"
         ),
         p = p,
@@ -264,7 +260,6 @@ pub(super) fn emit_from_tails_ord_and_core(
         hav = having_nt,
         ahav = agg_having_nt,
         osc = sc_ord_nt,
-        oag = agg_ord_nt,
         oan = any_ord_nt,
         compound = compound,
     );
@@ -298,7 +293,6 @@ pub(super) fn emit_fallback_select_rules(out: &mut String) {
         "having_expr",
         "agg_having_expr",
         "sc_ordering_term",
-        "agg_ordering_term",
         "ordering_term",
         false,
         OrderedEnd::OrderOrCompound,

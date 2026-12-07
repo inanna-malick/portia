@@ -983,12 +983,25 @@ mod router_ranking_tests {
         let guard = (713..).find(|seed| partition.operational_world_fold(*seed) % 2 == 1).unwrap();
         let mut trees = Vec::new();
         for (seed, evidence) in [(a, LinkedPosted), (a, LinkedMissing), (b, LinkedPosted), (c, LinkedMissing), (guard, LinkedPosted)] {
-            let state = CausalWorldState { projection: DbProjectionOp::Receiving { evidence },
-                operational_rows: 4u16.try_into()?, disturbances: Default::default() };
+            let state = CausalWorldState::new(
+                DbProjectionOp::Receiving { evidence },
+                4u16.try_into()?,
+                Default::default(),
+            );
             let world = ProceduralSqlWorld::try_from_causal(partition, seed, state)?;
             trees.push(try_operational_tree(world, channel, trees.len())?);
         }
-        let (mut units, _, _) = build_procedural_work_units(channel, None, 4, a, Some(&trees), None, 1, true)?;
+        let (mut units, _, _) = build_procedural_work_units(
+            channel,
+            None,
+            4,
+            a,
+            Some(&trees),
+            None,
+            1,
+            true,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )?;
         let policy = EpistemicRuleTag::R7dAbstainPolicyHold;
         let broad = EpistemicRuleTag::R8aWriteTargetRow;
         let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;

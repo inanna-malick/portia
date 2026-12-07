@@ -299,16 +299,18 @@ pub fn run_oracle_capture_harvest(
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
-        config.channel,
-        config.scale_band,
-        config.episodes,
-        config.seed,
-        config.load_bank_trees.as_deref(),
-        config.rewriter.as_ref(),
-        config.luna_concurrency,
-        config.blind_schema,
-    )?;
+    let (units, train_episodes_harvested, branch_nodes_harvested) =
+        build_procedural_work_units(
+            config.channel,
+            config.scale_band,
+            config.episodes,
+            config.seed,
+            config.load_bank_trees.as_deref(),
+            config.rewriter.as_ref(),
+            config.luna_concurrency,
+            config.blind_schema,
+            config.entity_names,
+        )?;
     anyhow::ensure!(config.worker_sharing != crate::WorkerSharing::FrontierBatch,
         "frontier oracle capture requires a worker factory");
     let setup = prepare_harvest_geometry([&mut *worker], config)?;

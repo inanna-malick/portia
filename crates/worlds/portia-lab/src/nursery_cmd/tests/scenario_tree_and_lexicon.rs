@@ -211,7 +211,11 @@ fn standard_and_development_worlds_are_disjoint_across_release_seeds() {
     let mut all_seeds = BTreeSet::new();
     for seed in [0x5EED, 0xCAFE] {
         let standard = build_three_act_eval_portfolio(seed, None);
-        let development = build_development_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed);
+        let development = build_development_eval_portfolio_for_channel(
+            InteractionChannel::HumanColleague,
+            seed,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        );
         assert_eq!((standard.len(), development.len()), (72, 4));
         let at_depth: Vec<BTreeSet<_>> = (0..3).map(|depth| standard.iter()
             .map(|tree| tree.nodes[depth].difficulty_tier(&tree.world)).collect()).collect();

@@ -29,11 +29,7 @@ fn mask(d: OperationalDisturbances) -> u8 {
 }
 
 fn state(projection: DbProjectionOp, bits: u8) -> CausalWorldState {
-    CausalWorldState {
-        projection,
-        operational_rows: 32.try_into().unwrap(),
-        disturbances: disturbances(bits),
-    }
+    CausalWorldState::new(projection, 32.try_into().unwrap(), disturbances(bits))
 }
 
 fn walk_masks(initial: u8, fails: impl Fn(u8) -> bool) -> u8 {
@@ -42,7 +38,8 @@ fn walk_masks(initial: u8, fails: impl Fn(u8) -> bool) -> u8 {
             retained_history: true,
         },
         initial,
-    );
+    )
+    .with_entity_names(EntityNameStyle::AnodyneFixture);
     let mut vt = CausalStateValueTree::new(root, RowShrinkPolicy::PreserveRows);
     let mut accepted = initial;
     let mut tested = BTreeSet::from([initial]);
@@ -91,7 +88,8 @@ fn binary_row_search_finds_exact_thresholds_and_preserves_the_floor() {
             retained_history: true,
         },
         0,
-    );
+    )
+    .with_entity_names(EntityNameStyle::AnodyneFixture);
     for floor in [1u16, 7, 32] {
         for threshold in floor..=32 {
             let policy = RowShrinkPolicy::BinarySearchToFloor {
@@ -448,4 +446,95 @@ fn saved_dispatch_keeps_inert_join_fanout_and_shrinks_its_nullable_facet() {
     assert_eq!(tree.current_causal_state(), floor);
     assert!(tree.one_step_simplifications(floor).is_empty());
     assert!(!tree.simplify());
+}
+
+#[test]
+fn scenario_tree_valuetree_shrinks_realistic_corporate_to_anodyne_and_rebinds_personas() {
+    use portia_nursery::procedural_sql::prompts::{
+        apply_operational_node_overlay, operational_commission_variants, OperationalPromptFlavor,
+    };
+    use portia_nursery::procedural_sql::tree::PublicCommissionSource;
+
+    let root = state(
+        DbProjectionOp::Billing {
+            retained_history: true,
+        },
+        1 | 8,
+    );
+    assert_eq!(root.entity_names, EntityNameStyle::RealisticCorporate);
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, root);
+    let channel = InteractionChannel::HumanColleague;
+    let mut bank_tree = operational_tree(world, channel, 17);
+    assert!(bank_tree.world.seed_sql().contains("Limebank") || !bank_tree.world.seed_sql().contains("fixture_tenant_"));
+    for node in &mut bank_tree.nodes {
+        apply_operational_node_overlay(
+            &bank_tree.world,
+            node,
+            channel,
+            ScenarioLanguage::Spanish,
+            OperationalPromptFlavor::ShiftHandoff,
+        )
+        .unwrap();
+        let variants = operational_commission_variants(&bank_tree.world, node, None).unwrap();
+        node.public_commission_source = Some(PublicCommissionSource {
+            prompt: node.user_prompt.clone(),
+            task_spec: node.canonical_spec.take(),
+            treatment: None,
+            address_form: None,
+            available_bodies: variants.len(),
+            canonical_body: 1,
+        });
+        node.session.actor.persona = PersonaCard::MultilingualPeer;
+        node.user_prompt.clone_from(&variants[1]);
+        node.canonical_spec = Some(node.user_prompt.clone());
+    }
+
+    let anchor: ScenarioBranchTree =
+        serde_json::from_value(serde_json::to_value(&bank_tree).unwrap()).unwrap();
+    let vt = ScenarioTreeValueTree::from_tree(&anchor, Some(1), RowShrinkPolicy::PreserveRows)
+        .unwrap();
+    let steps = vt.one_step_simplifications(root);
+    assert!(steps.iter().any(|(coord, next)| {
+        *coord == ShrinkCoordinate::EntityNames
+            && next.entity_names == EntityNameStyle::AnodyneFixture
+    }));
+
+    let anodyne_floor = CausalWorldState {
+        disturbances: disturbances(8),
+        entity_names: EntityNameStyle::AnodyneFixture,
+        ..root
+    };
+    let reduced = vt
+        .try_materialize_state(anodyne_floor)
+        .expect("authored ShiftHandoff + Spanish persona surfaces must rebind to anodyne slugs");
+    assert!(reduced.world.seed_sql().contains("fixture_tenant_"));
+    assert!(reduced.nodes[0].user_prompt.contains("fixture_tenant_"));
+    assert_ne!(reduced.nodes[0].user_prompt, anchor.nodes[0].user_prompt);
+    for node in &reduced.nodes {
+        assert_eq!(node.persona(), PersonaCard::MultilingualPeer);
+        assert_eq!(node.language(), ScenarioLanguage::Spanish);
+        assert!(node.public_commission_source.as_ref().unwrap().prompt != node.user_prompt);
+    }
+    check_current(reduced, &anchor, 1);
+
+    // An unsealed free-text rewrite cannot be rebound across entity-name flips,
+    // while structural disturbance shrinks that keep the same entity names still work.
+    let mut custom = anchor;
+    custom.nodes[0].public_commission_source = None;
+    custom.nodes[0].canonical_spec = None;
+    custom.nodes[0].user_prompt = "Custom unsealed operator ticket.".into();
+    let custom_vt =
+        ScenarioTreeValueTree::from_tree(&custom, Some(1), RowShrinkPolicy::PreserveRows).unwrap();
+    assert!(custom_vt
+        .try_materialize_state(CausalWorldState {
+            entity_names: EntityNameStyle::AnodyneFixture,
+            ..root
+        })
+        .is_none());
+    assert!(custom_vt
+        .try_materialize_state(CausalWorldState {
+            disturbances: disturbances(8),
+            ..root
+        })
+        .is_some());
 }

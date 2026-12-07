@@ -271,6 +271,122 @@ class CrossScaleCoaxialDiffTests(unittest.TestCase):
         self.assertEqual(int(diff.bridge_coords.numel()), int(dark.shape[0]))
         self.assertEqual(diff.to_dict()["rank_effective"], int(dark.shape[0]))
 
+    def test_bridge_coords_steer_recipient_toward_aligned_donor_and_normalize_devices(self):
+        donor, recip, w_u, prefix = self._trajectories()
+        diff = extract_cross_scale_coaxial_diff(
+            donor, recip, w_u, rank=4, prefix_len=prefix, top_k=6,
+        )
+        torch.testing.assert_close(diff.residual, diff.aligned - recip)
+        idx = diff.bridge_index
+        recip_steered = recip[idx] + diff.dark_bridge_basis.T @ diff.bridge_coords
+        recip_wrong = recip[idx] - diff.dark_bridge_basis.T @ diff.bridge_coords
+        before = float(torch.linalg.norm(project_into_omega_dark(diff.aligned[idx] - recip[idx], w_u, top_k=6)).item())
+        after = float(torch.linalg.norm(project_into_omega_dark(diff.aligned[idx] - recip_steered, w_u, top_k=6)).item())
+        wrong = float(torch.linalg.norm(project_into_omega_dark(diff.aligned[idx] - recip_wrong, w_u, top_k=6)).item())
+        self.assertLess(after, 0.05 * before)
+        self.assertGreater(wrong, 1.9 * before)
+
+        # Rank-1 washed-out bridge in an 8D dark space (`d_recip=12, top_k=4`): donor carries full
+        # strength along `planted` while recipient retains only `0.2x` on that homologous axis.
+        # Overdetermined prefix (`18` anchors in `d_recip=8`, `5D` `Omega_dark` with `rank=1`):
+        gen = torch.Generator().manual_seed(19)
+        lat = 2.0 * torch.randn(22, 8, generator=gen, dtype=torch.float64)
+        rot_d, _ = torch.linalg.qr(torch.randn(8, 8, generator=gen, dtype=torch.float64))
+        w_u_b = torch.randn(20, 8, generator=gen, dtype=torch.float64)
+        fn_b = 1.0 + 0.1 * torch.randn(8, generator=gen, dtype=torch.float64)
+        planted = project_into_omega_dark(
+            torch.randn(8, generator=gen, dtype=torch.float64), w_u_b, top_k=3, final_norm_weight=fn_b,
+        )
+        planted = planted / torch.linalg.norm(planted)
+        amp = torch.cat([
+            torch.linspace(-1.2, 1.2, 18, dtype=torch.float64),
+            torch.full((4,), 3.0, dtype=torch.float64),
+        ]).unsqueeze(1)
+        donor_b = (lat + amp * planted.unsqueeze(0)) @ rot_d
+        recip_b = lat * 1.4 - 0.25
+        diff_r1 = extract_cross_scale_coaxial_diff(
+            donor_b, recip_b, w_u_b, rank=1, prefix_len=18, top_k=3, final_norm_weight=fn_b,
+        )
+        steered_r1 = recip_b[-1] + diff_r1.dark_bridge_basis.T @ diff_r1.bridge_coords
+        wrong_r1 = recip_b[-1] - diff_r1.dark_bridge_basis.T @ diff_r1.bridge_coords
+        before_r1 = float(torch.linalg.norm(
+            project_into_omega_dark(diff_r1.aligned[-1] - recip_b[-1], w_u_b, top_k=3, final_norm_weight=fn_b)
+        ).item())
+        after_r1 = float(torch.linalg.norm(
+            project_into_omega_dark(diff_r1.aligned[-1] - steered_r1, w_u_b, top_k=3, final_norm_weight=fn_b)
+        ).item())
+        wrong_norm_r1 = float(torch.linalg.norm(
+            project_into_omega_dark(diff_r1.aligned[-1] - wrong_r1, w_u_b, top_k=3, final_norm_weight=fn_b)
+        ).item())
+        self.assertLess(after_r1, 0.2 * before_r1)
+        self.assertGreater(wrong_norm_r1, 1.8 * before_r1)
+
+        # Cross-device guard: `recip_hidden`, `recip_wu`, and `final_norm_weight` on a simulated CUDA device.
+        sim_cuda = torch.device("cuda", 0)
+
+        class _SimDevTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, data: torch.Tensor, sim_dev: torch.device) -> "_SimDevTensor":
+                inst = torch.Tensor._make_subclass(cls, data.as_subclass(torch.Tensor).detach().clone(), False)
+                inst._sim_dev = sim_dev
+                return inst
+
+            @property
+            def device(self) -> torch.device:  # type: ignore[override]
+                return self._sim_dev
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else dict(kwargs)
+                if func in (torch.Tensor.to, torch.Tensor.float, torch.Tensor.double):
+                    self_t = args[0]
+                    raw = self_t.as_subclass(torch.Tensor)
+                    dev = kwargs.get("device")
+                    dtype = torch.float32 if func is torch.Tensor.float else (
+                        torch.float64 if func is torch.Tensor.double else kwargs.get("dtype")
+                    )
+                    for a in args[1:]:
+                        if isinstance(a, (str, torch.device)):
+                            dev = a
+                        elif isinstance(a, torch.dtype):
+                            dtype = a
+                        elif isinstance(a, torch.Tensor):
+                            dev, dtype = a.device, a.dtype
+                    t_dev = getattr(self_t, "_sim_dev", raw.device) if dev is None else torch.device(dev)
+                    out = raw.to(dtype=dtype) if dtype is not None else raw.clone()
+                    return out if t_dev.type == "cpu" else cls(out, t_dev)
+
+                devs = set()
+                def _unwrap(x):
+                    if isinstance(x, torch.Tensor):
+                        devs.add(x.device)
+                        return x.as_subclass(torch.Tensor)
+                    if isinstance(x, (list, tuple)):
+                        return type(x)(_unwrap(v) for v in x)
+                    return x
+
+                u_args = tuple(_unwrap(a) for a in args)
+                u_kwargs = {k: _unwrap(v) for k, v in kwargs.items()}
+                if len(devs) > 1:
+                    raise RuntimeError(f"Expected all tensors to be on the same device, got {devs}")
+                res = func(*u_args, **u_kwargs)
+                only_dev = next(iter(devs), torch.device("cpu"))
+                if only_dev.type != "cpu" and isinstance(res, torch.Tensor):
+                    return cls(res, only_dev)
+                return res
+
+        diff_mixed = extract_cross_scale_coaxial_diff(
+            donor_b,
+            _SimDevTensor(recip_b, sim_cuda),
+            _SimDevTensor(w_u_b, sim_cuda),
+            rank=1,
+            prefix_len=18,
+            top_k=3,
+            final_norm_weight=_SimDevTensor(fn_b, sim_cuda),
+        )
+        torch.testing.assert_close(diff_mixed.bridge_coords, diff_r1.bridge_coords)
+        torch.testing.assert_close(diff_mixed.dark_bridge_basis, diff_r1.dark_bridge_basis)
+
     def test_prefix_length_governs_the_fitted_map(self):
         donor, recip, w_u, _ = self._trajectories()
         prefix = extract_cross_scale_coaxial_diff(donor, recip, w_u, rank=2, prefix_len=6)

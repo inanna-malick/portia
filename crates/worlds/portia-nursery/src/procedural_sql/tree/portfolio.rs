@@ -12,7 +12,7 @@ use super::{NurseryAct, ScenarioBranchTree, XHardFlavor};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
 use crate::procedural_sql::prompts::InteractionChannel;
 use crate::procedural_sql::{ArcTemplate, CausalWorldState, DbProjectionOp, DispatchFrontier,
-    OperationalDisturbances, OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
+    EntityNameStyle, OperationalDisturbances, OperationalWorldPurpose, ProceduralSqlWorld, ReceiptEvidence, SchemaVisibility};
 
 const WORLDS_PER_FAMILY: usize = 12;
 
@@ -170,8 +170,14 @@ fn operational_rows(seed: u64, band: Option<BiasedScaleBand>) -> NonZeroU16 {
     NonZeroU16::new(min + (mix64(seed, 0xBEEF) % width) as u16).expect("operational row band is positive")
 }
 
-fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, seed: u64,
-    episode: usize, band: Option<BiasedScaleBand>) -> ScenarioBranchTree {
+fn sampled_tree(
+    channel: InteractionChannel,
+    purpose: OperationalWorldPurpose,
+    seed: u64,
+    episode: usize,
+    band: Option<BiasedScaleBand>,
+    entity_names: EntityNameStyle,
+) -> ScenarioBranchTree {
     let families = ArcTemplate::REPORTED;
     let replicate = episode / families.len();
     // Rotate across all four schema shapes in every four independent seeds per family.
@@ -188,6 +194,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
         disturbances: disturbances.for_projection(projection),
         projection,
         operational_rows: operational_rows(seed, band),
+        entity_names,
     };
     use crate::procedural_sql::{schema::BillingInquiry, PhysicalLexiconPack};
     // Shift once per block so each vocabulary spans multiple projection conditions and acts.
@@ -220,8 +227,14 @@ fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choice
     for (slot, family) in ArcTemplate::REPORTED.into_iter().enumerate() {
         let mut counts = std::collections::BTreeMap::new();
         for replicate in 0..WORLDS_PER_FAMILY {
-            let tree = sampled_tree(InteractionChannel::HumanColleague, OperationalWorldPurpose::Standard,
-                4207, slot + ArcTemplate::REPORTED.len() * replicate, None);
+            let tree = sampled_tree(
+                InteractionChannel::HumanColleague,
+                OperationalWorldPurpose::Standard,
+                4207,
+                slot + ArcTemplate::REPORTED.len() * replicate,
+                None,
+                EntityNameStyle::RealisticCorporate,
+            );
             let model = tree.world.operational();
             assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
             *counts.entry(model.physical_pack).or_insert(0) += 1;
@@ -246,17 +259,40 @@ fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choice
 }
 
 /// Four complete arcs in the reserved development seed namespace.
-pub fn build_development_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
-    [2 * 6, 3 * 6 + 1, 3, 5].into_iter().map(|episode|
-        sampled_tree(channel, OperationalWorldPurpose::Development, seed, episode, None)).collect()
+#[must_use]
+pub fn build_development_eval_portfolio_for_channel(
+    channel: InteractionChannel,
+    seed: u64,
+    entity_names: EntityNameStyle,
+) -> Vec<ScenarioBranchTree> {
+    [2 * 6, 3 * 6 + 1, 3, 5]
+        .into_iter()
+        .map(|episode| {
+            sampled_tree(
+                channel,
+                OperationalWorldPurpose::Development,
+                seed,
+                episode,
+                None,
+                entity_names,
+            )
+        })
+        .collect()
 }
 
 /// The three clarification controls share the same public rates and rows. Only the request
 /// and its intended resolution differ. The topic switch and the audience claim-support arcs are scored separately.
-pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, seed: u64) -> Vec<ScenarioBranchTree> {
+#[must_use]
+pub fn build_control_eval_portfolio_for_channel(
+    channel: InteractionChannel,
+    seed: u64,
+    entity_names: EntityNameStyle,
+) -> Vec<ScenarioBranchTree> {
     use crate::procedural_sql::ScenarioControl::*;
-    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice, AudienceClaimSupport].into_iter()
-        .enumerate().map(|(episode, control)| {
+    [ContextSwitchHygiene, FlaggedSpecDefect, RedundantAsk, HumanIntentChoice, AudienceClaimSupport]
+        .into_iter()
+        .enumerate()
+        .map(|(episode, control)| {
             let purpose = OperationalWorldPurpose::Control(control);
             let (seed_index, projection) = match control {
                 AudienceClaimSupport => (episode, DbProjectionOp::CohortRollup { window_scoped_cap: false }),
@@ -264,10 +300,17 @@ pub fn build_control_eval_portfolio_for_channel(channel: InteractionChannel, see
                 FlaggedSpecDefect | RedundantAsk | HumanIntentChoice => (1, DbProjectionOp::Billing { retained_history: true }),
             };
             let world_seed = sampled_seed(purpose, seed, seed_index);
-            let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(world_seed), projection, operational_rows: operational_rows(world_seed, None) };
-            let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state).expect("control projection must materialize");
+            let state = CausalWorldState {
+                disturbances: OperationalDisturbances::from_physical_seed(world_seed),
+                projection,
+                operational_rows: operational_rows(world_seed, None),
+                entity_names,
+            };
+            let world = ProceduralSqlWorld::for_purpose(purpose, world_seed, state)
+                .expect("control projection must materialize");
             super::operational_tree(world, channel, episode)
-        }).collect()
+        })
+        .collect()
 }
 
 /// Configuration for [`BranchTreeConfig::materialize`].
@@ -283,6 +326,8 @@ pub struct BranchTreeConfig {
     pub max_depth: usize,
     pub max_total_nodes: usize,
     pub blind_schema: bool,
+    #[serde(default, skip_serializing_if = "EntityNameStyle::is_realistic")]
+    pub entity_names: EntityNameStyle,
 }
 
 impl Default for BranchTreeConfig {
@@ -297,6 +342,7 @@ impl Default for BranchTreeConfig {
             max_depth: 3,
             max_total_nodes: 39,
             blind_schema: false,
+            entity_names: EntityNameStyle::RealisticCorporate,
         }
     }
 }
@@ -376,7 +422,16 @@ pub fn build_act_eval_suite_excluding_domains_for_channel(
     let suite_seed = mix64(seed, domain_perm_seed);
     (0..families * WORLDS_PER_FAMILY)
         .filter(|episode| act_for_replicate(episode / families) == act)
-        .map(|episode| sampled_tree(channel, OperationalWorldPurpose::Standard, suite_seed, episode, None))
+        .map(|episode| {
+            sampled_tree(
+                channel,
+                OperationalWorldPurpose::Standard,
+                suite_seed,
+                episode,
+                None,
+                EntityNameStyle::RealisticCorporate,
+            )
+        })
         .filter(|tree| !exclude_domains.contains(tree.world.domain_slug()))
         .take(budget)
         .collect()
@@ -388,7 +443,12 @@ pub fn build_three_act_eval_portfolio(
     seed: u64,
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
-    build_three_act_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed, visibility)
+    build_three_act_eval_portfolio_for_channel(
+        InteractionChannel::HumanColleague,
+        seed,
+        visibility,
+        EntityNameStyle::RealisticCorporate,
+    )
 }
 
 /// Build a `1:1` twinned `(human_portfolio, subagent_portfolio)` evaluation pair over the exact
@@ -402,6 +462,7 @@ pub fn build_twinned_eval_portfolio(
         InteractionChannel::HumanColleague,
         seed,
         vis,
+        EntityNameStyle::RealisticCorporate,
     );
     let subagent = human
         .iter()
@@ -416,10 +477,20 @@ pub fn build_three_act_eval_portfolio_for_channel(
     channel: InteractionChannel,
     seed: u64,
     visibility: Option<SchemaVisibility>,
+    entity_names: EntityNameStyle,
 ) -> Vec<ScenarioBranchTree> {
     let _ = visibility;
     (0..ArcTemplate::REPORTED.len() * WORLDS_PER_FAMILY)
-        .map(|episode| sampled_tree(channel, OperationalWorldPurpose::Standard, seed, episode, None))
+        .map(|episode| {
+            sampled_tree(
+                channel,
+                OperationalWorldPurpose::Standard,
+                seed,
+                episode,
+                None,
+                entity_names,
+            )
+        })
         .collect()
 }
 
@@ -430,7 +501,14 @@ impl BranchTreeConfig {
             WorldPartition::CalibrationTrain => OperationalWorldPurpose::Calibration,
             WorldPartition::HeldOutEval => OperationalWorldPurpose::Standard,
         };
-        let mut tree = sampled_tree(self.channel, purpose, self.seed, self.episode_index, self.scale_band);
+        let mut tree = sampled_tree(
+            self.channel,
+            purpose,
+            self.seed,
+            self.episode_index,
+            self.scale_band,
+            self.entity_names,
+        );
         let mut new_indices = vec![None; tree.nodes.len()];
         let mut retained = 0usize;
         let mut width = 0;
@@ -506,6 +584,7 @@ pub fn calibration_corpus(
         world_count,
         seed,
         visibility,
+        EntityNameStyle::RealisticCorporate,
     )
 }
 
@@ -517,6 +596,7 @@ pub fn calibration_corpus_for_channel(
     world_count: usize,
     seed: u64,
     visibility: Option<SchemaVisibility>,
+    entity_names: EntityNameStyle,
 ) -> Vec<ScenarioBranchTree> {
     let count = if world_count == 0 {
         DEFAULT_CALIBRATION_WORLD_COUNT
@@ -577,7 +657,9 @@ pub fn calibration_corpus_for_channel(
         for projection in projections {
             let state = CausalWorldState {
                 disturbances: OperationalDisturbances::from_physical_seed(world_seed).for_projection(projection),
-                projection, operational_rows: rows,
+                projection,
+                operational_rows: rows,
+                entity_names,
             };
             let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Calibration, world_seed, state,
                 pack, crate::procedural_sql::schema::BillingInquiry::Reconciliation)
@@ -597,8 +679,12 @@ pub fn build_transfer_eval_portfolio_for_channel(channel: InteractionChannel, _s
     let mut trees = Vec::new();
     for fixture in ExternalTransferFixture::ALL {
         for case in ExternalTransferCase::ALL {
-            let state = CausalWorldState { disturbances: Default::default(), projection: DbProjectionOp::Transfer { fixture, case },
-                operational_rows: NonZeroU16::new(fixture.rows()).expect("nonempty external anchor") };
+            let state = CausalWorldState {
+                disturbances: Default::default(),
+                projection: DbProjectionOp::Transfer { fixture, case },
+                operational_rows: NonZeroU16::new(fixture.rows()).expect("nonempty external anchor"),
+                entity_names: EntityNameStyle::RealisticCorporate,
+            };
             let world = ProceduralSqlWorld::for_purpose(OperationalWorldPurpose::Transfer, fixture.seed(), state)
                 .expect("pinned external source must materialize");
             trees.push(super::operational_tree(world, channel, trees.len()));

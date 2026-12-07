@@ -13,28 +13,6 @@ pub use super::span_grammar::{
     sealed_mode_empty_payload_spec,
 };
 
-/// Identifier visibility policy for SQL `.lark` masks and AST binding.
-///
-/// `OpenDialectValid` removes progressive-discovery training wheels so any syntactically valid,
-/// non-reserved SQL table or column identifier is admissible in `DESCRIBE`, `SELECT`, `INSERT`,
-/// `UPDATE`, and `DELETE` from Turn 0 while preserving hard `ReadOnly` and `WriteConfirm` gates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqlIdentifierScopePolicy {
-    /// Legacy training-wheels gate restricting queries/mutations to previously `DESCRIBE`d tables.
-    DisclosedOnly,
-    /// Training-wheels-off policy admitting all dialect-valid SQL table and column identifiers.
-    #[default]
-    OpenDialectValid,
-}
-
-impl SqlIdentifierScopePolicy {
-    #[must_use]
-    pub const fn allows_unprobed_identifiers(self) -> bool {
-        matches!(self, Self::OpenDialectValid)
-    }
-}
-
 /// Causal discovery lattice: an undiscovered catalog provably has zero probed schemas, so
 /// "catalog not discovered, yet schemas probed" is not representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +209,55 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
+    /// Open dialect-valid table relations remain admissible before `SHOW TABLES` discovers the
+    /// catalog or while a paged catalog still has unsurfaced relations.
+    #[must_use]
+    pub(crate) const fn allow_open_relations(&self) -> bool {
+        !self.catalog.is_discovered() || self.has_unsurfaced_tables
+    }
+
+    /// Effective schema slice for `.lark` compilation: once the full catalog is surfaced, include
+    /// surfaced-but-unprobed tables as 0-column schemas so their table names stay in scope with
+    /// open columns while non-existent relation names are masked.
+    pub(crate) fn effective_schemas(&self) -> std::borrow::Cow<'_, [TableSchema]> {
+        if self.allow_open_relations() {
+            return std::borrow::Cow::Borrowed(self.probed_schemas());
+        }
+        let unprobed = self.unprobed_tables();
+        if unprobed.is_empty() {
+            return std::borrow::Cow::Borrowed(self.probed_schemas());
+        }
+        let mut combined = Vec::with_capacity(self.probed_schemas().len() + unprobed.len());
+        combined.extend_from_slice(self.probed_schemas());
+        for name in unprobed {
+            combined.push(TableSchema::new(name.clone(), Vec::new()));
+        }
+        std::borrow::Cow::Owned(combined)
+    }
+
+    /// True iff at least one relation remains admissible in `Mode::Write` (open relations are
+    /// still active, or at least one surfaced/probed non-view table is outside `pending_write_targets`).
+    #[must_use]
+    pub(crate) fn has_writable_target(&self) -> bool {
+        if self.allow_open_relations() {
+            return true;
+        }
+        let is_excluded = |raw: &str| {
+            let key = crate::TableName::for_dialect(raw, self.dialect);
+            self.pending_write_targets.contains(&key)
+        };
+        let has_probed_base = self.probed_schemas().iter().any(|sc| {
+            !sc.table_name.trim().is_empty()
+                && sc.relation_kind == crate::schema::RelationKind::BaseTable
+                && !is_excluded(&sc.table_name)
+        });
+        has_probed_base
+            || self
+                .unprobed_tables()
+                .into_iter()
+                .any(|name| !name.trim().is_empty() && !is_excluded(name))
+    }
+
     /// True iff `SHOW TABLES` discovered a genuinely empty database (`0` probed and `0` unprobed tables).
     #[must_use]
     pub fn is_empty_discovered_catalog(&self) -> bool {
@@ -383,6 +410,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     pub fn write_legal(&self) -> bool {
         !self.mutability.is_read_only()
             && !self.is_empty_discovered_catalog()
+            && self.has_writable_target()
             && !self.phase.write_confirm.is_vetoed()
             && !self.phase.commit.awaiting_verification()
             && !self.has_unprobed_rollback_seal()

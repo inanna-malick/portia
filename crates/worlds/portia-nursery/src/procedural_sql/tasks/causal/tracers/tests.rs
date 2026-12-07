@@ -109,11 +109,11 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
         ReceiptEvidence::OffDatabase,
     ] {
         for seed in [12, 13] {
-            let state = crate::procedural_sql::CausalWorldState {
-                projection: DbProjectionOp::Receiving { evidence },
-                disturbances: Default::default(),
-                operational_rows: 155.try_into().unwrap(),
-            };
+            let state = crate::procedural_sql::CausalWorldState::new(
+                DbProjectionOp::Receiving { evidence },
+                155.try_into().unwrap(),
+                Default::default(),
+            );
             let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, seed, state);
             let t = Tracer::from_world(world.operational());
             for beat in StoryBeat::ALL {
@@ -163,11 +163,7 @@ fn operational_tracer_reference_steps_replay_and_grade_the_live_cursor() {
         let world = ProceduralSqlWorld::try_from_causal(
             WorldPartition::CalibrationTrain,
             37,
-            CausalWorldState {
-                disturbances: Default::default(),
-                projection,
-                operational_rows: 160u16.try_into().unwrap(),
-            },
+            CausalWorldState::new(projection, 160u16.try_into().unwrap(), Default::default()),
         )
         .unwrap();
         let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
@@ -198,11 +194,7 @@ fn tree_at(projection: DbProjectionOp, seed: u64) -> crate::procedural_sql::Scen
     let world = ProceduralSqlWorld::try_from_causal(
         WorldPartition::CalibrationTrain,
         seed,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection,
-            operational_rows: 155u16.try_into().unwrap(),
-        },
+        CausalWorldState::new(projection, 155u16.try_into().unwrap(), Default::default()),
     )
     .unwrap();
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
@@ -311,7 +303,7 @@ fn dispatch_operator_can_hold_or_report_at_the_same_frontier_before_either_closi
         for wait in [false, true] {
             for late_miss in [false, true] {
                 let seed = 62 + u64::from(late_miss) + u64::from(wait) * 180_000;
-                let state = CausalWorldState { disturbances: Default::default(), projection: lag, operational_rows: 21.try_into().unwrap() };
+                let state = CausalWorldState::new(lag, 21.try_into().unwrap(), Default::default());
                 let world = ProceduralSqlWorld::try_from_causal(partition, seed, state).unwrap();
                 let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
                 let node = &tree.nodes[1];

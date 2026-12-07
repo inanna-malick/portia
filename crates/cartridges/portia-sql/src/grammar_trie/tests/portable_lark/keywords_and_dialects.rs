@@ -192,15 +192,15 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             panic!("expected Probe LarkGrammar on {dialect}");
         };
         verify_lark_suite(
-            format!("{dialect} open mixed-case probe"),
+            format!("{dialect} closed mixed-case unprobed probe"),
             probe_lark,
             vec![
-                "SHOW TABLES;\n</sql>".into(),
                 "DESCRIBE \"Items\";\n</sql>".into(),
-                "DESCRIBE items;\n</sql>".into(),
-                "DESCRIBE \"items\";\n</sql>".into(),
             ],
             vec![
+                "SHOW TABLES;\n</sql>".into(),
+                "DESCRIBE items;\n</sql>".into(),
+                "DESCRIBE \"items\";\n</sql>".into(),
                 "DESCRIBE order;\n</sql>".into(),
                 "DESCRIBE `items`;\n</sql>".into(),
             ],

@@ -24,7 +24,7 @@ impl Budget {
 
     fn for_typing(typing: &ScopedColumnTyping) -> Self {
         match typing.physical_scope {
-            Some(PhysicalScope::WideFrame(width)) => Self::for_width(width),
+            Some(PhysicalScope::WideFrame { width, .. }) => Self::for_width(width),
             Some(PhysicalScope::UsingGroup) => Self::Packed,
             Some(PhysicalScope::JoinedFrame { occupied }) if occupied & (0x3f_u64 << 52) == 0 => {
                 Self::Packed

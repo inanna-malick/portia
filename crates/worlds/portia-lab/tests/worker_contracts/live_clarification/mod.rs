@@ -259,11 +259,7 @@ fn physical_tree(partition: WorldPartition, projection: DbProjectionOp) -> Scena
     let world = ProceduralSqlWorld::from_causal(
         partition,
         77,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection,
-            operational_rows: 160.try_into().unwrap(),
-        },
+        CausalWorldState::new(projection, 160.try_into().unwrap(), Default::default()),
     );
     try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap()
 }

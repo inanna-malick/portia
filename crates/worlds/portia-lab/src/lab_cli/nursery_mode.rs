@@ -159,6 +159,7 @@ pub enum NurseryCommandMode {
         out_diagnosis_path: Option<PathBuf>,
         out_json: Option<PathBuf>,
         dialect_override: Option<NurseryDialect>,
+        entity_names_override: Option<EntityNameStyle>,
         prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
     },
     ShrinkFailures {
@@ -191,6 +192,7 @@ pub enum NurseryCommandMode {
         max_depth: usize,
         max_nodes: usize,
         blind_schema: bool,
+        entity_names: EntityNameStyle,
         synth_mode: NurserySynthMode,
         openai_model: Option<String>,
         luna_concurrency: usize,
@@ -216,6 +218,7 @@ pub enum NurseryCommandMode {
         episodes: usize,
         seed: Option<u64>,
         blind_schema: bool,
+        entity_names: EntityNameStyle,
         synth_mode: NurserySynthMode,
         openai_model: Option<String>,
         luna_concurrency: usize,
@@ -281,6 +284,7 @@ pub enum NurseryCommandMode {
         effective_self_check: bool,
         structural_only: bool,
         blind_schema: bool,
+        entity_names: EntityNameStyle,
         synth_mode: NurserySynthMode,
         openai_model: Option<String>,
         luna_concurrency: usize,
@@ -329,6 +333,7 @@ impl NurseryCommandMode {
             only_episode,
             only_node,
             blind_schema,
+            entity_names,
             failures_jsonl,
             spec_defects_jsonl,
             model,
@@ -417,6 +422,13 @@ impl NurseryCommandMode {
             .filter_map(|(flag, path)| path.map(|path| (flag, path)))
             .collect::<Vec<_>>();
             verify_shrink_paths(&inputs, &outputs)?;
+            if entity_names.is_some() {
+                ensure!(
+                    explicit_act != Some(NurseryActFilter::Transfer)
+                        || entity_names == Some(EntityNameStyle::RealisticCorporate),
+                    "external transfer uses pinned dataset entity names"
+                );
+            }
             return Ok(Self::DiagnoseFailures {
                 config: Box::new(ProceduralTreeRunConfig {
                     channel: parsed_channel,
@@ -429,6 +441,7 @@ impl NurseryCommandMode {
                     max_depth: user_turns.unwrap_or(DEFAULT_NURSERY_TREE_DEPTH).max(1),
                     max_total_nodes: max_nodes.max(1),
                     blind_schema,
+                    entity_names: entity_names.unwrap_or_default(),
                     structural_only,
                     model: normalize_model_identifier(&model),
                     cartridge: CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref()),
@@ -450,6 +463,7 @@ impl NurseryCommandMode {
                 out_diagnosis_path: out_diagnosis_json,
                 out_json,
                 dialect_override: dialect,
+                entity_names_override: entity_names,
                 prompt_surface,
             });
         }
@@ -549,6 +563,18 @@ impl NurseryCommandMode {
         if dialect.is_some() {
             ensure!(app_filter != NurseryAppFilter::RustAstHylo, "--dialect applies to the SQL nursery");
         }
+        if entity_names.is_some() {
+            ensure!(
+                app_filter == NurseryAppFilter::Sql && playtest_dir.is_none(),
+                "--entity-names applies to generated SQL sweeps, banks, and captures (--app sql)"
+            );
+            ensure!(
+                explicit_act != Some(NurseryActFilter::Transfer)
+                    || entity_names == Some(EntityNameStyle::RealisticCorporate),
+                "external transfer uses pinned dataset entity names"
+            );
+        }
+        let resolved_entity_names = entity_names.unwrap_or_default();
         if dialect == Some(NurseryDialect::Postgres) {
             ensure!(oracle_capture_out.is_none() && !build_calibration_bank,
                 "SQL cartridge calibration uses SQLite worlds");
@@ -920,6 +946,7 @@ impl NurseryCommandMode {
                 episodes: episodes.max(1),
                 seed,
                 blind_schema,
+                entity_names: resolved_entity_names,
                 synth_mode,
                 openai_model,
                 luna_concurrency: luna_concurrency.max(1),
@@ -962,6 +989,7 @@ impl NurseryCommandMode {
                 max_depth: eff_max_depth,
                 max_nodes: max_nodes.max(1),
                 blind_schema,
+                entity_names: resolved_entity_names,
                 synth_mode,
                 openai_model,
                 luna_concurrency: luna_concurrency.max(1),
@@ -1020,6 +1048,7 @@ impl NurseryCommandMode {
             effective_self_check,
             structural_only,
             blind_schema,
+            entity_names: resolved_entity_names,
             synth_mode,
             openai_model,
             luna_concurrency: luna_concurrency.max(1),

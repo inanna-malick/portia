@@ -4,11 +4,7 @@ use crate::procedural_sql::{
 };
 
 fn state(projection: DbProjectionOp) -> CausalWorldState {
-    CausalWorldState {
-        disturbances: Default::default(),
-        projection,
-        operational_rows: 155u16.try_into().unwrap(),
-    }
+    CausalWorldState::new(projection, 155u16.try_into().unwrap(), Default::default())
 }
 
 #[test]
@@ -263,7 +259,7 @@ async fn a_saved_operational_world_can_rehydrate_inside_a_single_thread_runtime(
 fn physical_row_counts_measure_shrink_progress_after_materialization() {
     let projection = DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false };
     let count = |rows: u16| {
-        let state = CausalWorldState { disturbances: Default::default(), projection, operational_rows: rows.try_into().unwrap() };
+        let state = CausalWorldState::new(projection, rows.try_into().unwrap(), Default::default());
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 8, state).unwrap();
         let snapshot = TypedDbSnapshot::capture(&world.open_in_memory().unwrap()).unwrap();
         let actual: usize = snapshot.tables.values().map(|table| table.rows.len()).sum();

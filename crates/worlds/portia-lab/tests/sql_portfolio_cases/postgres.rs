@@ -201,25 +201,27 @@ fn postgres_multi_table_grammars_fit_worker_symbol_and_byte_budgets() -> Result<
 
     const MAX_GRAMMAR_SOURCE_BYTES: usize = 3_000_000;
 
-    let mut billing_state = CausalWorldState {
-        disturbances: Default::default(),
-        projection: DbProjectionOp::Billing { retained_history: true },
-        operational_rows: NonZeroU16::new(160).unwrap(),
-    };
+    let mut billing_state = CausalWorldState::new(
+        DbProjectionOp::Billing {
+            retained_history: true,
+        },
+        NonZeroU16::new(160).unwrap(),
+        Default::default(),
+    );
     billing_state.disturbances.join_fanout = true;
     let billing = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 77, billing_state)?;
     let transfer_world = |fixture: ExternalTransferFixture| -> Result<ProceduralSqlWorld> {
         ProceduralSqlWorld::for_purpose(
             OperationalWorldPurpose::Transfer,
             fixture.seed(),
-            CausalWorldState {
-                disturbances: Default::default(),
-                projection: DbProjectionOp::Transfer {
+            CausalWorldState::new(
+                DbProjectionOp::Transfer {
                     fixture,
                     case: ExternalTransferCase::TimingA,
                 },
-                operational_rows: NonZeroU16::new(fixture.rows()).context("nonempty transfer rows")?,
-            },
+                NonZeroU16::new(fixture.rows()).context("nonempty transfer rows")?,
+                Default::default(),
+            ),
         )
     };
     let chinook = transfer_world(ExternalTransferFixture::Chinook)?;

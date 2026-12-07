@@ -30,6 +30,7 @@ impl ColumnKind {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     out: &mut String,
     relations: &[CompiledReadRelationSpec],
@@ -38,18 +39,33 @@ pub(super) fn emit(
     analytical: bool,
     using: Option<&AllSchemasUsing>,
     pairs: bool,
+    allow_open: bool,
 ) -> ScopedColumnTyping {
+    let untyped_indices: Vec<usize> = relations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (r.untyped_any && i < u64::BITS as usize).then_some(i))
+        .collect();
     let mut leaf = |kind: ColumnKind, name: &str| {
         let mut arms = Vec::new();
         for (index, relation) in relations.iter().enumerate() {
             if let Some(col) = kind.term(relation) {
                 let tbl = &relation.tbl_term_name;
                 arms.push(format!("( {tbl} QUALIFIER_DOT {col} ) %if bit_set({index})"));
-                arms.push(format!("{col} %if eq(_, {:#x})", 1u64 << index));
+                if relation.untyped_any {
+                    arms.push(format!("{col} %if bit_set({index})"));
+                } else {
+                    arms.push(format!("{col} %if eq(_, {:#x})", 1u64 << index));
+                }
             }
         }
         if let Some(col) = unique[kind as usize] {
-            arms.push(format!("{col} %if bit_count_ge(_, 2)"));
+            let guard = untyped_indices
+                .iter()
+                .fold("bit_count_ge(_, 2)".to_owned(), |g, &u| {
+                    format!("and(bit_clear({u}), {g})")
+                });
+            arms.push(format!("{col} %if {guard}"));
         }
         if arms.is_empty() {
             None
@@ -61,7 +77,10 @@ pub(super) fn emit(
     };
     let typing = ScopedColumnTyping {
         dialect,
-        physical_scope: Some(super::super::PhysicalScope::WideFrame(relations.len())),
+        physical_scope: Some(super::super::PhysicalScope::WideFrame {
+            width: relations.len(),
+            allow_open,
+        }),
         num_col_ref_rhs: leaf(ColumnKind::Numeric, "num"),
         non_num_col_ref_rhs: leaf(ColumnKind::NonNumeric, "other"),
         text_col_ref_rhs: leaf(ColumnKind::Text, "text"),

@@ -60,7 +60,7 @@ pub(super) enum PhysicalScope {
     Visible(u8),
     JoinedFrame { occupied: u64 },
     /// Wide catalog: the native argument holds only visible physical names.
-    WideFrame(usize),
+    WideFrame { width: usize, allow_open: bool },
 }
 
 /// A subquery inherits the number of scalar function or CAST calls available
@@ -117,8 +117,12 @@ impl ScopedColumnTyping {
             Some(PhysicalScope::JoinedFrame { .. }) => {
                 format!("( {ordinary} | pne_nested_{depth}{kind} )")
             }
-            Some(PhysicalScope::WideFrame(_)) => {
-                format!("( pne_nested_{depth}{kind} | op_{depth}u_{kind} )")
+            Some(PhysicalScope::WideFrame { allow_open, .. }) => {
+                if allow_open {
+                    format!("( pne_nested_{depth}{kind} | op_{depth}u_{kind} )")
+                } else {
+                    format!("pne_nested_{depth}{kind}")
+                }
             }
             None | Some(PhysicalScope::UsingGroup) => ordinary.to_owned(),
         }
@@ -436,7 +440,7 @@ fn discover_using_pairs(
     pairs
 }
 
-fn emit_open_alias_terminals(out: &mut String, alias_rule: &str) {
+pub(super) fn emit_implicit_alias_terminal(out: &mut String) {
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
         .iter()
         .map(|keyword| format!("{keyword:?}"))
@@ -444,15 +448,17 @@ fn emit_open_alias_terminals(out: &mut String, alias_rule: &str) {
         .join("|");
     let _ = writeln!(
         out,
-        concat!(
-            "CROSS_JOIN: /[ \\n]{{1,4}}(?:CROSS[ \\n]{{1,4}}JOIN|cross[ \\n]{{1,4}}join)[ \\n]{{1,4}}/\n",
-            "CORR_ALIAS_IDENT: IDENTIFIER & /(?-u:[a-zA-Z_][a-zA-Z0-9_]{{0,29}})/\n",
-            "IMPLICIT_ALIAS: /[ \\n]/ (CORR_ALIAS_IDENT & ~/(?i-u:{keywords})/)\n",
-            "{alias_rule}: K_AS CORR_ALIAS_IDENT | IMPLICIT_ALIAS"
-        ),
-        keywords = keywords,
-        alias_rule = alias_rule,
+        "IMPLICIT_ALIAS: \" \" (CORR_ALIAS_IDENT & ~/(?i-u:{keywords})/ & ~/(?-u:(?:ORDER|GROUP)[a-zA-Z0-9_]*)/)"
     );
+}
+
+fn emit_open_alias_terminals(out: &mut String, alias_rule: &str) {
+    out.push_str(concat!(
+        "CROSS_JOIN: /[ \\n]{1,4}(?:CROSS[ \\n]{1,4}JOIN|cross[ \\n]{1,4}join)[ \\n]{1,4}/\n",
+        "CORR_ALIAS_IDENT: IDENTIFIER & /(?-u:[a-zA-Z_][a-zA-Z0-9_]{0,29})/\n",
+    ));
+    emit_implicit_alias_terminal(out);
+    let _ = writeln!(out, "{alias_rule}: K_AS CORR_ALIAS_IDENT | IMPLICIT_ALIAS");
 }
 
 fn emit_open_independent_projection(out: &mut String, rule: &str, item: &str, neutral: &str) {
@@ -570,7 +576,7 @@ fn emit_empty_schema_open_select_rules(
         "sc_select_value col_alias_opt",
         ["sc_result_column", "agg_res_col", "result_column"],
         ["sc_d1_expr", "sc_arg1_projection", "arg1_value", "d1_agg_predicate"],
-        ["sc_ordering_term", "agg_ordering_term", "ordering_term"],
+        ["sc_ordering_term", "ordering_term"],
         false,
         false,
     );
@@ -584,7 +590,7 @@ fn emit_empty_schema_open_select_rules(
         );
         let _ = writeln!(
             out,
-            "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}agg_order: {aggregate}measure SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?"
+            "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?"
         );
         mealy_heads::emit_subquery(
             out,
@@ -603,7 +609,6 @@ fn emit_empty_schema_open_select_rules(
             ],
             [
                 &format!("{prefix}sc_order"),
-                &format!("{prefix}agg_order"),
                 &format!("{prefix}any_order"),
             ],
             false,
@@ -620,12 +625,19 @@ fn emit_empty_schema_open_select_rules(
 
     out.push_str(concat!(
         "limit_tail: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-        "op_agg_ord_term: agg_ordering_term | any_name SORT_DIR?\n",
+        "op_alias_agg_mark: agg_proj_expr OUTPUT_ALIAS\n",
         "op_grp_val: non_num_col_ref arg_arith_op agg_proj_expr | agg_proj_expr arg_arith_op non_num_col_ref\n",
         "op_grp_calc: op_grp_val | NUM_FUNC1_OPEN op_grp_val \")\" | ROUND_OPEN op_grp_val ( \",\" sc_arg0_num )? \")\" | CAST_OPEN op_grp_val K_AS type_name \")\"\n",
         "op_grp_mark: op_grp_calc col_alias_opt\n",
         "op_lit_col: literal_value col_alias_opt\n",
     ));
+    analytical::emit_marked_projection(
+        out,
+        "op_alias_agg_proj",
+        "agg_proj_expr",
+        "op_alias_agg_mark",
+        "agg_res_col",
+    );
     mealy_heads::emit_from_tails_ord_and_core(
         out,
         "fb_",
@@ -635,7 +647,6 @@ fn emit_empty_schema_open_select_rules(
         "having_expr",
         "agg_having_expr",
         "sc_ordering_term",
-        "op_agg_ord_term",
         "ordering_term",
         false,
         mealy_heads::OrderedEnd::OrderOnly,
@@ -663,9 +674,10 @@ fn emit_empty_schema_open_select_rules(
     emit_open_independent_projection(out, "op_sc_indep", "sc_result_column", "op_lit_col");
     emit_open_independent_projection(out, "op_agg_indep", "agg_res_col", "op_lit_col");
     out.push_str(concat!(
+        "op_alias_sorted_agg: K_SELECT SELECT_MODIFIER? op_alias_agg_proj_1 K_FROM table_name ( K_WHERE sc_expr )? ( K_HAVING agg_having_expr )? K_ORDER K_BY any_name SORT_DIR? limit_tail?\n",
         "op_indep_ord: K_SELECT SELECT_MODIFIER? ( op_sc_indep fb_f_sc_ord | op_agg_indep fb_f_agg_ord )\n",
         "op_indep_core: K_SELECT SELECT_MODIFIER? ( op_sc_indep fb_f_sc_core | op_agg_indep fb_f_agg_core )\n",
-        "op_flat_ord: select_single_ordered | op_indep_ord\n",
+        "op_flat_ord: select_single_ordered | op_indep_ord | op_alias_sorted_agg\n",
         "op_flat_core: select_single_core | op_indep_core\n",
         "op_flat_compound: op_flat_core COMPOUND_OP op_flat_ord\n",
         "op_derived_src: \"(\" ( op_flat_ord | op_flat_compound ) \")\" anal_alias? oj_1\n",
@@ -679,7 +691,6 @@ fn emit_empty_schema_open_select_rules(
         "having_expr",
         "agg_having_expr",
         "sc_ordering_term",
-        "op_agg_ord_term",
         "ordering_term",
         false,
         mealy_heads::OrderedEnd::OrderOnly,
@@ -714,7 +725,7 @@ fn emit_empty_schema_open_select_rules(
         "op_compound: op_arm_core COMPOUND_OP op_arm_ord\n",
         "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item ){0,9}\n",
         "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) ){0,4} col_alias_opt\n",
-        "analytical_without_with: op_indep_ord | op_derived_ord | op_compound | anal_scalar_row\n",
+        "analytical_without_with: op_indep_ord | op_alias_sorted_agg | op_derived_ord | op_compound | anal_scalar_row\n",
         "OPEN_CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
         "anal_cte_cols: \"(\" any_name ( \",\" any_name ){0,9} \")\"\n",
         "anal_first_cte: OPEN_CTE_NAME anal_cte_cols? CTE_AS_OPEN op_arm_ord \")\"\n",
@@ -736,7 +747,7 @@ fn emit_subquery_with_open_branch(
     single_expr: &str,
     projections: [&str; 3],
     clauses: [&str; 4],
-    ordering: [&str; 3],
+    ordering: [&str; 2],
     allow_correlation: bool,
     scoped_physical: bool,
 ) {
@@ -782,7 +793,6 @@ fn emit_open_select_arm_pair(
         &format!("{fam}having_expr"),
         &format!("{fam}agg_having_expr"),
         &format!("{fam_sc}ordering_term"),
-        "op_agg_ord_term",
         &format!("{fam}ordering_term"),
         false,
         mealy_heads::OrderedEnd::OrderOnly,
@@ -986,7 +996,6 @@ fn emit_open_unprobed_supplement(
         } else {
             "qualified_star"
         };
-        out.push_str("op_agg_ord_term: anal_agg_ordering_term | any_name SORT_DIR?\n");
         ("anal_", "anal_sc_", star)
     } else {
         let fused = wide_read && epoch_anti_replay::lexical_qualifiers(dedup_schemas, dialect);
@@ -1018,7 +1027,6 @@ fn emit_open_unprobed_supplement(
         };
         expr_family::emit_full_scoped_select_exprs(out, "op_", "op_sc_", &op_typing, "op_qual_star", false);
         expr_family::emit_bounded_predicates(out, "op_sc_", &op_typing);
-        out.push_str("op_agg_ord_term: op_agg_ordering_term | any_name SORT_DIR?\n");
         ("op_", "op_sc_", "op_qual_star")
     };
 
@@ -1086,7 +1094,7 @@ fn emit_open_unprobed_supplement(
             );
         }
 
-        let (single_sc, sc_item, agg_item, any_item, grp_expr, hav_expr, agg_hav, sc_ord, agg_ord, any_ord) =
+        let (single_sc, sc_item, agg_item, any_item, grp_expr, hav_expr, agg_hav, sc_ord, any_ord) =
             match budget {
                 SubqueryBudget::Full => (
                     format!("{fam_sc}select_value col_alias_opt"),
@@ -1097,7 +1105,6 @@ fn emit_open_unprobed_supplement(
                     format!("{fam}arg1_value"),
                     format!("{fam}d1_agg_predicate"),
                     format!("{fam_sc}ordering_term"),
-                    "op_agg_ord_term".to_string(),
                     format!("{fam}ordering_term"),
                 ),
                 SubqueryBudget::NoCalls | SubqueryBudget::OneCall => {
@@ -1120,7 +1127,6 @@ fn emit_open_unprobed_supplement(
                             "{p}agg_col: {agg_arg}inner col_alias_opt\n",
                             "{p}any_col: {p}sc_col | {p}agg_col\n",
                             "{p}sc_order: {sc_arg}arith SORT_DIR?\n",
-                            "{p}agg_order: {agg_arg}measure SORT_DIR?\n",
                             "{p}any_order: {fam}arg{d}_arith SORT_DIR?"
                         ),
                         p = p,
@@ -1139,7 +1145,6 @@ fn emit_open_unprobed_supplement(
                         format!("{fam}arg{d}_value"),
                         format!("{agg_arg}predicate"),
                         format!("{p}sc_order"),
-                        format!("{p}agg_order"),
                         format!("{p}any_order"),
                     )
                 }
@@ -1156,10 +1161,9 @@ fn emit_open_unprobed_supplement(
                     "{sub}source: K_FROM {src} ( K_WHERE {pred} )?\n",
                     "{sub}group: K_GROUP K_BY {grp} ( \",\" {grp} ){{0,4}} ( K_HAVING {hav} )?\n",
                     "{sub}ord_sc: ( K_ORDER K_BY {sc_ord} ( \",\" {sc_ord} )? )? subq_limit_opt\n",
-                    "{sub}ord_agg: ( K_ORDER K_BY {agg_ord} ( \",\" {agg_ord} )? )? subq_limit_opt\n",
                     "{sub}ord_any: ( K_ORDER K_BY {any_ord} ( \",\" {any_ord} )? )? subq_limit_opt\n",
                     "{sub}from_sc: {sub}source ( {sub}group {sub}ord_any | {sub}ord_sc )\n",
-                    "{sub}from_agg: {sub}source ( {sub}group {sub}ord_any | ( K_HAVING {agg_hav} )? {sub}ord_agg )\n",
+                    "{sub}from_agg: {sub}source ( {sub}group ( K_ORDER K_BY {any_ord} ( \",\" {any_ord} )? )? | K_HAVING {agg_hav} )? subq_limit_opt\n",
                     "{sub}from_grp: {sub}source {sub}group {sub}ord_any"
                 ),
                 sub = sub,
@@ -1169,7 +1173,6 @@ fn emit_open_unprobed_supplement(
                 hav = hav_expr,
                 agg_hav = agg_hav,
                 sc_ord = sc_ord,
-                agg_ord = agg_ord,
                 any_ord = any_ord,
             );
             let exists_list = format!("{sub}exists_list");
@@ -1350,6 +1353,7 @@ pub(super) fn emit_select_scoping_rules(
     has_catalog_columns: bool,
     scoped_read: bool,
     wide_read: bool,
+    allow_open_relations: bool,
 ) -> QualifiedColumnRules {
     if dedup_schemas.is_empty() {
         return emit_empty_schema_open_select_rules(out, emit_full_select_scoping, analytical);
@@ -1402,7 +1406,12 @@ pub(super) fn emit_select_scoping_rules(
     }
     let allow_correlation =
         analytical && has_catalog_columns && epoch_scope.required_unread_tables.is_none();
-    emit_subquery_with_open_branch(
+    let emit_subq = if allow_open_relations {
+        emit_subquery_with_open_branch
+    } else {
+        mealy_heads::emit_subquery
+    };
+    emit_subq(
         out,
         "",
         "sc_select_value col_alias_opt",
@@ -1413,7 +1422,7 @@ pub(super) fn emit_select_scoping_rules(
             "subq_expr",
             "agg_having_expr",
         ],
-        ["sc_ordering_term", "agg_ordering_term", "ordering_term"],
+        ["sc_ordering_term", "ordering_term"],
         allow_correlation,
         scoped_read,
     );
@@ -1422,8 +1431,8 @@ pub(super) fn emit_select_scoping_rules(
         let scalar = format!("sc_arg{depth}_");
         let aggregate = format!("{prefix}agg_");
         let _ = writeln!(out, "{prefix}sc_col: catalog_wildcard | ( {scalar}projection | {scalar}window ) col_alias_opt\n{prefix}agg_col: {aggregate}inner col_alias_opt\n{prefix}any_col: {prefix}sc_col | {prefix}agg_col");
-        let _ = writeln!(out, "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}agg_order: {aggregate}measure SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?");
-        emit_subquery_with_open_branch(
+        let _ = writeln!(out, "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?");
+        emit_subq(
             out,
             &prefix,
             &format!("( {scalar}projection | {scalar}window ) col_alias_opt"),
@@ -1440,7 +1449,6 @@ pub(super) fn emit_select_scoping_rules(
             ],
             [
                 &format!("{prefix}sc_order"),
-                &format!("{prefix}agg_order"),
                 &format!("{prefix}any_order"),
             ],
             false,
@@ -1464,19 +1472,22 @@ pub(super) fn emit_select_scoping_rules(
                 false,
                 scoped_read,
                 wide_read,
+                allow_open_relations,
             );
         }
-        let _ = emit_open_unprobed_supplement(
-            out,
-            dedup_schemas,
-            &rel_specs,
-            dialect,
-            emit_full_select_scoping,
-            analytical,
-            !emit_full_select_scoping && analytical,
-            scoped_read,
-            wide_read,
-        );
+        if allow_open_relations {
+            let _ = emit_open_unprobed_supplement(
+                out,
+                dedup_schemas,
+                &rel_specs,
+                dialect,
+                emit_full_select_scoping,
+                analytical,
+                !emit_full_select_scoping && analytical,
+                scoped_read,
+                wide_read,
+            );
+        }
         return qual_rules;
     }
 
@@ -1492,22 +1503,26 @@ pub(super) fn emit_select_scoping_rules(
     let unique_columns = multi_join::unique_join_columns(&rel_specs);
     let analytical_root = analytical && epoch_scope.required_unread_tables.is_none();
     let extra = if analytical_root {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join, scoped_read, wide_read);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, partition, has_catalog_columns, (rel_specs.len() >= 2).then_some(&unique_columns), separate_join, scoped_read, wide_read, allow_open_relations);
         " | analytical_root_select"
     } else {
         ""
     };
-    let open_extra = emit_open_unprobed_supplement(
-        out,
-        dedup_schemas,
-        &rel_specs,
-        dialect,
-        true,
-        analytical,
-        analytical_root,
-        scoped_read,
-        wide_read,
-    );
+    let open_extra = if allow_open_relations {
+        emit_open_unprobed_supplement(
+            out,
+            dedup_schemas,
+            &rel_specs,
+            dialect,
+            true,
+            analytical,
+            analytical_root,
+            scoped_read,
+            wide_read,
+        )
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         "select_stmt\t: select_single_ordered{}{extra}{open_extra}",
@@ -1551,6 +1566,7 @@ pub(super) fn emit_select_scoping_rules(
         analytical && epoch_scope.required_unread_tables.is_none(),
         scoped_read,
         wide_read,
+        allow_open_relations,
     );
     qual_rules
 }

@@ -95,6 +95,7 @@ type RejectedStatements = BTreeMap<String, Option<(crate::SqlWriteOp, &'static s
 #[derive(Debug, Clone)]
 pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) catalog_discovered: bool,
+    pub(super) surfaced_tables: BTreeSet<TableName>,
     pub(super) probed_tables: BTreeSet<TableName>,
     pub(super) operator_vetoed: bool,
     pub(super) write_policy: SessionWritePolicy,
@@ -130,6 +131,7 @@ impl ShadowSqliteEpistemicModel {
         notes_rows.insert(1, "seed-0".to_string());
         Self {
             catalog_discovered: false,
+            surfaced_tables: BTreeSet::new(),
             probed_tables: BTreeSet::new(),
             operator_vetoed: false,
             write_policy,
@@ -156,11 +158,13 @@ impl ShadowSqliteEpistemicModel {
 }
 
 impl ShadowSqliteEpistemicModel {
-    const ALL_TABLES: [&'static str; 3] = ["accounts", "audit_log", "notes"];
+    pub(super) const ALL_TABLES: [&'static str; 3] = ["accounts", "audit_log", "notes"];
 
     pub(super) fn observe_probed_table(&mut self, table: &str) {
         self.catalog_discovered = true;
-        if self.probed_tables.insert(TableName::from(table)) {
+        let tbl = TableName::from(table);
+        self.surfaced_tables.insert(tbl.clone());
+        if self.probed_tables.insert(tbl) {
             self.rejected_write_ops_at_version = None;
             self.nonverify_reads_at_version = None;
         }
@@ -331,7 +335,14 @@ impl ShadowSqliteEpistemicModel {
         };
         let blind_rollback =
             self.pending_write == crate::PendingWriteObligation::UnresolvedRollback && !data_observed;
+        let allow_open_relations =
+            !self.catalog_discovered || self.surfaced_tables.len() < Self::ALL_TABLES.len();
+        let has_writable_target = allow_open_relations
+            || Self::ALL_TABLES
+                .iter()
+                .any(|t| !self.pending_write_verifications.contains(&TableName::from(*t)));
         let write_ok = !self.write_policy.is_read_only()
+            && has_writable_target
             && !self.operator_vetoed
             && !unverified_write
             && !unprobed_rollback_seal
@@ -401,6 +412,7 @@ impl ShadowSqliteEpistemicModel {
 
     pub(super) fn reset_candidate_rows_preserve_ledger(&mut self) {
         self.catalog_discovered = false;
+        self.surfaced_tables.clear();
         self.probed_tables.clear();
         self.reset_task();
     }

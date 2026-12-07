@@ -25,12 +25,14 @@ use super::{
 
 /// A self-referencing physical relation can occupy both ends of the closed
 /// self-FK production. Its bare columns consequently have two possible owners.
+/// Unprobed 0-column stubs (`untyped_any`) are guarded per-frame at the bitmask
+/// leaf rather than erasing unambiguous ownership across probed tables.
 pub(super) fn unique_join_columns(relations: &[CompiledReadRelationSpec]) -> BTreeSet<&str> {
-    if relations.len() < 2 || relations.iter().any(|relation| relation.untyped_any) {
+    if relations.len() < 2 || relations.iter().all(|relation| relation.untyped_any) {
         return BTreeSet::new();
     }
     let mut owners = BTreeMap::<&str, usize>::new();
-    for relation in relations {
+    for relation in relations.iter().filter(|relation| !relation.untyped_any) {
         for key in &relation.col_keys {
             *owners.entry(key).or_default() += 1 + usize::from(relation.has_self_fk);
         }
@@ -57,6 +59,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     analytical_aliases: bool,
     scoped_read: bool,
     wide_read: bool,
+    allow_open_relations: bool,
 ) {
     let multi_table_available = rel_specs.len() >= 2;
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
@@ -171,6 +174,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
         }
     }
 
+    let any_untyped = rel_specs.iter().any(|r| r.untyped_any);
     let mut join_typing = match partition {
         SelectExprColumnPartition::AllUntyped => {
             let mut parts = Vec::new();
@@ -178,8 +182,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 parts.push("qual_any_col".to_string());
             }
             parts.extend(self_any_parts);
-            if let Some(u_nn) = uniq_non_num_term {
-                parts.push(u_nn.to_string());
+            if !any_untyped {
+                if let Some(u_nn) = uniq_non_num_term {
+                    parts.push(u_nn.to_string());
+                }
             } else if multi_table_available && dedup_schemas.iter().any(|sc| sc.columns.is_empty())
             {
                 parts.push("non_num_column_name".to_string());
@@ -200,8 +206,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 num_parts.push("qual_num_col".to_string());
             }
             num_parts.extend(self_num_parts);
-            if let Some(u_n) = uniq_num_term {
-                num_parts.push(u_n.to_string());
+            if !any_untyped {
+                if let Some(u_n) = uniq_num_term {
+                    num_parts.push(u_n.to_string());
+                }
             }
 
             let mut non_num_parts = Vec::new();
@@ -209,8 +217,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 non_num_parts.push("qual_non_num_col".to_string());
             }
             non_num_parts.extend(self_non_num_parts);
-            if let Some(u_nn) = uniq_non_num_term {
-                non_num_parts.push(u_nn.to_string());
+            if !any_untyped {
+                if let Some(u_nn) = uniq_non_num_term {
+                    non_num_parts.push(u_nn.to_string());
+                }
             }
 
             let mut text_parts = Vec::new();
@@ -218,8 +228,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 text_parts.push("qual_text_col".to_string());
             }
             text_parts.extend(self_text_parts);
-            if let Some(u_tx) = uniq_text_term {
-                text_parts.push(u_tx.to_string());
+            if !any_untyped {
+                if let Some(u_tx) = uniq_text_term {
+                    text_parts.push(u_tx.to_string());
+                }
             }
 
             let mut bool_parts = Vec::new();
@@ -227,8 +239,10 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 bool_parts.push("qual_bool_col".to_string());
             }
             bool_parts.extend(self_bool_parts);
-            if let Some(u_b) = uniq_bool_term {
-                bool_parts.push(u_b.to_string());
+            if !any_untyped {
+                if let Some(u_b) = uniq_bool_term {
+                    bool_parts.push(u_b.to_string());
+                }
             }
 
             if !bounded && num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
@@ -398,6 +412,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             analytical_aliases && dedup_schemas.iter().any(|sc| !sc.columns.is_empty()),
             all_schemas_using,
             !discovered_pairs.is_empty(),
+            allow_open_relations,
         ))
     } else {
         emit_from_tails_ord_and_core(
@@ -409,7 +424,6 @@ pub(super) fn emit_homonym_qualified_join_rules(
             "jn_having_expr",
             "jn_agg_having_expr",
             "jn_sc_ordering_term",
-            "jn_agg_ordering_term",
             "jn_ordering_term",
             false,
             OrderedEnd::OrderOrCompound,

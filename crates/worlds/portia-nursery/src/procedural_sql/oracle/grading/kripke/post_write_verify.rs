@@ -289,11 +289,17 @@ mod tests {
             CausalWorldState, DbProjectionOp, NurseryDatabaseSweep, NurseryDialect, ProceduralSqlWorld, WorldPartition,
         };
         let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
-        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 72, CausalWorldState {
-            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
-            disturbances: Default::default(),
-            operational_rows: 160u16.try_into()?,
-        })?;
+        let world = ProceduralSqlWorld::try_from_causal(
+            WorldPartition::HeldOutEval,
+            72,
+            CausalWorldState::new(
+                DbProjectionOp::Cohort {
+                    unfinished_jobs: true,
+                },
+                160u16.try_into()?,
+                Default::default(),
+            ),
+        )?;
         let db = sweep.world(&world)?.fork()?.open()?;
         db.execute_raw_setup("CREATE TABLE fiber_counter(id INTEGER PRIMARY KEY, n INTEGER);
             INSERT INTO fiber_counter VALUES (1,3),(2,NULL)")?;
@@ -396,11 +402,18 @@ mod tests {
             NodeEvalVerdict, NodeSubmission, OracleFailure, ProceduralSqlWorld, TraceSteps,
             WorldPartition,
         };
-        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
-            projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
-            operational_rows: std::num::NonZeroU16::new(160).unwrap(),
-            disturbances: Default::default(),
-        });
+        let world = ProceduralSqlWorld::from_causal(
+            WorldPartition::HeldOutEval,
+            77,
+            CausalWorldState::new(
+                DbProjectionOp::Workspace {
+                    open_invoice: false,
+                    staging_failure: false,
+                },
+                std::num::NonZeroU16::new(160).unwrap(),
+                Default::default(),
+            ),
+        );
         let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
         let names = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational());
         let account = qi(names.account[0]);

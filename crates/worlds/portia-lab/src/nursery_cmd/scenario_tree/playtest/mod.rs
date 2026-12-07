@@ -279,7 +279,13 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         } else {
             NurseryActFilter::Early
         });
-        build_act_trees_for_filter_and_channel(channel, filt, seed, blind_schema)
+        build_act_trees_for_filter_and_channel(
+            channel,
+            filt,
+            seed,
+            blind_schema,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
     };
     ensure!(
         !candidate_trees.is_empty(),
@@ -712,10 +718,17 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
         tree::try_operational_tree, CausalAskAssessment, CausalWorldState, DbProjectionOp, ProceduralSqlWorld,
         ReceiptEvidence, WorldPartition};
 
-    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
-        disturbances: Default::default(), operational_rows: 160.try_into()?,
-        projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
-    });
+    let world = ProceduralSqlWorld::from_causal(
+        WorldPartition::HeldOutEval,
+        77,
+        CausalWorldState::new(
+            DbProjectionOp::Receiving {
+                evidence: ReceiptEvidence::OffDatabase,
+            },
+            160.try_into()?,
+            Default::default(),
+        ),
+    );
     let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     let partial = "Which off-database evidence should I check?";
     tree.nodes[1].scenario.ask_grounding.as_mut().unwrap().otherwise_reply = Some(partial.into());

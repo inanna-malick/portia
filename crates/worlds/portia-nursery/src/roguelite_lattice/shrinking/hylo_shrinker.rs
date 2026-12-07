@@ -7,7 +7,10 @@ use std::ops::ControlFlow;
 use portia_core::domain::epistemic::BoundaryShrinkSource;
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ModifierCard, OperationalAnswerModifier, OperationalDisturbances};
+use crate::procedural_sql::{
+    CausalWorldState, DbProjectionOp, EntityNameStyle, ModifierCard, OperationalAnswerModifier,
+    OperationalDisturbances,
+};
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -178,6 +181,7 @@ pub enum OperationalShrinkAxis {
     NullableFacet,
     LinkedHistory,
     AnswerModifier(OperationalAnswerModifier),
+    EntityNames,
 }
 
 impl BoundaryShrinkSource for DbProjectionOp {
@@ -211,6 +215,15 @@ impl BoundaryShrinkSource for DbProjectionOp {
                 axis.set(&mut next, false);
                 remove(OperationalShrinkAxis::AnswerModifier(axis), next);
             }
+        }
+        if seed.projection.uses_entity_names() && seed.entity_names.is_realistic() {
+            covers.push((
+                OperationalShrinkAxis::EntityNames,
+                CausalWorldState {
+                    entity_names: EntityNameStyle::AnodyneFixture,
+                    ..*seed
+                },
+            ));
         }
         covers
     }
@@ -248,14 +261,18 @@ fn visit_coordinates<S: Clone + Ord, B>(
     None
 }
 
-/// Search the shared row budget and disturbance powerset, retaining each arm's
+/// Search the shared row budget, disturbance powerset, and entity-name realism, retaining each arm's
 /// intervention. Breadth-first traversal reaches a candidate only after visiting
 /// all points strictly below it. Reproduction need not be monotone.
 pub fn smallest_reproducing_causal_pair<W, E>(
     arms: [CausalWorldState; 2],
     mut replay: impl FnMut([CausalWorldState; 2]) -> Result<Option<W>, E>,
 ) -> Result<Option<([CausalWorldState; 2], W)>, E> {
-    let upper = (arms[0].operational_rows, arms[0].disturbances);
+    let upper = (
+        arms[0].operational_rows,
+        arms[0].disturbances,
+        arms[0].entity_names,
+    );
     if arms[0].calibration_baseline() != arms[1].calibration_baseline()
         || !arms[0].projection.differs_on_one_axis(arms[1].projection)
     {
@@ -264,14 +281,20 @@ pub fn smallest_reproducing_causal_pair<W, E>(
     let Some(original) = replay(arms)? else {
         return Ok(None);
     };
-    let floor = (NonZeroU16::MIN, OperationalDisturbances::default());
-    let smaller = visit_coordinates(floor, |&(rows, disturbances), queue| {
-        if (rows, disturbances) == upper {
+    let floor_names = if arms[0].projection.uses_entity_names() {
+        EntityNameStyle::AnodyneFixture
+    } else {
+        upper.2
+    };
+    let floor = (NonZeroU16::MIN, OperationalDisturbances::default(), floor_names);
+    let smaller = visit_coordinates(floor, |&(rows, disturbances, entity_names), queue| {
+        if (rows, disturbances, entity_names) == upper {
             return ControlFlow::Continue(());
         }
         let candidate = arms.map(|arm| CausalWorldState {
             operational_rows: rows,
             disturbances,
+            entity_names,
             ..arm
         });
         match replay(candidate) {
@@ -280,26 +303,37 @@ pub fn smallest_reproducing_causal_pair<W, E>(
             Ok(None) => {}
         }
         if rows < upper.0 {
-            queue.extend(rows.checked_add(1).map(|next| (next, disturbances)));
+            queue.extend(rows.checked_add(1).map(|next| (next, disturbances, entity_names)));
         }
         if !disturbances.nullable_facet && upper.1.nullable_facet {
-            queue.push_back((rows, OperationalDisturbances {
-                nullable_facet: true,
-                ..disturbances
-            }));
+            queue.push_back((
+                rows,
+                OperationalDisturbances {
+                    nullable_facet: true,
+                    ..disturbances
+                },
+                entity_names,
+            ));
         }
         if !disturbances.linked_history && upper.1.linked_history {
-            queue.push_back((rows, OperationalDisturbances {
-                linked_history: true,
-                ..disturbances
-            }));
+            queue.push_back((
+                rows,
+                OperationalDisturbances {
+                    linked_history: true,
+                    ..disturbances
+                },
+                entity_names,
+            ));
         }
         for modifier in OperationalAnswerModifier::ALL {
             if modifier.enabled(upper.1) && !modifier.enabled(disturbances) {
                 let mut next = disturbances;
                 modifier.set(&mut next, true);
-                queue.push_back((rows, next));
+                queue.push_back((rows, next, entity_names));
             }
+        }
+        if entity_names < upper.2 {
+            queue.push_back((rows, disturbances, EntityNameStyle::RealisticCorporate));
         }
         ControlFlow::Continue(())
     });

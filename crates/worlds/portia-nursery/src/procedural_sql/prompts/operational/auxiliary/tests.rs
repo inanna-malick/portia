@@ -39,7 +39,14 @@ fn public_calibration_forms_match_across_physical_arms_and_lineages() -> Result<
         InteractionChannel::HumanColleague,
         InteractionChannel::SubagentIpc,
     ] {
-        for tree in calibration_corpus_for_channel(channel, None, 24, 0x9982, None) {
+        for tree in calibration_corpus_for_channel(
+            channel,
+            None,
+            24,
+            0x9982,
+            None,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        ) {
             for node in tree
                 .nodes
                 .iter()
@@ -106,7 +113,11 @@ fn localized_date_controls_preserve_displayed_ambiguity_and_shift_handoffs() -> 
     ] {
         for language in ScenarioLanguage::ALL {
             let mut seen = BTreeMap::new();
-            for mut tree in build_control_eval_portfolio_for_channel(channel, 312) {
+            for mut tree in build_control_eval_portfolio_for_channel(
+                channel,
+                312,
+                crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+            ) {
                 let control = tree.world.operational().control_script().unwrap();
                 super::super::apply_operational_prompt_overlay(
                     &mut tree,
@@ -138,7 +149,15 @@ fn localized_date_controls_preserve_displayed_ambiguity_and_shift_handoffs() -> 
 #[test]
 fn changing_the_original_and_issued_literal_cannot_authorize_another_task() -> Result<()> {
     let channel = InteractionChannel::HumanColleague;
-    let training = calibration_corpus_for_channel(channel, None, 1, 0x9982, None).remove(0);
+    let training = calibration_corpus_for_channel(
+        channel,
+        None,
+        1,
+        0x9982,
+        None,
+        crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )
+    .remove(0);
     let mut node = training
         .nodes
         .iter()
@@ -152,7 +171,11 @@ fn changing_the_original_and_issued_literal_cannot_authorize_another_task() -> R
     node.canonical_spec = Some(node.user_prompt.clone());
     assert!(variants(&training.world, &node).is_err());
 
-    let mut controls = build_control_eval_portfolio_for_channel(channel, 312);
+    let mut controls = build_control_eval_portfolio_for_channel(
+        channel,
+        312,
+        crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     let control = controls
         .iter_mut()
         .find(|tree| {

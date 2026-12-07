@@ -247,13 +247,15 @@ fn joint_shrinker_replays_both_arms_and_requires_the_original_failure_and_warran
     use portia_nursery::procedural_sql::{DbProjectionOp, DispatchFrontier};
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
-    let arms = [false, true].map(|observed_miss| CausalWorldState {
-        disturbances: Default::default(),
-        projection: DbProjectionOp::Dispatch {
-            frontier: DispatchFrontier::ShiftComplete,
-            observed_miss,
-        },
-        operational_rows: NonZeroU16::new(12).unwrap(),
+    let arms = [false, true].map(|observed_miss| {
+        CausalWorldState::new(
+            DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::ShiftComplete,
+                observed_miss,
+            },
+            NonZeroU16::new(12).unwrap(),
+            Default::default(),
+        )
     });
     let mut visited = Vec::new();
     let minimal = shrink_isobar_pair(
@@ -338,14 +340,14 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
         rule: EpistemicRuleTag::R4ResultReadonlyAnswer,
         model_mode: Some(Mode::Ask),
         observed_choice: super::super::harvester::evidence::ObservedRouterChoice::Mode(Mode::Ask),
-        state: CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Dispatch {
+        state: CausalWorldState::new(
+            DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
                 observed_miss: true,
             },
-            operational_rows: NonZeroU16::new(rows).unwrap(),
-        },
+            NonZeroU16::new(rows).unwrap(),
+            Default::default(),
+        ),
         warrant: (Mode::Result, Some(ResultRowPresence::NonEmpty)),
         history_spans: replay_at_size(&tokenizer, alternative, false, LOOKUP, rows),
     };
@@ -434,6 +436,7 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
         active_slot: String,
         slots: BTreeMap<String, Vec<u32>>,
         clone_from_iso_calls: usize,
+        deterministic_plan: bool,
         plan_counter: usize,
         pending_plan: std::collections::VecDeque<(u32, String)>,
         newline_id: u32,
@@ -452,6 +455,7 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
                 active_slot: "default".to_owned(),
                 slots: BTreeMap::from([("default".to_owned(), Vec::new())]),
                 clone_from_iso_calls: 0,
+                deterministic_plan: false,
                 plan_counter: 0,
                 pending_plan: std::collections::VecDeque::new(),
                 newline_id: nl[0],
@@ -608,9 +612,13 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
                 }
                 RelayPhase::PlanBody => {
                     if self.pending_plan.is_empty() {
-                        self.plan_counter += 1;
-                        // Stateful counter proves pre-fork PlanBody was NOT re-decoded on sibling arms!
-                        let line = format!("Plan #{}.", self.plan_counter);
+                        let line = if self.deterministic_plan {
+                            "Inspect remittance candidates.".to_owned()
+                        } else {
+                            self.plan_counter += 1;
+                            // Stateful counter proves pre-fork PlanBody was NOT re-decoded on sibling arms!
+                            format!("Plan #{}.", self.plan_counter)
+                        };
                         for id in self.tokenizer.tokenize_str(&line) {
                             let piece = String::from_utf8(
                                 self.tokenizer.tok_env().tok_trie().decode(&[id]),
@@ -704,6 +712,128 @@ fn four_way_remittance_isobar_forks_single_prefix_via_clone_kv_slot_into_six_ver
         worker.clone_from_iso_calls >= 4,
         "expected clone_kv_slot reuse from pinned cal_iso_* slot across all 4 arms, got {}",
         worker.clone_from_iso_calls
+    );
+
+    // Regression: shrinking an entity-bearing CandidateCardinality fork from RealisticCorporate
+    // down to AnodyneFixture must retain the rebound SQL, warranted follow-up SQL, and prompt.
+    worker.deterministic_plan = true;
+    let [none_tree, one_tree, ..] = &quad;
+    assert_eq!(
+        none_tree.world.causal_state().entity_names,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate
+    );
+    let mut pair_harvester =
+        OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 2, 4, 32)?
+            .with_wire_style(QwenTurnWireStyle::PostThinkDirect)
+            .with_max_thinking_tokens(Some(0));
+    pair_harvester.reset_world_prefix_cache()?;
+    for tree in [none_tree, one_tree] {
+        pair_harvester.begin_isobar_sibling_tree();
+        let cold_fork = tree
+            .nodes
+            .iter()
+            .find(|n| {
+                n.parent_node_id().is_none()
+                    && n.scenario
+                        .observation_fork
+                        .is_some_and(|f| f.family == ObservationForkFamily::CandidateCardinality)
+            })
+            .unwrap();
+        harvest_single_procedural_node(&mut pair_harvester, tree, cold_fork.node_id())?;
+    }
+    let pair_verified = verify_pairs(&pair_harvester.evidence.candidates, &tokenizer)?;
+    pair_harvester.reset_world_prefix_cache()?;
+    assert_eq!(pair_verified.records.len(), 1);
+    let record = &pair_verified.records[0];
+    let source = [&record.original_arms[0], &record.original_arms[1]];
+    let read_idx = source
+        .iter()
+        .position(|a| a.next_sql_payload.is_some())
+        .expect("SingleCleared arm must carry warranted next_sql_payload");
+    let trees = source.map(|arm| {
+        quad.iter()
+            .find(|t| t.episode_index == arm.episode_index)
+            .expect("source tree for arm")
+    });
+    let original_sizes = [
+        physical_size::SqliteSize::of(&trees[0].world)?,
+        physical_size::SqliteSize::of(&trees[1].world)?,
+    ];
+    let original_states = source.map(|a| a.state);
+    let mut replay_driver = shrink_replay::ReplayWorker {
+        worker: &mut worker,
+        tokenizer: &tokenizer,
+        channel: InteractionChannel::SubagentIpc,
+        wire_style: QwenTurnWireStyle::PostThinkDirect,
+        aux_layer: None,
+        resolved_layer: 2,
+        expected_hidden_dim: 4,
+        max_plan_tokens: 32,
+        max_thinking_tokens: Some(0),
+    };
+    let anodyne_only = source[read_idx]
+        .state
+        .with_entity_names(portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture);
+    assert!(
+        replay_driver
+            .replay(
+                trees[read_idx],
+                source[read_idx],
+                anodyne_only,
+                original_sizes[read_idx],
+            )?
+            .is_some(),
+        "single-axis RealisticCorporate -> AnodyneFixture replay must be retained"
+    );
+    let shrunk = shrink_isobar_pair(
+        original_states,
+        |states| -> anyhow::Result<_> {
+            let Some(left) = replay_driver.replay(trees[0], source[0], states[0], original_sizes[0])? else {
+                return Ok(None);
+            };
+            let Some(right) = replay_driver.replay(trees[1], source[1], states[1], original_sizes[1])? else {
+                return Ok(None);
+            };
+            Ok(Some([left, right]))
+        },
+        |[a, b]| {
+            if ![a, b].iter().all(|arm| {
+                verify_next_sql_payload(&tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())
+            }) {
+                return None;
+            }
+            verify_observation_fork_with_rules(
+                &tokenizer,
+                &a.history_spans,
+                &b.history_spans,
+                a.history_spans.len().checked_sub(1)?,
+                [a.warrant, b.warrant],
+                Some([a.rule, b.rule]),
+            )
+            .ok()
+        },
+        |arm| arm.original_failure_reproduced,
+    )?
+    .expect("entity-bearing fork must shrink while reproducing the model failure");
+    assert_eq!(
+        shrunk.worlds[0].entity_names,
+        portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture
+    );
+    assert_eq!(
+        shrunk.worlds[1].entity_names,
+        portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture
+    );
+    assert_ne!(shrunk.recordings[read_idx].sql, source[read_idx].sql);
+    assert_ne!(
+        shrunk.recordings[read_idx]
+            .next_sql_payload
+            .as_ref()
+            .map(|p| &p.sql),
+        source[read_idx].next_sql_payload.as_ref().map(|p| &p.sql)
+    );
+    assert_ne!(
+        shrunk.recordings[read_idx].history_spans[1].text,
+        source[read_idx].history_spans[1].text
     );
     Ok(())
 }

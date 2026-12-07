@@ -512,7 +512,14 @@ fn sql_flight_deflate_payload_grades_kripke_under_50ms_exports_witness_and_drops
 
 #[test]
 fn sql_flight_grades_probe_continuation_operational_ask_reviews_and_post_write_read() -> Result<()> {
-    let corpus = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 4, 317, None);
+    let corpus = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        4,
+        317,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
 
     // 1. Turn-0 `Mode::Probe` continues through room completion instead of failing unconditionally:
     let (p_tree, p_node, p_sql) = corpus

@@ -99,6 +99,78 @@ impl DbProjectionOp {
             Self::Workspace { .. } | Self::WorkspaceDirectory { .. } => ArcTemplate::GovernedRemediation,
         }
     }
+
+    /// True when the projection seeds generated customer, project, or route labels.
+    #[must_use]
+    pub const fn uses_entity_names(self) -> bool {
+        match self {
+            Self::Transfer { .. } | Self::Dispatch { .. } | Self::Receiving { .. } => false,
+            Self::Billing { .. }
+            | Self::BillingRemittance { .. }
+            | Self::Cohort { .. }
+            | Self::CohortRollup { .. }
+            | Self::Rollup { .. }
+            | Self::Workspace { .. }
+            | Self::WorkspaceDirectory { .. } => true,
+        }
+    }
+}
+
+/// Ordered lexical realism of generated business, project, and route names (`AnodyneFixture < RealisticCorporate`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityNameStyle {
+    AnodyneFixture,
+    #[default]
+    RealisticCorporate,
+}
+
+impl EntityNameStyle {
+    pub const ALL: [Self; 2] = [Self::AnodyneFixture, Self::RealisticCorporate];
+
+    #[must_use]
+    pub const fn is_realistic(&self) -> bool {
+        matches!(self, Self::RealisticCorporate)
+    }
+
+    #[must_use]
+    pub const fn cli_slug(self) -> &'static str {
+        match self {
+            Self::AnodyneFixture => "anodyne-fixture",
+            Self::RealisticCorporate => "realistic-corporate",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "anodyne" | "anodyne-fixture" | "anodyne_fixture" | "fixture" => {
+                Some(Self::AnodyneFixture)
+            }
+            "realistic" | "realistic-corporate" | "realistic_corporate" | "corporate" => {
+                Some(Self::RealisticCorporate)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EntityNameStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.cli_slug())
+    }
+}
+
+impl std::str::FromStr for EntityNameStyle {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_flexible(raw).ok_or_else(|| {
+            format!(
+                "unknown entity name style `{raw}`; expected anodyne-fixture or realistic-corporate"
+            )
+        })
+    }
 }
 
 /// Independently removable changes to a procedurally generated business schema.
@@ -151,6 +223,7 @@ pub enum ShrinkCoordinate {
     JoinFanout,
     LaggingFrontier,
     BetweenTurnDrift,
+    EntityNames,
     OperationalRows { from: u16, to: u16 },
 }
 
@@ -165,7 +238,7 @@ impl OperationalDisturbances {
     ];
 
     /// Read one of the boolean coordinates in `ALL_AXES`.
-    /// Panics for the separate row-budget coordinate.
+    /// Panics for separate non-disturbance coordinates.
     pub(in crate::procedural_sql) fn get_axis(self, axis: ShrinkCoordinate) -> bool {
         match axis {
             ShrinkCoordinate::NullableFacet => self.nullable_facet,
@@ -174,12 +247,14 @@ impl OperationalDisturbances {
             ShrinkCoordinate::JoinFanout => self.join_fanout,
             ShrinkCoordinate::LaggingFrontier => self.lagging_frontier,
             ShrinkCoordinate::BetweenTurnDrift => self.between_turn_drift,
-            ShrinkCoordinate::OperationalRows { .. } => panic!("row budget is not a disturbance axis"),
+            ShrinkCoordinate::EntityNames | ShrinkCoordinate::OperationalRows { .. } => {
+                panic!("coordinate is not a disturbance axis")
+            }
         }
     }
 
     /// Set one of the boolean coordinates in `ALL_AXES`.
-    /// Panics for the separate row-budget coordinate.
+    /// Panics for separate non-disturbance coordinates.
     pub(in crate::procedural_sql) fn with_axis(mut self, axis: ShrinkCoordinate, enabled: bool) -> Self {
         match axis {
             ShrinkCoordinate::NullableFacet => self.nullable_facet = enabled,
@@ -188,7 +263,9 @@ impl OperationalDisturbances {
             ShrinkCoordinate::JoinFanout => self.join_fanout = enabled,
             ShrinkCoordinate::LaggingFrontier => self.lagging_frontier = enabled,
             ShrinkCoordinate::BetweenTurnDrift => self.between_turn_drift = enabled,
-            ShrinkCoordinate::OperationalRows { .. } => panic!("row budget is not a disturbance axis"),
+            ShrinkCoordinate::EntityNames | ShrinkCoordinate::OperationalRows { .. } => {
+                panic!("coordinate is not a disturbance axis")
+            }
         }
         self
     }
@@ -232,9 +309,31 @@ pub struct CausalWorldState {
     pub operational_rows: NonZeroU16,
     #[serde(default, skip_serializing_if = "OperationalDisturbances::is_empty")]
     pub disturbances: OperationalDisturbances,
+    #[serde(default, skip_serializing_if = "EntityNameStyle::is_realistic")]
+    pub entity_names: EntityNameStyle,
 }
 
 impl CausalWorldState {
+    #[must_use]
+    pub const fn new(
+        projection: DbProjectionOp,
+        operational_rows: NonZeroU16,
+        disturbances: OperationalDisturbances,
+    ) -> Self {
+        Self {
+            projection,
+            operational_rows,
+            disturbances,
+            entity_names: EntityNameStyle::RealisticCorporate,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_entity_names(mut self, entity_names: EntityNameStyle) -> Self {
+        self.entity_names = entity_names;
+        self
+    }
+
     /// Neutralize the nominated database intervention while preserving every shared physical coordinate.
     pub const fn calibration_baseline(mut self) -> Self {
         self.projection = self.projection.fold_baseline();

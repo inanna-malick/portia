@@ -340,9 +340,17 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
 fn both_missing_contract_endpoints_are_attained_by_admissible_saturday_enrollments() -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
     use portia_sql::SqlScalar;
-    let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 77,
-        CausalWorldState { projection: DbProjectionOp::Billing { retained_history: false },
-            operational_rows: 160u16.try_into()?, disturbances: Default::default() })?;
+    let world = ProceduralSqlWorld::try_from_causal(
+        WorldPartition::CalibrationTrain,
+        77,
+        CausalWorldState::new(
+            DbProjectionOp::Billing {
+                retained_history: false,
+            },
+            160u16.try_into()?,
+            Default::default(),
+        ),
+    )?;
     world.verify_witnesses()?;
     let tree = tree::operational_tree(world, InteractionChannel::HumanColleague, 0);
     let model = tree.world.operational();

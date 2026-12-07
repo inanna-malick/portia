@@ -100,10 +100,18 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Jobs {
             ["ci_task_log", "task_no", "invoked_at_sec", "exited_at_sec"],
             ["pipeline_invocations", "invocation_ref", "begun_epoch", "completed_epoch"],
         ]),
-        scope: super::project(w, prefix, match w.partition {
-            WorldPartition::CalibrationTrain => &["Afterglow", "Crossfade", "Daybreak", "Nightfall", "Seabird", "Sunrise"],
-            WorldPartition::HeldOutEval => &["Beacon", "Compass", "Lantern", "Meridian", "Orbit", "Relay"],
-        }),
+        scope: super::project(
+            w,
+            prefix,
+            match w.partition {
+                WorldPartition::CalibrationTrain => "fixture_reel",
+                WorldPartition::HeldOutEval => "fixture_build",
+            },
+            match w.partition {
+                WorldPartition::CalibrationTrain => &["Afterglow", "Crossfade", "Daybreak", "Nightfall", "Seabird", "Sunrise"],
+                WorldPartition::HeldOutEval => &["Beacon", "Compass", "Lantern", "Meridian", "Orbit", "Relay"],
+            },
+        ),
         noun,
         batch,
         key,

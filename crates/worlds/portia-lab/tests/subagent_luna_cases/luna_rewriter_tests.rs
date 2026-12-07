@@ -132,15 +132,52 @@ fn fresh_capture_and_published_bank_share_one_render_per_public_prefix() -> Resu
 
     let seed = DEFAULT_ORACLE_CAPTURE_SEED;
     let channel = InteractionChannel::HumanColleague;
-    let original = calibration_corpus_for_channel(channel, None, 4, seed, None);
+    let original = calibration_corpus_for_channel(
+        channel,
+        None,
+        4,
+        seed,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     for publish in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
         let rw = SharedRewriteTransport::new(VaryingRewrite(Arc::clone(&calls)), "mock");
         let rendered = if publish {
-            let mut bank = build_calibration_scenario_bank_for_channel(channel, None, 4, seed, Some(&rw), 4, false)?;
+            let mut bank = build_calibration_scenario_bank_for_channel(
+                channel,
+                None,
+                4,
+                seed,
+                Some(&rw),
+                4,
+                false,
+                portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+            )?;
             let signed: NurseryScenarioBankJson = serde_json::from_value(serde_json::to_value(&bank)?)?;
-            let (units, _, _) = build_procedural_work_units(channel, None, 4, seed, Some(&signed.trees), None, 4, false)?;
-            assert!(build_procedural_work_units(channel, None, 4, seed, Some(&signed.trees), Some(&rw), 4, false).is_err());
+            let (units, _, _) = build_procedural_work_units(
+                channel,
+                None,
+                4,
+                seed,
+                Some(&signed.trees),
+                None,
+                4,
+                false,
+                portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+            )?;
+            assert!(build_procedural_work_units(
+                channel,
+                None,
+                4,
+                seed,
+                Some(&signed.trees),
+                Some(&rw),
+                4,
+                false,
+                portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+            )
+            .is_err());
             let divergent = bank.trees.iter_mut().flat_map(|tree| &mut tree.nodes)
                 .find(|node| node.scenario.observation_fork.is_some_and(|fork| fork.family == ObservationForkFamily::SessionAccess))
                 .expect("access fork");
@@ -148,7 +185,18 @@ fn fresh_capture_and_published_bank_share_one_render_per_public_prefix() -> Resu
             assert!(bank.content_identity().unwrap_err().to_string().contains("different stored utterances"));
             units
         } else {
-            build_procedural_work_units(channel, None, 4, seed, None, Some(&rw), 4, false)?.0
+            build_procedural_work_units(
+                channel,
+                None,
+                4,
+                seed,
+                None,
+                Some(&rw),
+                4,
+                false,
+                portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+            )?
+            .0
         };
         let mut issued = BTreeMap::new();
         let mut repeated_families = BTreeSet::new();
@@ -267,6 +315,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
+        ..Default::default()
     }.materialize();
     let mut mod_node = mod_tree.nodes[0].clone();
     mod_node.session.actor.actor_traits = vec![
@@ -369,6 +418,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
+        ..Default::default()
     }.materialize();
     let root = &base_tree.nodes[0];
 
@@ -412,6 +462,7 @@ fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
         max_depth: 2,
         max_total_nodes: 4,
         blind_schema: true,
+        ..Default::default()
     }.materialize();
     let primary_tbl = blind_tree.world.all_table_names()[0].clone();
     let inv = blind_tree.world.identifier_inventory();
@@ -578,6 +629,7 @@ for line in sys.stdin:
             Some(&rw_pass),
             2,
             false,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
         )
         .expect("oracle_capture procedural work units with luna rewriter");
     assert_eq!(eps, 1);

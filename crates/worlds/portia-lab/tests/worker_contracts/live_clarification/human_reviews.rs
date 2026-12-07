@@ -64,18 +64,18 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
     let world = ProceduralSqlWorld::from_causal(
         WorldPartition::HeldOutEval,
         0x53d63a28c678e7ee,
-        CausalWorldState {
-            projection: DbProjectionOp::Cohort {
+        CausalWorldState::new(
+            DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
-            operational_rows: 581.try_into()?,
-            disturbances: OperationalDisturbances {
+            581.try_into()?,
+            OperationalDisturbances {
                 lagging_frontier: true,
                 linked_history: true,
                 nullable_facet: true,
                 ..Default::default()
             },
-        },
+        ),
     );
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 3)?;
     let temp = tempfile::tempdir()?;

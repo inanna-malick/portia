@@ -391,6 +391,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
             None,
             1,
             false,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
         )?;
         units[0].node_ids = lineage.iter().map(|n| n.node_id()).collect();
         let setup = prepare_harvest_geometry([&mut worker], &cfg)?;

@@ -406,6 +406,14 @@ fn run(
                 },
                 &mut arms,
                 |candidate| {
+                    if (bank.rewriter_model.is_some() || runtime_rewrite)
+                        && candidate.world.causal_state().entity_names
+                            != original.world.causal_state().entity_names
+                    {
+                        anyhow::bail!(
+                            "rewritten or Luna-sealed bank cannot rebind entity names offline"
+                        );
+                    }
                     let verify = || {
                         bank_io::verify_tree_sqlite_h0(
                             candidate,

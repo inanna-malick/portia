@@ -20,7 +20,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
     build_three_act_eval_portfolio_for_channel, calibration_corpus_for_channel,
     evaluate_node_submission_with_ancestry, replay_lineage_checking_target_steps, BranchTreeConfig,
-    InteractionChannel, NodeSubmission, TraceSteps, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
+    EntityNameStyle, InteractionChannel, NodeSubmission, TraceSteps, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
     SchemaVisibility, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
@@ -296,6 +296,7 @@ pub fn build_act_trees_for_filter(
         act_filter,
         seed,
         blind_schema,
+        EntityNameStyle::RealisticCorporate,
     )
 }
 
@@ -305,19 +306,31 @@ pub fn build_act_trees_for_filter_and_channel(
     act_filter: NurseryActFilter,
     seed: u64,
     blind_schema: bool,
+    entity_names: EntityNameStyle,
 ) -> Vec<ScenarioBranchTree> {
     use portia_nursery::procedural_sql::tree::{
-        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_transfer_eval_portfolio_for_channel,
+        build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+        build_transfer_eval_portfolio_for_channel,
     };
     match act_filter {
-        NurseryActFilter::Development => build_development_eval_portfolio_for_channel(channel, seed),
-        NurseryActFilter::Controls => build_control_eval_portfolio_for_channel(channel, seed),
+        NurseryActFilter::Development => {
+            build_development_eval_portfolio_for_channel(channel, seed, entity_names)
+        }
+        NurseryActFilter::Controls => {
+            build_control_eval_portfolio_for_channel(channel, seed, entity_names)
+        }
         NurseryActFilter::Transfer => build_transfer_eval_portfolio_for_channel(channel, seed),
-        NurseryActFilter::Early | NurseryActFilter::Main | NurseryActFilter::XHard
-        | NurseryActFilter::XHardEnterprise | NurseryActFilter::XHardDungeon | NurseryActFilter::ThreeAct => {
+        NurseryActFilter::Early
+        | NurseryActFilter::Main
+        | NurseryActFilter::XHard
+        | NurseryActFilter::XHardEnterprise
+        | NurseryActFilter::XHardDungeon
+        | NurseryActFilter::ThreeAct => {
             let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
-            build_three_act_eval_portfolio_for_channel(channel, seed, visibility)
-                .into_iter().filter(|tree| act_filter.matches_tree(tree)).collect()
+            build_three_act_eval_portfolio_for_channel(channel, seed, visibility, entity_names)
+                .into_iter()
+                .filter(|tree| act_filter.matches_tree(tree))
+                .collect()
         }
     }
 }
@@ -629,9 +642,11 @@ pub fn build_calibration_scenario_bank(
         rewriter,
         luna_concurrency,
         blind_schema,
+        EntityNameStyle::RealisticCorporate,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_calibration_scenario_bank_for_channel(
     channel: InteractionChannel,
     scale_band: Option<BiasedScaleBand>,
@@ -640,6 +655,7 @@ pub fn build_calibration_scenario_bank_for_channel(
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
     blind_schema: bool,
+    entity_names: EntityNameStyle,
 ) -> Result<NurseryScenarioBankJson> {
     if episodes == 0 || episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(
@@ -649,8 +665,14 @@ pub fn build_calibration_scenario_bank_for_channel(
         );
     }
     let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
-    let base_trees =
-        calibration_corpus_for_channel(channel, scale_band, episodes, seed, visibility);
+    let base_trees = calibration_corpus_for_channel(
+        channel,
+        scale_band,
+        episodes,
+        seed,
+        visibility,
+        entity_names,
+    );
     rewrite_trees_into_bank(
         WorldPartition::CalibrationTrain,
         channel,
@@ -720,6 +742,7 @@ pub fn build_eval_scenario_bank(
         rewriter,
         luna_concurrency,
         canary,
+        EntityNameStyle::RealisticCorporate,
     )
 }
 
@@ -738,10 +761,21 @@ pub fn build_eval_scenario_bank_for_channel(
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
     canary: Option<CanaryBankSliceSpec<'_>>,
+    entity_names: EntityNameStyle,
 ) -> Result<NurseryScenarioBankJson> {
     let seed = if act_filter == Some(NurseryActFilter::Transfer) { 0 } else { seed };
+    ensure!(
+        act_filter != Some(NurseryActFilter::Transfer) || entity_names.is_realistic(),
+        "external transfer requires realistic-corporate entity names"
+    );
     let base_trees = if let Some(act) = act_filter {
-        let all = build_act_trees_for_filter_and_channel(channel, act, seed, blind_schema);
+        let all = build_act_trees_for_filter_and_channel(
+            channel,
+            act,
+            seed,
+            blind_schema,
+            entity_names,
+        );
         if let Some(ep_idx) = only_episode {
             let filtered: Vec<ScenarioBranchTree> = all
                 .into_iter()
@@ -773,6 +807,7 @@ pub fn build_eval_scenario_bank_for_channel(
                     max_depth: max_depth.clamp(1, 7),
                     max_total_nodes: max_total_nodes.max(1),
                     blind_schema,
+                    entity_names,
                 }
                 .materialize()
             })

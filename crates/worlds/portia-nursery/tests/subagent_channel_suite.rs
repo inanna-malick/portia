@@ -19,6 +19,7 @@ fn subagent_standard_worlds_preserve_all_216_physical_turns() {
         InteractionChannel::SubagentIpc,
         0x50BA_6E77_2026,
         None,
+        portia_nursery::EntityNameStyle::RealisticCorporate,
     );
     assert_eq!(portfolio.len(), 72);
     for tree in portfolio {
@@ -50,6 +51,7 @@ fn subagent_calibration_pairs_are_distinct_from_scored_worlds() {
         24,
         0xCA11_50BA,
         None,
+        portia_nursery::EntityNameStyle::RealisticCorporate,
     );
     assert!(corpus.len() > 24);
     let mut ids = BTreeSet::new();
@@ -89,6 +91,7 @@ fn channel_serde_defaults_and_client_visible_session_wire_preserve_colleague_par
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
+        ..Default::default()
     }
     .materialize();
     let subagent_tree = BranchTreeConfig {
@@ -101,6 +104,7 @@ fn channel_serde_defaults_and_client_visible_session_wire_preserve_colleague_par
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
+        ..Default::default()
     }
     .materialize();
 
@@ -165,6 +169,7 @@ proptest! {
             max_depth: 2,
             max_total_nodes: 5,
             blind_schema,
+            ..Default::default()
         }
         .materialize();
 

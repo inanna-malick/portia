@@ -116,6 +116,11 @@ pub(super) fn operands(
 ) -> Vec<Operand> {
     let mut result = Vec::new();
     let unique = super::super::unique_join_columns(relations);
+    let untyped_mask: u64 = relations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.untyped_any.then_some(1u64 << i))
+        .fold(0, |a, b| a | b);
     for (idx, r) in relations.iter().enumerate() {
         let columns = [
             r.num_term_name.as_deref(),
@@ -128,29 +133,40 @@ pub(super) fn operands(
             r.bool_term_name.as_deref(),
         ]
         .map(|name| name.map(str::to_owned));
-        let partition = partition_columns_by_homonym(&schemas[r.schema_idx].columns, dialect);
-        let other: Vec<_> = partition
-            .strictly_non_numeric
-            .iter()
-            .chain(&partition.homonym_mixed)
-            .copied()
-            .collect();
-        let bare = [
-            partition.strictly_numeric.as_slice(),
-            other.as_slice(),
-            partition.strictly_text.as_slice(),
-            partition.strictly_boolean.as_slice(),
-        ];
-        let bare = std::array::from_fn(|kind| {
-            let name = format!("PN_UNIQUE_{idx}_{kind}");
-            let cols = bare[kind]
+        let bare = if r.untyped_any {
+            [
+                None,
+                Some("any_name".to_owned()),
+                Some("any_name".to_owned()),
+                None,
+            ]
+        } else if untyped_mask != 0 {
+            Default::default()
+        } else {
+            let partition = partition_columns_by_homonym(&schemas[r.schema_idx].columns, dialect);
+            let other: Vec<_> = partition
+                .strictly_non_numeric
                 .iter()
+                .chain(&partition.homonym_mixed)
                 .copied()
-                .filter(|c| unique.contains(column_homonym_key(c, dialect).as_str()));
-            let decl = compile_schema_ident_terminal(cols, &name, dialect)?;
-            terminals.push(decl);
-            Some(name)
-        });
+                .collect();
+            let bare = [
+                partition.strictly_numeric.as_slice(),
+                other.as_slice(),
+                partition.strictly_text.as_slice(),
+                partition.strictly_boolean.as_slice(),
+            ];
+            std::array::from_fn(|kind| {
+                let name = format!("PN_UNIQUE_{idx}_{kind}");
+                let cols = bare[kind]
+                    .iter()
+                    .copied()
+                    .filter(|c| unique.contains(column_homonym_key(c, dialect).as_str()));
+                let decl = compile_schema_ident_terminal(cols, &name, dialect)?;
+                terminals.push(decl);
+                Some(name)
+            })
+        };
         if r.has_self_fk {
             let (a, b) = self_aliases(dialect);
             result.push(Operand {

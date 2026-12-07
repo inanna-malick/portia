@@ -69,6 +69,8 @@ pub(super) struct AxisRestorations {
     linked_history: Option<SqliteSize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     answer_modifiers: BTreeMap<OperationalAnswerModifier, SqliteSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entity_names: Option<SqliteSize>,
 }
 
 pub(super) fn measure_reduction(
@@ -129,6 +131,18 @@ pub(super) fn measure_reduction(
             restorations.answer_modifiers.insert(modifier, restored);
         }
     }
+    if candidate.entity_names < original.entity_names {
+        let restored = restore(CausalWorldState {
+            entity_names: original.entity_names,
+            ..candidate
+        })?;
+        if !size.no_larger_than(restored)
+            || size.materialized_state_sha256 == restored.materialized_state_sha256
+        {
+            return Ok(None);
+        }
+        restorations.entity_names = Some(restored);
+    }
     Ok(Some(restorations))
 }
 
@@ -146,14 +160,19 @@ mod tests {
             StatementRecipientStorage::OnStatement,
             StatementRecipientStorage::InAccountDirectory,
         ]
-        .map(|statement_recipient| CausalWorldState {
-            projection: DbProjectionOp::WorkspaceDirectory {
-                statement_recipient,
-            },
-            operational_rows: rows.try_into().unwrap(),
-            disturbances: OperationalDisturbances {
-                nullable_facet,
-                linked_history, ..Default::default() },
+        .map(|statement_recipient| {
+            CausalWorldState::new(
+                DbProjectionOp::WorkspaceDirectory {
+                    statement_recipient,
+                },
+                rows.try_into().unwrap(),
+                OperationalDisturbances {
+                    nullable_facet,
+                    linked_history,
+                    ..Default::default()
+                },
+            )
+            .with_entity_names(portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture)
         })
     }
 
@@ -165,12 +184,17 @@ mod tests {
 
     #[test]
     fn outcome_modifiers_shrink_without_discarding_a_reproducing_interaction() -> Result<()> {
-        let arms = [false, true].map(|retained_history| CausalWorldState {
-            projection: DbProjectionOp::Billing {retained_history},
-            operational_rows: 5.try_into().unwrap(),
-            disturbances: OperationalDisturbances {
-                three_valued_null_exclusion: true, join_fanout: true, linked_history: true, ..Default::default()
-            },
+        let arms = [false, true].map(|retained_history| {
+            CausalWorldState::new(
+                DbProjectionOp::Billing { retained_history },
+                5.try_into().unwrap(),
+                OperationalDisturbances {
+                    three_valued_null_exclusion: true,
+                    join_fanout: true,
+                    linked_history: true,
+                    ..Default::default()
+                },
+            )
         });
         let (minimum, _) = smallest_reproducing_causal_pair(arms, |pair| -> Result<_> {
             // The billing query must still contain a naturally unexceptional (NULL) posting

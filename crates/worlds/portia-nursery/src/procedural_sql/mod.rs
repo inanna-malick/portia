@@ -8,7 +8,7 @@ pub mod schema;
 pub mod tasks;
 pub mod tree;
 
-pub use schema::{PhysicalLexiconPack, ExternalTransferCase, ExternalTransferFixture, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, ShrinkCoordinate, CausalWorldState, OperationalDisturbances, OperationalAnswerModifier, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
+pub use schema::{EntityNameStyle, PhysicalLexiconPack, ExternalTransferCase, ExternalTransferFixture, OperationalSqlWorld, OperationalWorldPurpose, ScenarioControl, ShrinkCoordinate, CausalWorldState, OperationalDisturbances, OperationalAnswerModifier, DbProjectionOp, DispatchFrontier, ReceiptEvidence, RemittanceAllocation, StatementRecipientStorage};
 pub use tasks::{AlgebraicBoundLaw, ArcTemplate, AskGrounding, AskObservedFact, DisclosedColumnConflict, BoundValue, BoundWitness, CalibrationExercise, CausalTurn, ObservationFork, ObservationForkFamily, ReadObligation, ThresholdComparison, PredicateBoundary, PredicateMutant, ResolutionLocus, SharpBoundSpec, StoryBeat};
 
 use proptest::prelude::*;
@@ -48,11 +48,11 @@ pub use tasks::{
 pub use tree::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains,
     build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
-    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel, build_three_act_eval_portfolio,
-    build_transfer_eval_portfolio_for_channel, build_three_act_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
-    calibration_corpus_for_channel,
-    BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
-    DEFAULT_CALIBRATION_WORLD_COUNT,
+    build_control_eval_portfolio_for_channel, build_development_eval_portfolio_for_channel,
+    build_three_act_eval_portfolio, build_three_act_eval_portfolio_for_channel,
+    build_transfer_eval_portfolio_for_channel, build_twinned_eval_portfolio, calibration_corpus,
+    calibration_corpus_for_channel, BranchNodeCoord, BranchStance, BranchTreeConfig,
+    ScenarioBranchNode, ScenarioBranchTree, DEFAULT_CALIBRATION_WORLD_COUNT,
 };
 
 /// `proptest` strategy sampling [`WorldPartition`].
@@ -107,6 +107,7 @@ impl Strategy for ScenarioBranchTreeStrategy {
             max_depth,
             max_total_nodes: 9,
             blind_schema,
+            entity_names: EntityNameStyle::RealisticCorporate,
         }.materialize();
         Ok(ScenarioTreeValueTree::sampled(tree))
     }

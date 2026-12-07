@@ -59,6 +59,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         None,
         1,
         false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )?;
     let (unit, node) = units
         .iter()
@@ -202,11 +203,11 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
     let world = ProceduralSqlWorld::for_purpose(
         OperationalWorldPurpose::Calibration,
         317,
-        CausalWorldState {
-            projection: DbProjectionOp::Cohort { unfinished_jobs: true },
-            operational_rows: 150.try_into()?,
-            disturbances: Default::default(),
-        },
+        CausalWorldState::new(
+            DbProjectionOp::Cohort { unfinished_jobs: true },
+            150.try_into()?,
+            Default::default(),
+        ),
     )?;
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     for mode in [Mode::Result, Mode::Abstain] {

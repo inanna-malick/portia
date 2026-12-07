@@ -188,7 +188,11 @@ fn control_bank(
         build_control_eval_portfolio_for_channel, InteractionChannel, OperationalWorldPurpose,
     };
     let channel = InteractionChannel::HumanColleague;
-    let tree = build_control_eval_portfolio_for_channel(channel, 7)
+    let tree = build_control_eval_portfolio_for_channel(
+        channel,
+        7,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )
         .into_iter()
         .find(|tree| {
             tree.world.operational().purpose == OperationalWorldPurpose::Control(control)

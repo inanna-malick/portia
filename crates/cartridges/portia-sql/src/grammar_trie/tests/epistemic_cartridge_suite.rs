@@ -376,11 +376,11 @@ fn batched_describe_masks_repeated_physical_tables() {
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let spans = |sql: &[&str]| sql.iter().map(|s| format!("{s};\n</sql>")).collect();
-    verify_lark_suite("open SQLite DESCRIBE batch bounds", grammar,
+    verify_lark_suite("closed SQLite DESCRIBE batch bounds", grammar,
         spans(&["DESCRIBE freight_bins", "DESCRIBE ships, docks, loads, freight_bins",
-                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#,
-                "DESCRIBE unprobed_tbl"]),
-        spans(&["DESCRIBE docks, loads, ships, freight_bins, docks",
+                r#"DESCRIBE "freight_binS"; DESCRIBE ships, loads; describe docks"#]),
+        spans(&["SHOW TABLES", "DESCRIBE unprobed_tbl", "DESCRIBE docks, docks",
+                "DESCRIBE docks, loads, ships, freight_bins, docks",
                 "DESCRIBE order", "DESCRIBE docks, select", "DESCRIBE `docks`",
                 r#"DESCRIBE E"ordinary""#]));
     // Binder still deduplicates repeated physical identities under dialect folding.
@@ -396,9 +396,9 @@ fn batched_describe_keeps_exact_server_identities_and_indices_above_63() {
     for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         let cart = EpistemicSqlGrammarCartridge { dialect, ..cart_probing_unobserved(&names, &[]) };
         let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap() else { panic!("expected probe grammar") };
-        verify_lark_suite(format!("open {dialect:?} DESCRIBE targets"), grammar,
-            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01", "DESCRIBE id_99"]),
-            spans(&["DESCRIBE id_65, id_64, id_00, id_01, id_02", "DESCRIBE order", "DESCRIBE `freight_bins`"]));
+        verify_lark_suite(format!("closed {dialect:?} DESCRIBE targets"), grammar,
+            spans(&[r#"DESCRIBE "freight_bins", "freight_binS""#, "DESCRIBE id_65, id_00, id_64, id_01"]),
+            spans(&["DESCRIBE id_99", "DESCRIBE id_00, id_00", "DESCRIBE id_65, id_64, id_00, id_01, id_02", "DESCRIBE order", "DESCRIBE `freight_bins`"]));
         assert_eq!(
             crate::bind_sql_for_dialect(r#"DESCRIBE "freight_bins", "freight_binS";"#, dialect, None).unwrap(),
             crate::BoundSqlStatement::Probe(crate::NormalizedProbeCommand::DescribeTables(vec![
@@ -796,6 +796,23 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Ask).is_ok());
     assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Result).is_err());
     assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Abstain).is_err());
+    let GrammarCartridgeSpec::LarkGrammar(warm_probe_lark) =
+        compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Probe).unwrap()
+    else {
+        panic!("expected warm TaskStart Probe grammar");
+    };
+    verify_lark_suite(
+        "warm TaskStart keeps SHOW TABLES available for fresh-KV child nodes",
+        warm_probe_lark,
+        vec![
+            "SHOW TABLES;\n</sql>".into(),
+            "DESCRIBE bgp_incidents_audit_log;\n</sql>".into(),
+        ],
+        vec![
+            "DESCRIBE bgp_incidents;\n</sql>".into(),
+            "DESCRIBE unprobed_tbl;\n</sql>".into(),
+        ],
+    );
 
     let partial_probed_cart = cart_probed(&all_tables, &probed_bgp_only);
     assert_eq!(
@@ -811,14 +828,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     let GrammarCartridgeSpec::LarkGrammar(grammar) = compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap()
         else { panic!("expected probe grammar") };
-    verify_lark_suite("open probe targets alongside probed schema", grammar,
+    verify_lark_suite("unprobed probe targets post-discovery omit SHOW TABLES and probed tables", grammar,
         vec![
-            "SHOW TABLES;\n</sql>".into(),
             "DESCRIBE bgp_incidents_audit_log;\n</sql>".into(),
-            "DESCRIBE bgp_incidents;\n</sql>".into(),
-            "DESCRIBE unprobed_tbl;\n</sql>".into(),
         ],
         vec![
+            "SHOW TABLES;\n</sql>".into(),
+            "DESCRIBE bgp_incidents;\n</sql>".into(),
+            "DESCRIBE unprobed_tbl;\n</sql>".into(),
             "DESCRIBE order;\n</sql>".into(),
             "DESCRIBE t1, t2, t3, t4, t5;\n</sql>".into(),
         ]);
@@ -829,13 +846,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         panic!("expected LarkGrammar for Mode::Read");
     };
     verify_lark_suite(
-        "read probed schema typed columns and open unprobed tables",
+        "read probed schema typed columns and surfaced unprobed tables while masking bogus relations",
         read_lark,
         vec![
             "SELECT incident_id, drop_rate_bps, legacy_drop_rate_decoy FROM bgp_incidents;\n</sql>".into(),
             "SELECT audit_actor FROM bgp_incidents_audit_log;\n</sql>".into(),
         ],
         vec![
+            "SELECT audit_actor FROM unprobed_tbl;\n</sql>".into(),
             "SELECT bogus_col FROM bgp_incidents;\n</sql>".into(),
             "SELECT incident_id FROM bgp_incidents;".into(),
             "DELETE FROM bgp_incidents;\n</sql>".into(),
@@ -848,13 +866,14 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         panic!("expected LarkGrammar for Mode::Write");
     };
     verify_lark_suite(
-        "write probed schema typed columns and open unprobed tables",
+        "write probed schema typed columns and surfaced unprobed tables while masking bogus relations",
         write_lark,
         vec![
             "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;\n</sql>".into(),
             "UPDATE bgp_incidents_audit_log SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
         ],
         vec![
+            "UPDATE unprobed_tbl SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
             "UPDATE bgp_incidents SET audit_actor = 'operator' WHERE incident_id = 1;\n</sql>".into(),
             "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 1;".into(),
             "SELECT incident_id FROM bgp_incidents;\n</sql>".into(),
@@ -1069,4 +1088,158 @@ fn turn_zero_open_describe_read_and_write_succeed_at_undiscovered_catalog_and_un
         |_| unreachable!(),
     );
     assert!(write_obs.ok && write_obs.rows_affected == 1, "Turn-0 INSERT failed: {:?}", write_obs.error);
+}
+
+#[test]
+fn closed_scope_and_bpe_plank_regressions_mask_fake_joins_implicit_alias_order_and_ungrouped_agg_sort() {
+    use crate::session::LiveSqlSessionDriver;
+
+    let straddle_tok = TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b"SELECT ".to_vec(),
+            b" FROM ".to_vec(),
+            b"ORDER".to_vec(),
+            b" ORDER".to_vec(),
+            b"ING".to_vec(),
+            b" BY".to_vec(),
+            b"    ".to_vec(),
+            b"_o".to_vec(),
+            b"_2".to_vec(),
+        ],
+        b"<eos>",
+    )
+    .unwrap();
+
+    // 1. Plank 1 & Plank 2 (`controls15` 4-table billing schema):
+    let mut billing = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE hosting_subscribers (subscriber_key INTEGER PRIMARY KEY, tenant_name TEXT NOT NULL);
+         CREATE TABLE meter_price_cards (card_key INTEGER PRIMARY KEY, rate_cents INTEGER NOT NULL);
+         CREATE TABLE usage_invoices (invoice_key INTEGER PRIMARY KEY, subscriber_key INTEGER NOT NULL, order_id INTEGER NOT NULL, group_id INTEGER NOT NULL, usage_day TEXT NOT NULL, meter_blocks INTEGER NOT NULL);
+         CREATE TABLE usage_invoice_postings (posting_key INTEGER PRIMARY KEY, invoice_key INTEGER NOT NULL, usage_day TEXT NOT NULL, invoiced_cents INTEGER NOT NULL);
+         INSERT INTO usage_invoices VALUES (1, 10, 100, 200, '2026-01-01', 4);",
+        portia_core::SessionWritePolicy::ReadOnly,
+    )
+    .unwrap();
+    assert!(billing.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(
+        billing
+            .execute_turn(
+                Mode::Probe,
+                "DESCRIBE hosting_subscribers, meter_price_cards, usage_invoices, usage_invoice_postings;",
+                |_| unreachable!(),
+            )
+            .ok
+    );
+
+    let GrammarCartridgeSpec::LarkGrammar(fresh_lark) =
+        billing.payload_grammar_spec(Mode::Read).unwrap()
+    else {
+        panic!("expected Read LarkGrammar");
+    };
+    let fresh_v = GrammarVerifier::with_limits(
+        straddle_tok.clone(),
+        GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(fresh_lark)),
+        lark_bpe_proptest::worker_parser_limits(),
+    )
+    .unwrap();
+
+    for accepted in [
+        "SELECT u.usage_day, p.invoiced_cents FROM usage_invoices u JOIN usage_invoice_postings p ON u.invoice_key = p.invoice_key;\n</sql>",
+        "SELECT ORDER_ID, GROUP_ID, order_id, group_id FROM usage_invoices WHERE ORDER_ID > 0;\n</sql>",
+        "SELECT ord.usage_day FROM usage_invoices ord;\n</sql>",
+        "SELECT u.usage_day FROM usage_invoices\n  AS u;\n</sql>",
+        "SELECT usage_day, SUM(meter_blocks) AS total_blocks FROM usage_invoices GROUP BY usage_day ORDER BY COUNT(*) DESC;\n</sql>",
+        "SELECT SUM(meter_blocks) AS total_blocks FROM usage_invoices ORDER BY total_blocks DESC;\n</sql>",
+    ] {
+        assert!(
+            fresh_v.verify_string_greedy(accepted).unwrap().is_accepted(),
+            "rejected valid SQL {accepted}"
+        );
+    }
+    for rejected in [
+        "SELECT posting_key, usage_invoices.meter_blocks FROM usage_invoice_postings ORDERING INNER JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key;\n</sql>",
+        "SELECT posting_key, usage_invoices.meter_blocks FROM usage_invoice_postings GROUPING INNER JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key;\n</sql>",
+        "SELECT u.usage_day FROM usage_invoices\nu;\n</sql>",
+        "SELECT SUM(meter_blocks) AS total_blocks, SUM(invoiced_cents) AS total_cents FROM usage_invoice_postings WHERE invoiced_cents > 0 ORDER BY usage_day;\n</sql>",
+        "SELECT SUM(usage_invoices.meter_blocks) FROM usage_invoice_postings JOIN usage_invoices ON usage_invoice_postings.invoice_key = usage_invoices.invoice_key ORDER BY    GROUP_CONCAT(usage_invoice_postings.usage_day);\n</sql>",
+        "SELECT SUM(p.invoiced_cents) FROM usage_invoice_postings p JOIN usage_invoices u ON p.invoice_key = u.invoice_key ORDER BY u.usage_day;\n</sql>",
+    ] {
+        assert!(
+            !fresh_v.verify_string_greedy(rejected).unwrap().is_accepted(),
+            "accepted plank SQL {rejected}"
+        );
+    }
+
+    // Trigger repeat-read exhaustion on `usage_invoices` (`allowed_single = false`, `K_ORDER` masked):
+    for _ in 0..2 {
+        assert!(billing.execute_turn(Mode::Read, "SELECT DISTINCT usage_day FROM usage_invoices;", |_| unreachable!()).ok);
+    }
+    let GrammarCartridgeSpec::LarkGrammar(exhausted_lark) =
+        billing.payload_grammar_spec(Mode::Read).unwrap()
+    else {
+        panic!("expected exhausted Read LarkGrammar");
+    };
+    let exhausted_v = GrammarVerifier::with_limits(
+        straddle_tok.clone(),
+        GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(exhausted_lark)),
+        lark_bpe_proptest::worker_parser_limits(),
+    )
+    .unwrap();
+    assert!(
+        !exhausted_v
+            .verify_string_greedy(
+                "SELECT DISTINCT usage_day FROM usage_invoices\nORDERING\n  LEFT JOIN usage_invoice_postings ON usage_invoice_postings.invoice_key = 1;\n</sql>"
+            )
+            .unwrap()
+            .is_accepted()
+    );
+
+    // 2. Plank 3 (`dev12_luna` 4-table freight schema — closed `op_root_select` post-`SHOW TABLES`):
+    let mut freight = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE freight_orders (freight_order_id INTEGER PRIMARY KEY, freight_sku TEXT NOT NULL);
+         CREATE TABLE freight_receipts (receipt_id INTEGER PRIMARY KEY, freight_order_id INTEGER NOT NULL REFERENCES freight_orders(freight_order_id), freight_units INTEGER NOT NULL);
+         CREATE TABLE freight_bins (bin_id INTEGER PRIMARY KEY, dock_code TEXT NOT NULL);
+         CREATE TABLE freight_movements (movement_id INTEGER PRIMARY KEY, freight_order_id INTEGER NOT NULL REFERENCES freight_orders(freight_order_id), bin_id INTEGER NOT NULL REFERENCES freight_bins(bin_id));",
+        portia_core::SessionWritePolicy::ReadOnly,
+    )
+    .unwrap();
+    assert!(freight.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(
+        freight
+            .execute_turn(
+                Mode::Probe,
+                "DESCRIBE freight_bins, freight_movements, freight_orders, freight_receipts;",
+                |_| unreachable!(),
+            )
+            .ok
+    );
+    let GrammarCartridgeSpec::LarkGrammar(freight_lark) =
+        freight.payload_grammar_spec(Mode::Read).unwrap()
+    else {
+        panic!("expected freight Read LarkGrammar");
+    };
+    let freight_v = GrammarVerifier::with_limits(
+        straddle_tok,
+        GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(freight_lark)),
+        lark_bpe_proptest::worker_parser_limits(),
+    )
+    .unwrap();
+    assert!(
+        freight_v
+            .verify_string_greedy(
+                "SELECT freight_order_id, freight_sku, freight_units FROM freight_orders JOIN freight_receipts USING (freight_order_id);\n</sql>"
+            )
+            .unwrap()
+            .is_accepted()
+    );
+    for fake_join in [
+        "SELECT freight_order_id, freight_sku, freight_units FROM freight_orders JOIN freight_receipts ON freight_orders.freight_order_id = freight_receipts.freight_order_id JOIN freight_bins ON freight_bins.bin_id = 1 JOIN freight_movements ON freight_movements.bin_id = freight_bins.bin_id JOIN freight_orders_o ON freight_orders_o.id = 1;\n</sql>",
+        "SELECT freight_order_id, freight_sku, freight_units FROM freight_orders JOIN freight_receipts ON freight_orders.freight_order_id = freight_receipts.freight_order_id;\n</sql>",
+        "SELECT freight_order_id FROM freight_orders_o;\n</sql>",
+    ] {
+        assert!(
+            !freight_v.verify_string_greedy(fake_join).unwrap().is_accepted(),
+            "accepted post-SHOW TABLES fake join or open table: {fake_join}"
+        );
+    }
 }

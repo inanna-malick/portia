@@ -92,6 +92,15 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
         ),
     };
     let (a, b) = if w.seed & 1 == 0 { (a, b) } else { (b, a) };
+    let (anodyne_a, anodyne_b) = match w.partition {
+        WorldPartition::CalibrationTrain => ("fixture_lane_a", "fixture_lane_b"),
+        WorldPartition::HeldOutEval => ("fixture_route_a", "fixture_route_b"),
+    };
+    let (anodyne_a, anodyne_b) = if w.seed & 1 == 0 {
+        (anodyne_a, anodyne_b)
+    } else {
+        (anodyne_b, anodyne_a)
+    };
     Rollup {
         report,
         group: w.physical_pack.select(report.group_columns(), [
@@ -142,8 +151,8 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
             ["stream_accounting_periods", "accounting_month", "period_open_utc", "period_limit_utc", "finalized_day"],
             ["outbound_reporting_windows", "report_month", "cutoff_start_utc", "cutoff_end_utc", "frozen_date"],
         ]),
-        slow: w.public_label(a, '-', |key| format!("{a} {}", super::place(w.partition, key))),
-        peer: w.public_label(b, '-', |key| format!("{b} {}", super::place(w.partition, key.rotate_left(23)))),
+        slow: w.public_label(a, '-', anodyne_a, 0, |key| format!("{a} {}", super::place(w.partition, key))),
+        peer: w.public_label(b, '-', anodyne_b, 23, |key| format!("{b} {}", super::place(w.partition, key))),
         production,
         test,
         accepted,

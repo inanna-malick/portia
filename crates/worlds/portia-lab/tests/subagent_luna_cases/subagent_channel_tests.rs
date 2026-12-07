@@ -45,6 +45,7 @@ fn subagent_ipc_representative_sql_portfolio() {
             None,
             1,
             None,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
         )
         .expect("build one complete operational arc")
     };
@@ -60,6 +61,7 @@ fn subagent_ipc_representative_sql_portfolio() {
         None,
         1,
         false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )
     .expect("build four independent calibration worlds, two per fold");
     assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
@@ -175,6 +177,7 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
         None,
         1,
         None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )
     .expect("build SubagentIpc 3-act eval bank");
     let cal_bank = build_calibration_scenario_bank_for_channel(
@@ -185,6 +188,7 @@ fn subagent_ipc_eval_216_and_calibration_24_banks_pass_distribution_sweep_append
         None,
         1,
         false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     )
     .expect("build SubagentIpc 24-world calibration bank");
 
@@ -569,6 +573,7 @@ fn subagent_luna_rewriter_delegates_with_brief_styles_blind_isolation_and_paired
         max_depth: 2,
         max_total_nodes: 4,
         blind_schema: true,
+        ..Default::default()
     }
     .materialize();
     let inv = blind_tree.world.identifier_inventory();
@@ -661,7 +666,14 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
         ..OracleCaptureHarvestConfig::default()
     };
     let trees = build_calibration_scenario_bank_for_channel(
-        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None, cfg.luna_concurrency, cfg.blind_schema,
+        cfg.channel,
+        cfg.scale_band,
+        cfg.episodes,
+        cfg.seed,
+        None,
+        cfg.luna_concurrency,
+        cfg.blind_schema,
+        cfg.entity_names,
     ).expect("authored IPC calibration trees").trees;
     let cmd = write_procedural_oracle_worker_for_trees(
         &temp_dir.path().join("mock_subagent_w"), &ckpt_dir, &trees,
@@ -736,7 +748,16 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
             let name = if channel.is_subagent() { "subagent" } else { "colleague" };
             portia_lab::load_scenario_bank_json(&std::path::Path::new(&dir).join(format!("calibration_operational_24w_{name}.json")))?
         } else {
-            build_calibration_scenario_bank_for_channel(channel, None, 1, 42, None, 1, false)?
+            build_calibration_scenario_bank_for_channel(
+                channel,
+                None,
+                1,
+                42,
+                None,
+                1,
+                false,
+                portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+            )?
         };
         for tree in &bank.trees { portia_lab::test_support::prepare_bank_tree(&bank, tree.clone(), None, BankSchemaRequest::RequireBlind, None, 1, None)?; }
         let tree = &bank.trees[0];

@@ -254,11 +254,14 @@ fn sub_baseline_early_game_vector_never_mutates_upward_and_bands_participate_in_
 fn row_cliff_uses_the_materialized_dispatch_population() {
     use crate::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ProceduralSqlWorld, WorldPartition};
     let population = |rows: usize| {
-        let state = CausalWorldState {
-            projection: DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false },
-            operational_rows: u16::try_from(rows).unwrap().try_into().unwrap(),
-            disturbances: Default::default(),
-        };
+        let state = CausalWorldState::new(
+            DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::ShiftComplete,
+                observed_miss: false,
+            },
+            u16::try_from(rows).unwrap().try_into().unwrap(),
+            Default::default(),
+        );
         ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 811, state).operational_physical_rows()
     };
     let limit = population(30);
@@ -271,4 +274,62 @@ fn row_cliff_uses_the_materialized_dispatch_population() {
     assert!(receipt.is_exact_unit_cliff());
     assert!(population(receipt.max_passing_value.unwrap()) <= limit);
     assert!(population(receipt.min_failing_value.unwrap()) > limit);
+}
+
+#[test]
+fn operational_shrink_axis_and_causal_pair_shrink_entity_names() {
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, EntityNameStyle, OperationalDisturbances};
+    use portia_core::domain::epistemic::BoundaryShrinkSource;
+    use std::num::NonZeroU16;
+
+    let billing = DbProjectionOp::Billing { retained_history: true };
+    let realistic = CausalWorldState::new(
+        billing,
+        NonZeroU16::new(4).unwrap(),
+        OperationalDisturbances { nullable_facet: true, ..Default::default() },
+    );
+    let covers = billing.lower_covers(&realistic);
+    assert!(covers.iter().any(|(axis, next)| {
+        *axis == OperationalShrinkAxis::EntityNames
+            && next.entity_names == EntityNameStyle::AnodyneFixture
+    }));
+    let anodyne = realistic.with_entity_names(EntityNameStyle::AnodyneFixture);
+    assert!(!billing
+        .lower_covers(&anodyne)
+        .iter()
+        .any(|(axis, _)| *axis == OperationalShrinkAxis::EntityNames));
+
+    let dispatch = DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::ShiftComplete,
+        observed_miss: false,
+    };
+    let dispatch_state = CausalWorldState::new(dispatch, NonZeroU16::new(4).unwrap(), Default::default());
+    assert!(!dispatch
+        .lower_covers(&dispatch_state)
+        .iter()
+        .any(|(axis, _)| *axis == OperationalShrinkAxis::EntityNames));
+
+    let arms = [false, true].map(|retained_history| {
+        CausalWorldState::new(
+            DbProjectionOp::Billing { retained_history },
+            NonZeroU16::new(4).unwrap(),
+            OperationalDisturbances { nullable_facet: true, ..Default::default() },
+        )
+    });
+    let (shrank_to_anodyne, _) = smallest_reproducing_causal_pair(arms, |pair| -> Result<Option<()>, ()> {
+        Ok((pair[0].operational_rows.get() >= 2).then_some(()))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(shrank_to_anodyne[0].operational_rows.get(), 2);
+    assert_eq!(shrank_to_anodyne[0].disturbances, OperationalDisturbances::default());
+    assert_eq!(shrank_to_anodyne[0].entity_names, EntityNameStyle::AnodyneFixture);
+
+    let (kept_realistic, _) = smallest_reproducing_causal_pair(arms, |pair| -> Result<Option<()>, ()> {
+        Ok((pair[0].operational_rows.get() >= 2 && pair[0].entity_names.is_realistic()).then_some(()))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept_realistic[0].operational_rows.get(), 2);
+    assert_eq!(kept_realistic[0].entity_names, EntityNameStyle::RealisticCorporate);
 }

@@ -337,7 +337,11 @@ pub(super) fn calibration_pair_for_projections(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let second = first.checked_add(1).context("calibration pair episode index overflow")?;
     let tree = |episode, projection| {
-        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed).for_projection(projection), projection, operational_rows };
+        let state = CausalWorldState::new(
+            projection,
+            operational_rows,
+            OperationalDisturbances::from_physical_seed(seed).for_projection(projection),
+        );
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         try_operational_tree(world, channel, episode)
     };
@@ -375,7 +379,11 @@ pub fn calibration_candidate_cardinality_quad(
 ) -> Result<[ScenarioBranchTree; 4]> {
     let tree = |offset: usize, projection| {
         let episode = first.checked_add(offset).context("calibration quad episode index overflow")?;
-        let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed).for_projection(projection), projection, operational_rows };
+        let state = CausalWorldState::new(
+            projection,
+            operational_rows,
+            OperationalDisturbances::from_physical_seed(seed).for_projection(projection),
+        );
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
     let [none, one, several, blocked] = remittance_projections();
@@ -396,11 +404,11 @@ pub fn calibration_observation_pair(
 ) -> Result<[ScenarioBranchTree; 2]> {
     let tree = |episode_index, observed_miss| {
         let projection = DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss };
-        let state = CausalWorldState {
-            disturbances: OperationalDisturbances::from_physical_seed(seed).for_projection(projection),
+        let state = CausalWorldState::new(
             projection,
             operational_rows,
-        };
+            OperationalDisturbances::from_physical_seed(seed).for_projection(projection),
+        );
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         try_operational_tree(world, channel, episode_index)
     };

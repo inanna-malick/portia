@@ -501,9 +501,25 @@ fn authenticated_cursor_selects_earliest_measurement_without_discarding_signed_s
     use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
 
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_corpus_for_channel(channel, None, 2, DEFAULT_ORACLE_CAPTURE_SEED, None);
-    let (units, _, _) =
-        build_procedural_work_units(channel, None, 2, 0, Some(&trees), None, 1, false)?;
+    let trees = calibration_corpus_for_channel(
+        channel,
+        None,
+        2,
+        DEFAULT_ORACLE_CAPTURE_SEED,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
+    let (units, _, _) = build_procedural_work_units(
+        channel,
+        None,
+        2,
+        0,
+        Some(&trees),
+        None,
+        1,
+        false,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )?;
     let first = &units[0];
     let other = units.iter()
         .find(|unit| unit.fold.world_id != first.fold.world_id)
@@ -765,7 +781,17 @@ fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
     let seed = 16;
     let pair = calibration_observation_pair(channel, seed, 0, 10u16.try_into().unwrap()).unwrap();
     let build = |trees: &[_]| {
-        build_procedural_work_units(channel, None, 1, 0, Some(trees), None, 1, false)
+        build_procedural_work_units(
+            channel,
+            None,
+            1,
+            0,
+            Some(trees),
+            None,
+            1,
+            false,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
     };
     let (units, worlds, _) = build(&pair).unwrap();
     assert_eq!((units.len(), worlds), (2, 1));
@@ -818,7 +844,14 @@ fn variant_schema_digests_share_a_release_root_while_conflicting_siblings_fail_e
     };
     use std::collections::{BTreeMap, BTreeSet};
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_corpus_for_channel(channel, None, 12, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    let trees = calibration_corpus_for_channel(
+        channel,
+        None,
+        12,
+        DEFAULT_ORACLE_CAPTURE_SEED,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     assert_eq!(super::calibration_world_count(&trees).unwrap(), 12);
 
     let mut roots = BTreeMap::<String, BTreeSet<DbProjectionOp>>::new();

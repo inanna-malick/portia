@@ -13,7 +13,9 @@ use super::harvester::{
     tape::{sql::BoundSource, HistoryObservations, ToolReceipt},
     IsobarForkKey, OnPolicyOracleHarvester, SharedIsobarPrefix,
 };
-use crate::nursery_cmd::scenario_tree::{build_calibration_scenario_bank_for_channel, SharedRewriteTransport};
+use crate::nursery_cmd::scenario_tree::{
+    build_calibration_scenario_bank_for_channel, SharedRewriteTransport,
+};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::Mode;
@@ -254,6 +256,7 @@ pub fn build_procedural_work_units(
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
     blind_schema: bool,
+    entity_names: portia_nursery::procedural_sql::EntityNameStyle,
 ) -> Result<(Vec<ProceduralHarvestWorkUnit>, usize, usize)> {
     let trees: Vec<ScenarioBranchTree> = if let Some(bank_trees) = load_bank_trees {
         ensure!(rewriter.is_none(), "loaded calibration trees require offline replay of their stored prompts");
@@ -275,8 +278,16 @@ pub fn build_procedural_work_units(
         bank_trees.to_vec()
     } else {
         build_calibration_scenario_bank_for_channel(
-            channel, scale_band, episodes, seed, rewriter, luna_concurrency, blind_schema,
-        )?.trees
+            channel,
+            scale_band,
+            episodes,
+            seed,
+            rewriter,
+            luna_concurrency,
+            blind_schema,
+            entity_names,
+        )?
+        .trees
     };
 
     let (fingerprints, train_episodes) = calibration_world_fingerprints(&trees)?;
@@ -807,7 +818,15 @@ mod teacher_evidence_tests {
 
     #[test]
     fn repair_and_fk_training_labels_require_actual_witness_observations() {
-        let tree = portia_nursery::procedural_sql::calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
+        let tree = portia_nursery::procedural_sql::calibration_corpus_for_channel(
+            InteractionChannel::HumanColleague,
+            None,
+            1,
+            317,
+            None,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
+        .remove(0);
         let mut covered = std::collections::BTreeSet::new();
         for node in &tree.nodes {
             let rule = match node.scenario.calibration_exercise {

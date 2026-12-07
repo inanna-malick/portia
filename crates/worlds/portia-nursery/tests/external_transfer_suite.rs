@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 #[test]
 fn external_source_versions_and_partition_are_enforced() {
     let fixture = ExternalTransferFixture::Chinook;
-    let state = CausalWorldState {
-        disturbances: Default::default(),
-        projection: DbProjectionOp::Transfer {
+    let state = CausalWorldState::new(
+        DbProjectionOp::Transfer {
             fixture,
             case: ExternalTransferCase::CatalogA,
         },
-        operational_rows: fixture.rows().try_into().unwrap(),
-    };
+        fixture.rows().try_into().unwrap(),
+        Default::default(),
+    );
     for purpose in [
         OperationalWorldPurpose::Calibration,
         OperationalWorldPurpose::Development,
@@ -153,14 +153,14 @@ fn first_three_catalog_tracks_require_both_membership_and_requested_order() {
     let world = ProceduralSqlWorld::for_purpose(
         OperationalWorldPurpose::Transfer,
         fixture.seed(),
-        CausalWorldState {
-            projection: DbProjectionOp::Transfer {
+        CausalWorldState::new(
+            DbProjectionOp::Transfer {
                 fixture,
                 case: ExternalTransferCase::CatalogA,
             },
-            operational_rows: fixture.rows().try_into().unwrap(),
-            disturbances: Default::default(),
-        },
+            fixture.rows().try_into().unwrap(),
+            Default::default(),
+        ),
     )
     .unwrap();
     let tree = tree::try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
@@ -216,10 +216,11 @@ fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() 
             let fixture = ExternalTransferFixture::Chinook;
             let world = ProceduralSqlWorld::for_purpose(
                 OperationalWorldPurpose::Transfer, fixture.seed(),
-                CausalWorldState {
-                    projection: DbProjectionOp::Transfer { fixture, case },
-                    operational_rows: fixture.rows().try_into()?, disturbances: Default::default(),
-                },
+                CausalWorldState::new(
+                    DbProjectionOp::Transfer { fixture, case },
+                    fixture.rows().try_into()?,
+                    Default::default(),
+                ),
             )?;
             let tree = tree::try_operational_tree(world, channel, 0)?;
             let room = 2;
@@ -296,10 +297,16 @@ fn postgres_transfer_templates_preserve_every_seeded_row_and_native_constraints(
     let sweep = NurseryDatabaseSweep::start(NurseryDialect::Postgres)?;
     for fixture in ExternalTransferFixture::ALL {
         let world = ProceduralSqlWorld::for_purpose(
-            OperationalWorldPurpose::Transfer, fixture.seed(), CausalWorldState {
-                projection: DbProjectionOp::Transfer { fixture, case: ExternalTransferCase::CatalogA },
-                operational_rows: fixture.rows().try_into()?, disturbances: Default::default(),
-            },
+            OperationalWorldPurpose::Transfer,
+            fixture.seed(),
+            CausalWorldState::new(
+                DbProjectionOp::Transfer {
+                    fixture,
+                    case: ExternalTransferCase::CatalogA,
+                },
+                fixture.rows().try_into()?,
+                Default::default(),
+            ),
         )?;
         let seed = sweep.world(&world)?;
         let room = seed.fork()?;

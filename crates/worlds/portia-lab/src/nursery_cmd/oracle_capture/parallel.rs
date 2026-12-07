@@ -6,7 +6,8 @@ pub(super) mod frontier;
 use portia_sql_types::EpistemicRuleTag;
 use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
-    build_procedural_work_units, harvest_single_procedural_node, partition_isobar_unit_groups, ProceduralHarvestWorkUnit,
+    build_procedural_work_units, harvest_single_procedural_node,
+    partition_isobar_unit_groups, ProceduralHarvestWorkUnit,
 };
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
 use crate::nursery_cmd::{prewarm_qwen_slots, worker_slots::wants_frontier};
@@ -364,16 +365,18 @@ fn run_harvest_with_pool<F>(
 where
     F: Fn(usize, usize) -> Result<PhysicalQwenWorker> + Send + Sync + 'static,
 {
-    let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
-        config.channel,
-        config.scale_band,
-        config.episodes,
-        config.seed,
-        config.load_bank_trees.as_deref(),
-        config.rewriter.as_ref(),
-        config.luna_concurrency,
-        config.blind_schema,
-    )?;
+    let (units, train_episodes_harvested, branch_nodes_harvested) =
+        build_procedural_work_units(
+            config.channel,
+            config.scale_band,
+            config.episodes,
+            config.seed,
+            config.load_bank_trees.as_deref(),
+            config.rewriter.as_ref(),
+            config.luna_concurrency,
+            config.blind_schema,
+            config.entity_names,
+        )?;
     anyhow::ensure!(config.max_batch_size != Some(0), "frontier batch size must be positive");
     let root_count = units.iter().flat_map(|unit| &unit.tree.nodes)
         .filter(|node| node.parent_node_id().is_none()).count();

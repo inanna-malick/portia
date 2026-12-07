@@ -349,7 +349,7 @@ def extract_cross_scale_coaxial_diff(
     bridge into the recipient's `Omega_dark`.
 
     `donor_hidden`/`recip_hidden` are `[T, d]` trajectories over identical prefixes; the map is fit
-    on the first `prefix_len` rows (`T` by default). Prefix residuals `recip - aligned` give the
+    on the first `prefix_len` rows (`T` by default). Prefix residuals `aligned - recip` give the
     bridge frame by thin SVD, quotiented by `project_into_omega_dark` and re-orthonormalized, so
     the lifted bridge is blind to the top `top_k` recipient unembedding rows.
     """
@@ -367,10 +367,15 @@ def extract_cross_scale_coaxial_diff(
     if int(rank) < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
 
-    platos = fit_platos_key_stiefel_map(donor_hidden[:n_prefix], recip_hidden[:n_prefix])
-    aligned = platos.transform(donor_hidden).to(dtype=torch.float64)
-    recip64 = recip_hidden.to(dtype=torch.float64)
-    residual = recip64 - aligned
+    work_dev = donor_hidden.device
+    platos = fit_platos_key_stiefel_map(
+        donor_hidden[:n_prefix], recip_hidden[:n_prefix].to(device=work_dev)
+    )
+    aligned = platos.transform(donor_hidden).to(device=work_dev, dtype=torch.float64)
+    recip64 = recip_hidden.to(device=work_dev, dtype=torch.float64)
+    wu_dev = recip_wu.to(device=work_dev)
+    fn_dev = None if final_norm_weight is None else final_norm_weight.to(device=work_dev)
+    residual = aligned - recip64
 
     _, s_vals, vh_mat = torch.linalg.svd(residual[:n_prefix], full_matrices=False)
     r_eff = min(int(rank), int(vh_mat.shape[0]))
@@ -378,7 +383,7 @@ def extract_cross_scale_coaxial_diff(
     singular_values = s_vals[:r_eff].contiguous()
 
     dark_raw = project_into_omega_dark(
-        bridge_basis, recip_wu, top_k=top_k, final_norm_weight=final_norm_weight
+        bridge_basis, wu_dev, top_k=top_k, final_norm_weight=fn_dev
     ).to(dtype=torch.float64)
     keep = torch.linalg.norm(dark_raw, dim=-1) > 1e-9
     if bool(keep.any().item()):
@@ -388,7 +393,7 @@ def extract_cross_scale_coaxial_diff(
         dark_basis = dark_raw.new_zeros((0, dark_raw.shape[-1]))
 
     bridge_dark = project_into_omega_dark(
-        residual[int(bridge_index)], recip_wu, top_k=top_k, final_norm_weight=final_norm_weight
+        residual[int(bridge_index)], wu_dev, top_k=top_k, final_norm_weight=fn_dev
     ).to(dtype=torch.float64)
     coords = (dark_basis @ bridge_dark) if int(dark_basis.shape[0]) else bridge_dark.new_zeros(0)
 
@@ -399,7 +404,7 @@ def extract_cross_scale_coaxial_diff(
     # residual energy that survives the `W_U_top` quotient -- not the total residual, whose
     # `visible` (`V_top`) component no dark frame can ever span.
     dark_residual = project_into_omega_dark(
-        residual[:n_prefix], recip_wu, top_k=top_k, final_norm_weight=final_norm_weight
+        residual[:n_prefix], wu_dev, top_k=top_k, final_norm_weight=fn_dev
     ).to(dtype=torch.float64)
     dark_s_vals = torch.linalg.svd(dark_residual, full_matrices=False)[1][:r_eff]
     explained = float(torch.sum(dark_s_vals * dark_s_vals).item()) / max(

@@ -25,6 +25,7 @@ fn small_calibration_luna_banks_have_eligible_edits_for_every_public_prefix() ->
         6,
         DEFAULT_ORACLE_CAPTURE_SEED,
         None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     );
     portia_lab::test_support::author_personas(&mut trees)?;
     portia_lab::test_support::check_public_prefixes(&trees)

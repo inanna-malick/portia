@@ -381,10 +381,17 @@ mod tests {
             }
         }
 
-        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
-            disturbances: Default::default(), operational_rows: 160.try_into().unwrap(),
-            projection: DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase },
-        });
+        let world = ProceduralSqlWorld::from_causal(
+            WorldPartition::HeldOutEval,
+            77,
+            CausalWorldState::new(
+                DbProjectionOp::Receiving {
+                    evidence: ReceiptEvidence::OffDatabase,
+                },
+                160.try_into().unwrap(),
+                Default::default(),
+            ),
+        );
         let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
         let node = &tree.nodes[1];
         let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
@@ -433,7 +440,15 @@ mod tests {
     #[test]
     fn operational_greeting_yields_without_resume_or_database_observation() {
         use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
-        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
+        let tree = calibration_corpus_for_channel(
+            InteractionChannel::HumanColleague,
+            None,
+            1,
+            139,
+            None,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
+        .remove(0);
         let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
         let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
         let seed = portia_nursery::procedural_sql::NurseryDatabaseSweep::start(Default::default()).unwrap().world(&tree.world).unwrap();

@@ -110,12 +110,10 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
             "{p}agg_leaf: {p}agg_call\n",
             "            \t| CAST_OPEN {p}d1_agg_inner K_AS type_name \")\"\n",
             "            \t| K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_case_result ( K_WHEN {p}agg_having_expr K_THEN {p}agg_case_result )* ( K_ELSE {p}agg_case_result )? K_END\n",
-            "{p}agg_ord_expr\t: ADD_OP? {p}agg_atom ( ARITH_OP {p}agg_arg )* IS_PRED?\n",
             "{p}agg_case_result: {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED )?\n",
             "{p}agg_having_cmp: {p}agg_arg {p}agg_cmp_tail?\n",
             "{p}agg_cmp_tail: cmp_op {p}agg_arg | IS_PRED | BETWEEN_OP {p}agg_arg K_AND {p}agg_arg | IN_OP ( {inner_query} | {p}agg_arg ( \",\" {p}agg_arg )* ) \")\"\n",
-            "{p}agg_res_col\t: {p}agg_proj_expr col_alias_opt\n",
-            "{p}agg_ordering_term\t: {p}agg_ord_expr SORT_DIR?"
+            "{p}agg_res_col\t: {p}agg_proj_expr col_alias_opt"
         ),
         p = p,
         cnt_nt = count_inner_nt,

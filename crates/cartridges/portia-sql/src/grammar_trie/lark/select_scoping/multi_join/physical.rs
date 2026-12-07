@@ -388,7 +388,6 @@ impl Sources<'_> {
                     &format!("{prefix}having_expr"),
                     &format!("{prefix}agg_having_expr"),
                     &format!("{scalar}ordering_term"),
-                    &format!("{prefix}agg_ordering_term"),
                     &format!("{prefix}ordering_term"),
                     false,
                     if analytical {
@@ -587,7 +586,7 @@ pub(super) fn emit_inherited_exprs(
         &mut template, p, None,
         &format!("{p}sc_expr"), &format!("{p}sc_proj_expr"), &format!("{p}having_expr"),
         &format!("{p}agg_having_expr"), &format!("{p}sc_ordering_term"),
-        &format!("{p}agg_ordering_term"), &format!("{p}ordering_term"), wildcard_seen, ending,
+        &format!("{p}ordering_term"), wildcard_seen, ending,
     );
     super::super::super::scoped_rules::inherit_parameter(
         out, &template, p,

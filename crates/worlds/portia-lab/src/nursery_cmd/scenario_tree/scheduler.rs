@@ -3,7 +3,9 @@
 mod gate;
 use gate::CanaryFrontier;
 use crate::nursery_cmd::canary_gate::{CanaryGateMode, CanarySlicePlan, select_stratified_canary_slice, select_stratified_canary_slice_where};
-use super::bank_io::{build_act_trees_for_filter_and_channel, BankSchemaRequest};
+use super::bank_io::{
+    build_act_trees_for_filter_and_channel, BankSchemaRequest,
+};
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree, SharedRewriteTransport};
 use super::node_runner::{execute_single_scenario_node, ExecutedNodeOutcome, NodeParentFrontier, ResidentSnapshot};
@@ -290,7 +292,11 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
     }
     if let Some(act_filter) = cfg.act_filter {
         return Ok(build_act_trees_for_filter_and_channel(
-            cfg.channel, act_filter, cfg.seed, cfg.blind_schema,
+            cfg.channel,
+            act_filter,
+            cfg.seed,
+            cfg.blind_schema,
+            cfg.entity_names,
         ));
     }
     let indices: Vec<usize> = match cfg.only_episode {
@@ -309,6 +315,7 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
             max_depth: cfg.max_depth.clamp(1, 7),
             max_total_nodes: cfg.max_total_nodes.max(1),
             blind_schema: cfg.blind_schema,
+            entity_names: cfg.entity_names,
         }.materialize();
         out.push(base_tree);
     }
@@ -803,6 +810,19 @@ pub(crate) fn run_procedural_nursery_tree_sweep_with_trace_preflight(
                 .as_ref()
                 .and_then(|b| b.rewriter_model.clone())
         });
+    let report_entity_names = if config.loaded_bank.is_some() {
+        let mut styles = bank_identity
+            .bank_inventory
+            .values()
+            .filter(|inv| inv.transfer_dataset.is_none())
+            .map(|inv| inv.entity_names);
+        match styles.next() {
+            Some(first) if styles.all(|s| s == first) => first,
+            _ => config.entity_names,
+        }
+    } else {
+        config.entity_names
+    };
     Ok(ProceduralTreeSweepReport {
         canary_gate,
         schema_version: super::ReportSchemaVersion::V3,
@@ -821,6 +841,7 @@ pub(crate) fn run_procedural_nursery_tree_sweep_with_trace_preflight(
         prompt_surface: config.loaded_bank.as_ref().and_then(|bank| bank.selected_prompt_surface.or(bank.luna_seal.as_ref().map(|_| super::StoredPromptSurface::Luna))),
         scale_band: config.scale_band,
         act_filter: config.act_filter,
+        entity_names: report_entity_names,
         seed: config.seed,
         jobs,
         branch_factor: config.branch_factor.clamp(1, 4),

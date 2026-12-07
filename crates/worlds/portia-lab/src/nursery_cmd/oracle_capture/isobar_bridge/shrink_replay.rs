@@ -13,8 +13,8 @@ use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_obser
 use anyhow::{ensure, Context, Result};
 use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{
-    tree::try_operational_tree, CausalWorldState, OperationalDisturbances,
-    ScenarioBranchTree, StoryBeat, WorldPartition,
+    tree::try_operational_tree, CausalWorldState, OperationalDisturbances, RowShrinkPolicy,
+    ScenarioBranchTree, ScenarioTreeValueTree, StoryBeat, WorldPartition,
 };
 use portia_nursery::InteractionChannel;
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, WorkerTransport};
@@ -40,8 +40,8 @@ pub(in crate::nursery_cmd) struct ShrunkPairWitness {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ReplayArm {
-    state: CausalWorldState,
+pub(super) struct ReplayArm {
+    pub(super) state: CausalWorldState,
     #[serde(flatten)]
     size: SqliteSize,
     restorations: AxisRestorations,
@@ -49,20 +49,20 @@ struct ReplayArm {
     entry: CaptureEntry,
     beat: StoryBeat,
     target_sql_step: usize,
-    sql: String,
-    next_sql_payload: Option<WarrantedSqlPayload>,
-    rule: EpistemicRuleTag,
-    warrant: (Mode, Option<ResultRowPresence>),
+    pub(super) sql: String,
+    pub(super) next_sql_payload: Option<WarrantedSqlPayload>,
+    pub(super) rule: EpistemicRuleTag,
+    pub(super) warrant: (Mode, Option<ResultRowPresence>),
     original_result_selector: Option<ResultSelector>,
     replayed_result_selector: Option<ResultSelector>,
     original_choice: ObservedRouterChoice,
     replayed_choice: ObservedRouterChoice,
     original_model_mode: Option<Mode>,
     replayed_model_mode: Option<Mode>,
-    original_failure_reproduced: bool,
+    pub(super) original_failure_reproduced: bool,
     #[serde(skip)]
     layers: portia_core::LayerMap<portia_core::CapturedLayerState>,
-    history_spans: Vec<EpisodeWireSpan>,
+    pub(super) history_spans: Vec<EpisodeWireSpan>,
 }
 
 /// Measured decision on the same trajectory, teacher warrant and replayed SQLite state.
@@ -128,10 +128,69 @@ fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
         .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::EnvironmentSocket { .. }))
 }
 
+pub(super) struct ReboundExpectation<'a> {
+    pub(super) tokenizer: &'a lark_bpe_proptest::TokenizerHarness,
+    pub(super) sql: &'a str,
+    pub(super) next_sql: Option<&'a str>,
+    pub(super) prompt_envelopes: Vec<String>,
+}
+
+impl<'a> ReboundExpectation<'a> {
+    pub(super) fn from_tree(
+        tree: &'a ScenarioBranchTree,
+        node_id: usize,
+        target_sql_step: usize,
+        tokenizer: &'a lark_bpe_proptest::TokenizerHarness,
+    ) -> Option<Self> {
+        let node = tree.nodes.get(node_id)?;
+        let step = node.reference_steps.get(target_sql_step)?;
+        if !matches!(step.mode, Mode::Read | Mode::Probe) {
+            return None;
+        }
+        let next = node.reference_steps.get(target_sql_step + 1)?;
+        let next_sql = (next.mode.route_tag() == portia_core::RouteTag::ToDatabase)
+            .then_some(next.payload.as_str());
+        let lineage = tree.lineage_to(node_id).ok()?;
+        let session_start = lineage.iter().rposition(|n| {
+            portia_nursery::procedural_sql::starts_reference_capture_session(tree, n)
+        })?;
+        let prompt_envelopes = lineage[session_start..]
+            .iter()
+            .map(|n| portia_runtime::format_user_prompt_envelope(&n.user_prompt))
+            .collect();
+        Some(Self {
+            tokenizer,
+            sql: step.payload.as_str(),
+            next_sql,
+            prompt_envelopes,
+        })
+    }
+}
+
 /// Match the original workload at the original size before searching. At reduced
 /// sizes the observations and thinking may change, but the prompt and decision
-/// being diagnosed, including the SQL actually submitted, must stay fixed.
+/// being diagnosed, including the SQL actually submitted (or its rebound twin when
+/// shrinking entity names), must stay fixed.
+#[cfg(test)]
 pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) -> bool {
+    retained_with_rebound(original, regenerated, None)
+}
+
+pub(super) fn retained_with_rebound(
+    original: &ObservationArm,
+    regenerated: &ObservationArm,
+    rebound: Option<&ReboundExpectation<'_>>,
+) -> bool {
+    let expected_sql = rebound.map_or(original.sql.as_str(), |r| r.sql);
+    let expected_next_sql = match rebound {
+        Some(r) => {
+            if r.next_sql.is_some() != original.next_sql_payload.is_some() {
+                return false;
+            }
+            r.next_sql
+        }
+        None => original.next_sql_payload.as_ref().map(|p| p.sql.as_str()),
+    };
     if !regenerated.warranted || original.family != regenerated.family
         || original.world_id != regenerated.world_id
         || original.episode_index != regenerated.episode_index
@@ -139,8 +198,9 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.entry != regenerated.entry
         || original.seed != regenerated.seed
         || original.state.projection != regenerated.state.projection
-        || original.sql != regenerated.sql
-        || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
+        || (rebound.is_none() && original.state.entity_names != regenerated.state.entity_names)
+        || regenerated.sql != expected_sql
+        || regenerated.next_sql_payload.as_ref().map(|p| p.sql.as_str()) != expected_next_sql
         || original.rule != regenerated.rule
         || original.result_selector.as_ref().map(|s| (&s.return_prefix_token_ids, s.target_token_id))
             != regenerated.result_selector.as_ref().map(|s| (&s.return_prefix_token_ids, s.target_token_id))
@@ -162,14 +222,47 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
     }
     // Removing a physically absent table's DESCRIBE shifts later prompts' absolute
     // turn indexes. Preserve every prompt segment, mount, token and byte in order.
-    prompts(&original.history_spans).count() == prompts(&regenerated.history_spans).count()
-        && prompts(&original.history_spans).zip(prompts(&regenerated.history_spans)).all(|(a, b)| {
-            (matches!((&a.kind, &b.kind),
-                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
-                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after }) if left == right && after <= before)
-                || matches!((&a.kind, &b.kind), (EpisodeSpanKind::EnvironmentSocket { .. }, EpisodeSpanKind::EnvironmentSocket { .. })) && a.kind == b.kind)
-                && same_pen_and_banks(a, b) && a.text == b.text && a.token_ids == b.token_ids
-        })
+    let orig_prompts: Vec<_> = prompts(&original.history_spans).collect();
+    let regen_prompts: Vec<_> = prompts(&regenerated.history_spans).collect();
+    if orig_prompts.len() != regen_prompts.len() {
+        return false;
+    }
+    let mut user_prompt_idx = 0usize;
+    for (a, b) in orig_prompts.into_iter().zip(regen_prompts) {
+        if !same_pen_and_banks(a, b) {
+            return false;
+        }
+        match (&a.kind, &b.kind) {
+            (
+                EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
+                EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after },
+            ) if left == right && after <= before => {
+                if let Some(r) = rebound {
+                    let Some(expected_text) = r.prompt_envelopes.get(user_prompt_idx) else {
+                        return false;
+                    };
+                    user_prompt_idx += 1;
+                    if &b.text != expected_text
+                        || !super::ids_decode_to_recorded_bytes(b, r.tokenizer)
+                    {
+                        return false;
+                    }
+                } else if a.text != b.text || a.token_ids != b.token_ids {
+                    return false;
+                }
+            }
+            (
+                EpisodeSpanKind::EnvironmentSocket { .. },
+                EpisodeSpanKind::EnvironmentSocket { .. },
+            ) if a.kind == b.kind => {
+                if a.text != b.text || a.token_ids != b.token_ids {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    rebound.is_none_or(|r| user_prompt_idx == r.prompt_envelopes.len())
 }
 
 fn model_failure(arm: &ObservationArm) -> bool {
@@ -192,14 +285,20 @@ pub(super) fn same_model_failure(original: &ObservationArm, replayed: &Observati
         && original.warrant == replayed.warrant
 }
 
-struct ReplayWorker<'a> {
-    worker: &'a mut dyn WorkerTransport,
-    setup: &'a HarvestGeometrySetup,
-    config: &'a OracleCaptureHarvestConfig,
+pub(super) struct ReplayWorker<'a> {
+    pub(super) worker: &'a mut dyn WorkerTransport,
+    pub(super) tokenizer: &'a lark_bpe_proptest::TokenizerHarness,
+    pub(super) channel: InteractionChannel,
+    pub(super) wire_style: portia_core::QwenTurnWireStyle,
+    pub(super) aux_layer: Option<usize>,
+    pub(super) resolved_layer: usize,
+    pub(super) expected_hidden_dim: usize,
+    pub(super) max_plan_tokens: usize,
+    pub(super) max_thinking_tokens: Option<usize>,
 }
 
 impl ReplayWorker<'_> {
-    fn replay(
+    pub(super) fn replay(
         &mut self,
         source: &ScenarioBranchTree,
         original: &ObservationArm,
@@ -212,28 +311,48 @@ impl ReplayWorker<'_> {
             let world = source.world.with_causal_state(restored)?;
             SqliteSize::of(&world)
         })? else { return Ok(None); };
-        let tables = world.all_table_names();
-        let removed_tables: Vec<_> = source.world.all_table_names().into_iter()
-            .filter(|table| !tables.contains(table)).collect();
-        let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
-        for displayed in source.lineage_to(original.node_id)? {
-            let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
+        let tree = if state.entity_names != original.state.entity_names {
+            let vt = ScenarioTreeValueTree::from_tree(
+                source,
+                Some(original.node_id),
+                RowShrinkPolicy::BinarySearchToFloor {
+                    floor: NonZeroU16::MIN,
+                },
+            )?;
+            let Some(rebound) = vt.try_materialize_state(state) else {
                 return Ok(None);
             };
-            let projected;
-            let recorded_steps = if removed_tables.is_empty() {
-                &displayed.reference_steps
-            } else {
-                projected = displayed.project_discovery_after_table_removal(&source.world, &removed_tables);
-                &projected
-            };
-            if !node.retain_displayed_surfaces(displayed, recorded_steps) {
-                return Ok(None);
+            rebound
+        } else {
+            let tables = world.all_table_names();
+            let removed_tables: Vec<_> = source
+                .world
+                .all_table_names()
+                .into_iter()
+                .filter(|table| !tables.contains(table))
+                .collect();
+            let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
+            for displayed in source.lineage_to(original.node_id)? {
+                let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
+                    return Ok(None);
+                };
+                let projected;
+                let recorded_steps = if removed_tables.is_empty() {
+                    &displayed.reference_steps
+                } else {
+                    projected = displayed
+                        .project_discovery_after_table_removal(&source.world, &removed_tables);
+                    &projected
+                };
+                if !node.retain_displayed_surfaces(displayed, recorded_steps) {
+                    return Ok(None);
+                }
             }
-        }
+            tree
+        };
         ensure!(
             tree.world.partition() == WorldPartition::CalibrationTrain
-                && tree.channel == self.config.channel
+                && tree.channel == self.channel
                 && tree.episode_index == original.episode_index
                 && tree.world.seed() == original.seed
                 && *tree.world.causal_state() == state,
@@ -242,23 +361,55 @@ impl ReplayWorker<'_> {
         let Some(node) = tree.nodes.get(original.node_id) else {
             return Ok(None);
         };
+        let Some(source_node) = source.nodes.get(original.node_id) else {
+            return Ok(None);
+        };
         let story = &node.scenario;
         let Some(fork) = story.observation_fork else { return Ok(None) };
+        let Some(source_fork) = source_node.scenario.observation_fork else {
+            return Ok(None);
+        };
+        let Some(source_step) = source_node.reference_steps.get(source_fork.target_sql_step) else {
+            return Ok(None);
+        };
         if story.arc != state.projection.arc()
             || fork.family != original.family
-            || node.reference_steps.get(fork.target_sql_step).is_none_or(|step| step.payload != original.sql)
+            || node.reference_steps.get(fork.target_sql_step).is_none_or(|step| {
+                if state.entity_names == original.state.entity_names {
+                    step.payload != original.sql
+                } else {
+                    step.mode != source_step.mode
+                        || step.mode.route_tag() != portia_core::RouteTag::ToDatabase
+                }
+            })
         {
             return Ok(None);
         }
+        let rebound_expectation = if state.entity_names != original.state.entity_names {
+            let Some(exp) = ReboundExpectation::from_tree(
+                &tree,
+                original.node_id,
+                fork.target_sql_step,
+                self.tokenizer,
+            ) else {
+                return Ok(None);
+            };
+            if exp.next_sql.is_some() != original.next_sql_payload.is_some() {
+                return Ok(None);
+            }
+            Some(exp)
+        } else {
+            None
+        };
         let mut sink = OnPolicyOracleHarvester::new_with_aux_layer(
-            &self.setup.tokenizer.harness, self.worker,
-            self.setup.aux_layer,
-            self.setup.resolved_layer,
-            self.setup.expected_hidden_dim,
-            self.config.max_plan_tokens,
+            self.tokenizer, self.worker,
+            self.aux_layer,
+            self.resolved_layer,
+            self.expected_hidden_dim,
+            self.max_plan_tokens,
         )?
-        .with_wire_style(self.setup.wire_style)
-        .with_max_thinking_tokens(self.config.max_thinking_tokens);
+        .with_wire_style(self.wire_style)
+        .with_max_thinking_tokens(self.max_thinking_tokens);
         sink.reset_world_prefix_cache()?;
         let harvest = tree
             .lineage_to(original.node_id)?
@@ -284,7 +435,7 @@ impl ReplayWorker<'_> {
             candidates.next().is_none(),
             "ambiguous reproduced capture cursor"
         );
-        if !retained(original, &arm) {
+        if !retained_with_rebound(original, &arm, rebound_expectation.as_ref()) {
             return Ok(None);
         }
         let original_failure_reproduced = same_model_failure(original, &arm);
@@ -344,8 +495,14 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
     let tokenizer = &setup.tokenizer.harness;
     let mut driver = ReplayWorker {
         worker,
-        setup,
-        config,
+        tokenizer,
+        channel: config.channel,
+        wire_style: setup.wire_style,
+        aux_layer: setup.aux_layer,
+        resolved_layer: setup.resolved_layer,
+        expected_hidden_dim: setup.expected_hidden_dim,
+        max_plan_tokens: config.max_plan_tokens,
+        max_thinking_tokens: config.max_thinking_tokens,
     };
     for pair in &mut pairs.records {
         let arms = candidates

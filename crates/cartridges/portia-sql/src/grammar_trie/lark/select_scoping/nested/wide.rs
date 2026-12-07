@@ -193,11 +193,7 @@ pub(in super::super) fn emit_endings(
             format!("{expr}sc_proj_expr"),
             format!("{expr}expr"),
             format!("{expr}agg_having_expr"),
-            [
-                format!("{expr}sc_ord_expr"),
-                format!("{expr}agg_ord_expr"),
-                format!("{expr}ord_expr"),
-            ],
+            [format!("{expr}sc_ord_expr"), format!("{expr}ord_expr")],
         ),
         _ => {
             let d = if budget == SubqueryBudget::NoCalls {
@@ -209,21 +205,19 @@ pub(in super::super) fn emit_endings(
                 format!("{expr}sc_arg{d}_projection"),
                 format!("{expr}arg{d}_value"),
                 format!("{expr}{depth}agg_predicate"),
-                [
-                    format!("{expr}sc_arg{d}_arith"),
-                    format!("{expr}{depth}agg_measure"),
-                    format!("{expr}arg{d}_arith"),
-                ],
+                [format!("{expr}sc_arg{d}_arith"), format!("{expr}arg{d}_arith")],
             )
         }
     };
     let _ = writeln!(out, "{name}group::_: K_GROUP K_BY {group}::_ ( \",\" {group}::_ ){{0,4}} ( K_HAVING {having}::_ )?");
-    for (kind, term) in ["sc", "agg", "any"].into_iter().zip(order) {
+    for (kind, term) in ["sc", "any"].into_iter().zip(&order) {
         let _ = writeln!(out, "{name}ord_{kind}::_: ( K_ORDER K_BY {term}::_ SORT_DIR? ( \",\" {term}::_ SORT_DIR? )? )? subq_limit_opt");
     }
+    let any_term = &order[1];
+    let _ = writeln!(out, "{name}agg_ord::_: K_ORDER K_BY {any_term}::_ SORT_DIR? ( \",\" {any_term}::_ SORT_DIR? )?");
     for (kind, ending) in [
         ("sc", format!("( {name}group::_ {name}ord_any::_ | {name}ord_sc::_ )")),
-        ("agg", format!("( {name}group::_ {name}ord_any::_ | ( K_HAVING {agg_having}::_ )? {name}ord_agg::_ )")),
+        ("agg", format!("( {name}group::_ ( {name}agg_ord::_ )? | K_HAVING {agg_having}::_ )? subq_limit_opt")),
         ("grp", format!("{name}group::_ {name}ord_any::_")),
     ] {
         let _ = writeln!(out, "{name}end_{kind}::_: ( ( K_WHERE {predicate}::_ )? {ending} ) %if le(_, 0xffffffffffffffff)");

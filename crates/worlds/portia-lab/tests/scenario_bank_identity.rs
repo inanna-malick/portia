@@ -225,14 +225,14 @@ fn physical_dispatch_bank(
     let world = ProceduralSqlWorld::try_from_causal(
         partition,
         seed,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Dispatch {
+        CausalWorldState::new(
+            DbProjectionOp::Dispatch {
                 frontier: DispatchFrontier::ShiftComplete,
                 observed_miss: true,
             },
-            operational_rows: 152u16.try_into().unwrap(),
-        },
+            152u16.try_into().unwrap(),
+            Default::default(),
+        ),
     )
     .unwrap();
     let expected = format!(

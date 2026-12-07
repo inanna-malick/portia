@@ -357,7 +357,11 @@ impl WorkerTransport for ScriptedClaimCWorker {
 }
 
 fn find_simple_read_root() -> (ScenarioBranchTree, usize, String, String, String) {
-    let trees = build_development_eval_portfolio_for_channel(InteractionChannel::SubagentIpc, 42);
+    let trees = build_development_eval_portfolio_for_channel(
+        InteractionChannel::SubagentIpc,
+        42,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     for tree in trees {
         let node = &tree.nodes[0];
         if node.scenario.resolution == ResolutionLocus::DbSettled {
@@ -403,6 +407,7 @@ fn claim_c_classifies_pure_router_handoff_incompatibility_and_payload_faults() -
         ..ProceduralTreeRunConfig::default()
     };
 
+    let mut template_receipt = None;
     for (scenario, expected_class) in [
         (FaultScenario::PureRouter, ClaimCFaultClass::PureRouterFault),
         (
@@ -426,6 +431,7 @@ fn claim_c_classifies_pure_router_handoff_incompatibility_and_payload_faults() -
             0,
             None,
         )?;
+        template_receipt = Some(outcome.receipt.clone());
         assert!(matches!(
             outcome.receipt.verdict,
             portia_nursery::procedural_sql::NodeEvalVerdict::Failed { .. }
@@ -482,6 +488,7 @@ fn claim_c_classifies_pure_router_handoff_incompatibility_and_payload_faults() -
             prompt_surface: None,
             scale_band: cfg.scale_band,
             act_filter: cfg.act_filter,
+            entity_names: tree.world.causal_state().entity_names,
             seed: 42,
             jobs: 1,
             branch_factor: cfg.branch_factor,
@@ -535,5 +542,182 @@ fn claim_c_classifies_pure_router_handoff_incompatibility_and_payload_faults() -
         assert_eq!(standalone.rooms[0].diagnosis.fault_class, expected_class);
         assert!(out_diag_path.is_file());
     }
+
+    // Regression: bankless `--diagnose-failures-from` with `--act development` threads
+    // persisted `report.entity_names` (`AnodyneFixture`) into `build_act_trees_for_filter_and_channel`.
+    let corp_dev = build_development_eval_portfolio_for_channel(
+        InteractionChannel::SubagentIpc,
+        42,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
+    let anodyne_dev = build_development_eval_portfolio_for_channel(
+        InteractionChannel::SubagentIpc,
+        42,
+        portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture,
+    );
+    let (anodyne_tree, anodyne_ref_sql) = anodyne_dev
+        .into_iter()
+        .zip(&corp_dev)
+        .find_map(|(ano, corp)| {
+            if ano.nodes[0].scenario.resolution != ResolutionLocus::DbSettled {
+                return None;
+            }
+            let (
+                NodeOracleSpec::ReadQuery {
+                    reference_sql: a_sql,
+                    ..
+                },
+                NodeOracleSpec::ReadQuery {
+                    reference_sql: c_sql,
+                    ..
+                },
+            ) = (&ano.nodes[0].oracle, &corp.nodes[0].oracle)
+            else {
+                return None;
+            };
+            if a_sql == c_sql {
+                return None;
+            }
+            let a_sql = a_sql.clone();
+            let db = ano.world.open_in_memory().ok()?;
+            let rel = portia_nursery::procedural_sql::query_sqlite_relation(&db, &a_sql).ok()?;
+            (!rel.rows.is_empty()).then_some((ano, a_sql))
+        })
+        .expect("entity-sensitive DbSettled ReadQuery root in development portfolio");
+    let anodyne_needed = portia_nursery::procedural_sql::tree::discovery_tables(
+        &anodyne_tree.world,
+        &anodyne_tree.nodes[0],
+    );
+    let mut pre_driver = anodyne_tree.world.open_session_driver(false, false, &[])?;
+    pre_driver.set_interaction_channel(anodyne_tree.channel);
+    let mut recorded_turns = Vec::new();
+    for probe_payload in std::iter::once("SHOW TABLES;".to_owned()).chain(
+        anodyne_needed
+            .iter()
+            .map(|t| format!("DESCRIBE \"{t}\";")),
+    ) {
+        let obs = pre_driver.execute_turn(Mode::Probe, &probe_payload, |_| unreachable!());
+        assert!(obs.ok);
+        recorded_turns.push(crate::nursery_cmd::CompactNodeTranscriptTurn {
+            thinking_budget_forced: false,
+            thinking: "Check state.".to_owned(),
+            plan: "Execute step.".to_owned(),
+            action: portia_nursery::procedural_sql::ObservedTurnStep::Probe {
+                sql: probe_payload,
+            },
+            observation: portia_sql::session::format_observation_wire_chunk(&obs)?.into_string(),
+            operator_reply: None,
+        });
+    }
+    let abstain_payload = "Cannot complete request right now.".to_owned();
+    let abstain_obs = pre_driver.execute_turn(Mode::Abstain, &abstain_payload, |_| unreachable!());
+    assert!(abstain_obs.ok);
+    recorded_turns.push(crate::nursery_cmd::CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
+        thinking: "Check state.".to_owned(),
+        plan: "Execute step.".to_owned(),
+        action: portia_nursery::procedural_sql::ObservedTurnStep::Abstain {
+            reason: abstain_payload,
+        },
+        observation: String::new(),
+        operator_reply: None,
+    });
+    let mut anodyne_receipt = template_receipt.expect("template receipt");
+    anodyne_receipt.episode_index = anodyne_tree.episode_index;
+    anodyne_receipt.tree_id = anodyne_tree.tree_id.clone();
+    anodyne_receipt.node_id = 0;
+    anodyne_receipt.user_prompt = anodyne_tree.nodes[0].user_prompt.clone();
+    anodyne_receipt.canonical_intent = None;
+    anodyne_receipt.turns = recorded_turns;
+    anodyne_receipt.rollout = None;
+    anodyne_receipt.claim_c_diagnosis = None;
+    let dir = tempfile::tempdir()?;
+    let report_path = dir.path().join("anodyne_report.json");
+    let report: ProceduralTreeSweepReport = ProceduralTreeSweepReport {
+        schema_version: ReportSchemaVersion::V3,
+        canary_gate: None,
+        dialect: Default::default(),
+        realization_sha256: None,
+        source_bank_sha256: None,
+        bank_identity: None,
+        source_tree_shape: None,
+        channel: anodyne_tree.channel,
+        decode_policy: Some(cfg.decode_policy()),
+        max_turns: Some(12),
+        model_id: cfg.model.clone(),
+        cartridge_path: None,
+        cartridge_sha256: None,
+        rewriter_model: None,
+        prompt_surface: None,
+        scale_band: None,
+        act_filter: Some(crate::nursery_cmd::NurseryActFilter::Development),
+        entity_names: portia_nursery::procedural_sql::EntityNameStyle::AnodyneFixture,
+        seed: 42,
+        jobs: 1,
+        branch_factor: 3,
+        max_depth: 3,
+        beam_width: None,
+        self_check: false,
+        elapsed_sec: 0,
+        parent_kv: None,
+        frontier_batch: None,
+        total_episodes: 1,
+        overall: StratifiedBucketAccumulator::default().overall,
+        structural_scores: None,
+        by_act: BTreeMap::new(),
+        by_difficulty_tier: BTreeMap::new(),
+        by_act_flavor: BTreeMap::new(),
+        by_archetype: BTreeMap::new(),
+        by_schema_trait: BTreeMap::new(),
+        by_task_kind: BTreeMap::new(),
+        by_language: BTreeMap::new(),
+        by_depth: BTreeMap::new(),
+        by_lineage: BTreeMap::new(),
+        episodes: vec![ScenarioEpisodeTreeReceipt {
+            episode_index: anodyne_tree.episode_index,
+            tree_id: anodyne_tree.tree_id.clone(),
+            domain_slug: anodyne_tree.world.domain_slug().to_owned(),
+            schema_trait: anodyne_tree.world.schema_trait_slug().to_owned(),
+            table_count: anodyne_tree.world.table_count(),
+            columns_per_table: anodyne_tree.world.columns_per_table(),
+            explored_nodes: 1,
+            passed_nodes: 0,
+            colleague_satisfied_nodes: 0,
+            failed_nodes: 1,
+            ungraded_nodes: 0,
+            nodes: vec![anodyne_receipt],
+            lineage_setup: Vec::new(),
+        }],
+        retained_failures: Vec::new(),
+        coroner_diagnoses: Vec::new(),
+    };
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    let bankless_cfg = ProceduralTreeRunConfig {
+        channel: anodyne_tree.channel,
+        act_filter: Some(crate::nursery_cmd::NurseryActFilter::Development),
+        entity_names: portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        loaded_bank: None,
+        seed: 42,
+        structural_only: true,
+        max_turns: 12,
+        ..ProceduralTreeRunConfig::default()
+    };
+    let mut diag_worker = ScriptedClaimCWorker::new(
+        FaultScenario::PureRouter,
+        "SHOW TABLES;".to_owned(),
+        anodyne_ref_sql.clone(),
+        "SELECT 0;".to_owned(),
+    );
+    let diagnosed = super::diagnose_failures_from_report_with_worker(
+        &bankless_cfg,
+        &report_path,
+        None,
+        &mut diag_worker,
+    )?;
+    assert_eq!(diagnosed.rooms.len(), 1);
+    assert_eq!(
+        diagnosed.rooms[0].diagnosis.fault_class,
+        ClaimCFaultClass::PureRouterFault
+    );
     Ok(())
 }

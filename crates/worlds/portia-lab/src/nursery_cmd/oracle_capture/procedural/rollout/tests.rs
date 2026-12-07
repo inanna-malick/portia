@@ -217,7 +217,14 @@ fn measured_rollout_preserves_partial_final_and_nudged_ask_latches() -> Result<(
     use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
     use portia_sql::session::format_observation_wire_chunk;
 
-    let mut corpus = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None);
+    let mut corpus = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        317,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     let tree = corpus.pop().context("missing calibration tree")?;
     let mut node = tree.nodes.first().context("missing root")?.clone();
     let driver = || -> Result<LiveSqlSessionDriver> {
@@ -390,8 +397,14 @@ fn measured_rollout_socket_accepts_only_the_issued_descriptor_and_exact_prompt()
     use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
     use portia_sql_types::{SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 
-    let mut corpus =
-        calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None);
+    let mut corpus = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        317,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    );
     let tree = corpus.pop().context("missing calibration tree")?;
     let root = tree
         .nodes
@@ -456,9 +469,14 @@ fn measured_rollout_settled_ask_and_abstain_require_their_own_public_sqlite_witn
     };
     let mut needed = BTreeSet::from([Rule::R6AskAmbiguousCandidates, Rule::R7aAbstainFkRestrict]);
     let dir = tempfile::tempdir()?;
-    for tree in
-        calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 6, 317, None)
-    {
+    for tree in calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        6,
+        317,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+    ) {
         for node in tree.nodes.iter().filter(|n| n.parent_node_id().is_none()) {
             let Some((index, rule)) =
                 node.reference_steps

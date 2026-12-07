@@ -77,10 +77,18 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Audience {
             ["experiment_panelists", "panelist_no"],
             ["round_volunteers", "volunteer_ref"],
         ]),
-        scope: super::project(w, prefix, match w.partition {
-            WorldPartition::CalibrationTrain => &["Crossing", "Footlights", "Northbound", "Overture", "Solstice", "Undertow"],
-            WorldPartition::HeldOutEval => &["Atlas", "Cobalt", "Juniper", "Linden", "Saffron", "Zephyr"],
-        }),
+        scope: super::project(
+            w,
+            prefix,
+            match w.partition {
+                WorldPartition::CalibrationTrain => "fixture_cut",
+                WorldPartition::HeldOutEval => "fixture_trial",
+            },
+            match w.partition {
+                WorldPartition::CalibrationTrain => &["Crossing", "Footlights", "Northbound", "Overture", "Solstice", "Undertow"],
+                WorldPartition::HeldOutEval => &["Atlas", "Cobalt", "Juniper", "Linden", "Saffron", "Zephyr"],
+            },
+        ),
         scoped,
         current,
         noun,

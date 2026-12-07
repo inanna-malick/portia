@@ -543,7 +543,12 @@ fn fully_disclosed_six_relation_billing_accepts_the_overflow_commission() -> Res
     let tokenizer_path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
         .context("supply PORTIA_SQL_PLAN_TEST_TOKENIZER")?;
     let tree = calibration_corpus_for_channel(
-        InteractionChannel::HumanColleague, None, 5, 0xCA11_B000_2026_1116, None,
+        InteractionChannel::HumanColleague,
+        None,
+        5,
+        0xCA11_B000_2026_1116,
+        None,
+        portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
     ).into_iter()
         .find(|tree| tree.world.seed() == 0x027b_c7be_e37a_d4f3 &&
             matches!(tree.world.causal_state().projection, portia_nursery::procedural_sql::DbProjectionOp::Billing { retained_history: false }))
@@ -655,11 +660,7 @@ fn mounted_sql_references_cover_all_operational_projections_in_both_partitions()
             let world = ProceduralSqlWorld::try_from_causal(
                 partition,
                 seed,
-                CausalWorldState {
-                    disturbances: Default::default(),
-                    projection,
-                    operational_rows: 160u16.try_into()?,
-                },
+                CausalWorldState::new(projection, 160u16.try_into()?, Default::default()),
             )?;
             let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
             let tokenizer = match &checkpoint {

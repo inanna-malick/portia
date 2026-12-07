@@ -328,26 +328,30 @@ fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_colu
     });
 
     // 1. Only `hosting_subscribers` probed: purely probed derived queries remain closed over
-    // disclosed columns, while derived queries introducing an unprobed source admit open columns.
+    // disclosed columns, while open-identifier partial catalogs admit derived queries over unprobed sources.
     let single_verifier = GrammarVerifier::with_limits(
         byte_tokens(),
         analytical_read_lark(std::slice::from_ref(&subscribers), SqlDialectKind::Sqlite, AnalyticalWithCteAndAliases),
         worker_parser_limits(),
     )
     .unwrap();
+    let single_open_verifier = byte_verifier(std::slice::from_ref(&subscribers), Mode::Read);
     check(&single_verifier, "SELECT subscriber_key, tenant_name FROM hosting_subscribers;", true);
+    check(&single_open_verifier, "SELECT subscriber_key, tenant_name FROM hosting_subscribers;", true);
     for closed_probed in [
         "SELECT invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
         "SELECT _invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers);",
         "SELECT u.invoice_key FROM (SELECT subscriber_key FROM hosting_subscribers) u;",
     ] {
         check(&single_verifier, closed_probed, false);
+        check(&single_open_verifier, closed_probed, false);
     }
     for open_unprobed in [
         "SELECT invoice_key FROM (SELECT subscriber_key FROM unprobed_subscribers);",
         "SELECT u.invoice_key FROM (SELECT subscriber_key FROM unprobed_subscribers) u;",
     ] {
-        check(&single_verifier, open_unprobed, true);
+        check(&single_verifier, open_unprobed, false);
+        check(&single_open_verifier, open_unprobed, true);
     }
 
     // 2. Shared physical column `invoice_key` across `usage_invoices` + `usage_invoice_postings`
@@ -366,21 +370,26 @@ fn outer_select_blocks_unprobed_free_identifiers_and_admits_shared_physical_colu
             worker_parser_limits(),
         )
         .unwrap();
+        let open_verifier = byte_verifier(&catalog, Mode::Read);
         for legal in [
             "SELECT invoice_key, meter_blocks, invoiced_cents FROM usage_invoices;",
             "SELECT invoice_key, meter_blocks, invoiced_cents FROM usage_invoices u;",
             "SELECT invoice_key, meter_blocks, invoiced_cents, posting_exception_reason FROM usage_invoices JOIN usage_invoice_postings USING (invoice_key);",
             "SELECT invoice_key, u.meter_blocks, p.posting_exception_reason FROM usage_invoices u JOIN usage_invoice_postings p USING (invoice_key);",
-            "SELECT unprobed_col FROM (SELECT invoice_key FROM unprobed_invoices) u;",
         ] {
             check(&verifier, legal, true);
+            check(&open_verifier, legal, true);
         }
+        let open_derived = "SELECT unprobed_col FROM (SELECT invoice_key FROM unprobed_invoices) u;";
+        check(&verifier, open_derived, false);
+        check(&open_verifier, open_derived, true);
         for rejected in [
             "SELECT _invoice_key FROM (SELECT invoice_key FROM usage_invoices);",
             "SELECT unprobed_col FROM (SELECT invoice_key FROM usage_invoices);",
             "SELECT u.unprobed_col FROM (SELECT invoice_key FROM usage_invoices) u;",
         ] {
             check(&verifier, rejected, false);
+            check(&open_verifier, rejected, false);
         }
     }
 }

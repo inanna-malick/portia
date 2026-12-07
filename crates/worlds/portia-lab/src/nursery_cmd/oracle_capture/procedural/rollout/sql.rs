@@ -64,14 +64,14 @@ fn rollout_sql_replays_explicit_approval_only_when_it_matches_the_applied_write(
     let world = ProceduralSqlWorld::from_causal(
         WorldPartition::CalibrationTrain,
         77,
-        CausalWorldState {
-            projection: DbProjectionOp::Rollup {
+        CausalWorldState::new(
+            DbProjectionOp::Rollup {
                 retry_fanout: false,
                 period_closed: false,
             },
-            disturbances: Default::default(),
-            operational_rows: 24.try_into()?,
-        },
+            24.try_into()?,
+            Default::default(),
+        ),
     );
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     let (node, sql, read) = tree

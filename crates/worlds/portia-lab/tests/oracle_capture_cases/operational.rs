@@ -34,9 +34,11 @@ pub(crate) fn semantic_trees(
             (world, DbProjectionOp::Receiving { evidence }, ObservationForkFamily::RestrictedMutation))
     });
     access.chain(receipts).enumerate().map(|(episode, ((seed, rows), projection, family))| {
-        let state = CausalWorldState {
-            projection, disturbances: OperationalDisturbances::default(), operational_rows: rows.try_into()?,
-        };
+        let state = CausalWorldState::new(
+            projection,
+            rows.try_into()?,
+            OperationalDisturbances::default(),
+        );
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         let tree = try_operational_tree(world, channel, episode)?;
         Ok(fork_and_ancestors(tree, |fork, parent| fork == family && keep_entry(fork, parent)))
@@ -953,11 +955,11 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         ReceiptEvidence::LinkedPosted,
         ReceiptEvidence::LinkedMissing,
     ] {
-        let state = CausalWorldState {
-            projection: DbProjectionOp::Receiving { evidence },
-            disturbances: OperationalDisturbances::default(),
-            operational_rows: 24u16.try_into()?,
-        };
+        let state = CausalWorldState::new(
+            DbProjectionOp::Receiving { evidence },
+            24u16.try_into()?,
+            OperationalDisturbances::default(),
+        );
         let world =
             ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
         let mut tree = try_operational_tree(world, channel, trees.len())?;

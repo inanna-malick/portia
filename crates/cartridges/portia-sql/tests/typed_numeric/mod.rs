@@ -217,9 +217,10 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
         ),
     ] {
         let grammar = compile_epistemic_span_grammar(&cart, mode).unwrap();
-        let verifier = GrammarVerifier::new(
+        let verifier = GrammarVerifier::with_limits(
             tokenizer.clone(),
             GrammarUnderTest::Lark(extract_lark(grammar)),
+            lark_bpe_proptest::worker_parser_limits(),
         )
         .unwrap();
         for (prefix, max_spaces) in prefixes {
@@ -240,8 +241,10 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
             }
         }
         // The column Total and the SQLite aggregate TOTAL compete at this
-        // checkpoint. The seven read controls peak at 38,354 Earley items.
-        let completion_item_ceiling = if mode == Mode::Read { 50_000 } else { 35_000 };
+        // checkpoint alongside single-space IMPLICIT_ALIAS and ungrouped
+        // aggregate FROM-tail separation (kept well below the 250,000 worker
+        // step_max_items limit).
+        let completion_item_ceiling = if mode == Mode::Read { 100_000 } else { 35_000 };
         for sql in completions {
             let span = format!("{sql}\n</sql>");
             assert!(
@@ -405,7 +408,8 @@ fn projection_aliases_under_synthetic_masks() {
 }
 
 fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, bool)]) {
-    const ITEM_CEILING: usize = 35_000;
+    // Accommodates Qwen space-prefixed BPE fanout on single-space `" "` `IMPLICIT_ALIAS` and ungrouped `agg_from` split under ScopeClosure3 (16x12 peaks at 94.3k, 50x15 shared=true at 101.1k vs 250k worker step_max_items).
+    const ITEM_CEILING: usize = 110_000;
     use portia_sql::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     let alias_token = tokenizer.tokenize_str(" AS");
     assert_eq!(alias_token.len(), 1);
@@ -438,15 +442,26 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 None,
                 tier,
             );
-            let verifier = GrammarVerifier::new(
+            let lark = extract_lark(grammar);
+            let lark_bytes = lark.len();
+            let verifier = GrammarVerifier::with_limits(
                 tokenizer.clone(),
-                GrammarUnderTest::Lark(extract_lark(grammar)),
+                GrammarUnderTest::Lark(lark),
+                lark_bpe_proptest::worker_parser_limits(),
             )
             .unwrap_or_else(|err| panic!("{case}: {err}"));
-            let check = |sql: &str, accepted| {
+            let mut peak_items = 0usize;
+            let mut check = |sql: &str, accepted| {
                 let verdict = verifier
                     .verify_str_with_item_ceiling(sql, ITEM_CEILING)
-                    .unwrap_or_else(|err| panic!("{case}: {sql}: {err}"));
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "Canary tripwire (exists to make Earley item growth visible; adjust ITEM_CEILING with a rationale comment for intentional grammar changes rather than golfing rules): {case}: {sql}: {err}"
+                        )
+                    });
+                if let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = &verdict {
+                    peak_items = peak_items.max(*max_step_items);
+                }
                 assert_eq!(verdict.is_accepted(), accepted, "{case}: {sql}: canonical-forcing and forcing-disabled: {verdict:?}");
             };
             if shared {
@@ -459,6 +474,7 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                     assert!(tokenizer.tokenize_str(sql).contains(&alias_token[0]));
                     check(sql, true);
                 }
+                eprintln!("{case}: {lark_bytes} bytes, peak {peak_items} items");
                 continue;
             }
             for (projection, accepted) in [
@@ -481,14 +497,17 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 check(&sql, accepted);
             }
             check("SELECTx.val_0_0 FROM tab_0;", false);
+            eprintln!("{case}: {lark_bytes} bytes, peak {peak_items} items");
         }
         if tables >= 16 && !shared {
             let grammar = specialize_portable_lark_for_schemas_with_tier(
                 &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite,
                 &["SELECT * FROM tab_0;".into()], None, ReadGrammarTier::AnalyticalWithCteAndAliases,
             );
-            let verifier = GrammarVerifier::new(
-                tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)),
+            let verifier = GrammarVerifier::with_limits(
+                tokenizer.clone(),
+                GrammarUnderTest::Lark(extract_lark(grammar)),
+                lark_bpe_proptest::worker_parser_limits(),
             ).unwrap();
             for (case, sql) in [
                 ("NOT EXISTS / USING", "SELECT p.val_0_0 FROM tab_0 p WHERE NOT EXISTS (SELECT 1 FROM tab_1 j JOIN tab_1 k USING (val_1_0) WHERE j.val_1_0 = p.val_0_0);"),
@@ -497,7 +516,11 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
                 ("declared CTE column", "WITH q AS (SELECT val_1_0 AS fresh FROM tab_1) SELECT q.fresh FROM q;"),
             ] {
                 let verdict = verifier.verify_str_with_item_ceiling(sql, ITEM_CEILING)
-                    .unwrap_or_else(|err| panic!("{tables}x{columns} post-wildcard {case}: {err}"));
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "Canary tripwire (exists to make Earley item growth visible; adjust ITEM_CEILING with a rationale comment for intentional grammar changes rather than golfing rules): {tables}x{columns} post-wildcard {case}: {err}"
+                        )
+                    });
                 let lark_bpe_proptest::TraceVerdict::Accepted { max_step_items, .. } = verdict else {
                     panic!("{tables}x{columns} {case}: {verdict:?}");
                 };

@@ -460,7 +460,14 @@ mod tests {
     #[test]
     fn operational_training_real_driver_replays_persisted_controls() {
         let mut seen = std::collections::HashSet::new();
-        for tree in calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 24, 0x311, None) {
+        for tree in calibration_corpus_for_channel(
+            InteractionChannel::HumanColleague,
+            None,
+            24,
+            0x311,
+            None,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        ) {
             let projection = tree.world.causal_state().projection;
             if seen.insert(std::mem::discriminant(&projection)) { verify_reference_on_all_controls(tree); }
         }
@@ -497,7 +504,15 @@ mod tests {
         use lark_bpe_proptest::{worker_parser_limits, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
         use portia_core::GrammarCartridgeSpec;
         use portia_sql::compile_portable_lark_grammar_for_schemas_for_dialect;
-        let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
+        let tree = calibration_corpus_for_channel(
+            InteractionChannel::HumanColleague,
+            None,
+            1,
+            0x311,
+            None,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
+        .remove(0);
         let schemas = tree.world.operational_schemas();
         let mut checked = BTreeSet::new();
         for node in &tree.nodes {
@@ -523,7 +538,14 @@ mod tests {
     #[test]
     fn operational_training_production_corpus_covers_rules_on_independent_worlds() {
         for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
-            let corpus = calibration_corpus_for_channel(channel, None, 24, 0xCA11_B000_2026_1116, None);
+            let corpus = calibration_corpus_for_channel(
+                channel,
+                None,
+                24,
+                0xCA11_B000_2026_1116,
+                None,
+                crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+            );
             let mut inventory: BTreeMap<Rule, BTreeSet<u64>> = BTreeMap::new();
             let mut warm = [0; 2];
             let mut total = [0; 2];

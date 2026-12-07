@@ -407,7 +407,15 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
 #[test]
 fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
     use crate::procedural_sql::{apply_turn_world_events, calibration_corpus_for_channel, CalibrationExercise, InteractionChannel};
-    let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 137, None).remove(0);
+    let tree = calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        None,
+        1,
+        137,
+        None,
+        crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+    )
+    .remove(0);
     let calibration = tree.nodes.iter().find(|n| n.scenario.calibration_exercise == Some(CalibrationExercise::Revise)).unwrap();
     let NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, .. } = &calibration.oracle else { panic!() };
     let mut root = tree.nodes[0].clone();

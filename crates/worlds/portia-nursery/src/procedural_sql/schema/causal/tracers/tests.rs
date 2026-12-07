@@ -81,11 +81,11 @@ fn same_sku_receipts_conserve_stock_and_unlinked_completions_project_identically
         ReceiptEvidence::UnlinkedMovement,
         ReceiptEvidence::OffDatabase,
     ] {
-        let state = crate::procedural_sql::CausalWorldState {
-            projection: DbProjectionOp::Receiving { evidence },
-            disturbances: Default::default(),
-            operational_rows: 156.try_into().unwrap(),
-        };
+        let state = crate::procedural_sql::CausalWorldState::new(
+            DbProjectionOp::Receiving { evidence },
+            156.try_into().unwrap(),
+            Default::default(),
+        );
         let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 15, state);
         let t = Tracer::from_world(world.operational());
         t.verify_fiber().unwrap();

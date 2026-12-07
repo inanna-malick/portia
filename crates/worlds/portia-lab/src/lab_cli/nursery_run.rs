@@ -11,6 +11,8 @@ struct ShrinkSourceHeader {
     #[serde(default)]
     dialect: NurseryDialect,
     #[serde(default)]
+    entity_names: portia_nursery::procedural_sql::EntityNameStyle,
+    #[serde(default)]
     prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
 }
 
@@ -97,6 +99,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             out_diagnosis_path,
             out_json,
             dialect_override,
+            entity_names_override,
             prompt_surface,
         } => {
             let header: ShrinkSourceHeader = (|| -> Result<_> {
@@ -115,10 +118,19 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 header.dialect
             );
             ensure!(
+                entity_names_override.is_none_or(|requested| requested == header.entity_names),
+                "requested entity names {:?} differ from recorded report {:?}",
+                entity_names_override,
+                header.entity_names
+            );
+            ensure!(
                 prompt_surface.is_none() || prompt_surface == header.prompt_surface,
                 "requested prompt surface differs from recorded report"
             );
             config.dialect = header.dialect;
+            if entity_names_override.is_none() {
+                config.entity_names = header.entity_names;
+            }
             if let Some(bank_path) = source_bank_path {
                 config.loaded_bank = load_verified_channel_bank(
                     Some(&bank_path),
@@ -287,6 +299,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             max_depth,
             max_nodes,
             blind_schema,
+            entity_names,
             synth_mode,
             openai_model,
             luna_concurrency,
@@ -306,6 +319,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     rewriter.as_ref(),
                     luna_concurrency,
                     blind_schema,
+                    entity_names,
                 )?
             } else {
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
@@ -341,6 +355,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     None,
                     luna_concurrency,
                     canary_slice,
+                    entity_names,
                 )?
             };
             let bank = if build_calibration_bank {
@@ -369,6 +384,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             episodes,
             seed,
             blind_schema,
+            entity_names,
             synth_mode,
             openai_model,
             luna_concurrency,
@@ -396,6 +412,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     rewriter.as_ref(),
                     luna_concurrency,
                     blind_schema,
+                    entity_names,
                 )?;
                 save_verified_scenario_bank_json(&bank, save_path)?;
                 prebuilt_cal_bank = Some(bank);
@@ -473,6 +490,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 seed: harvest_seed,
                 scale_band,
                 blind_schema,
+                entity_names,
                 load_bank_trees: bank_trees,
                 target_layer,
                 jobs,
@@ -627,6 +645,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             effective_self_check,
             structural_only,
             blind_schema,
+            entity_names,
             synth_mode,
             openai_model,
             luna_concurrency,
@@ -692,6 +711,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     None,
                     luna_concurrency,
                     canary_slice,
+                    entity_names,
                 )?;
                 active_eval_bank = Some(bank);
             }
@@ -746,6 +766,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 self_check: effective_self_check,
                 structural_only,
                 blind_schema,
+                entity_names,
                 rewriter: rewriter.clone(),
                 luna_concurrency,
                 run_coroner: coroner,

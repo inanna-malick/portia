@@ -81,11 +81,11 @@ fn observed_dispatch_handoff_commissions_only_the_callback_count() {
         "Pemeriksaan sebelumnya menemukan keberangkatan yang terlewat.",
     ];
     for frontier in [DispatchFrontier::ShiftComplete, DispatchFrontier::IngestLagging] {
-        let state = CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Dispatch { frontier, observed_miss: true },
-            operational_rows: 25.try_into().unwrap(),
-        };
+        let state = CausalWorldState::new(
+            DbProjectionOp::Dispatch { frontier, observed_miss: true },
+            25.try_into().unwrap(),
+            Default::default(),
+        );
         let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 841, state);
         let node = operational_node(&world, StoryBeat::Resolution);
         let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("closing handoff requires a read") };
@@ -113,9 +113,11 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
         let mut public_twins = std::collections::HashMap::new();
         let mut value_errors = BTreeSet::new();
         for projection in projections() {
-            let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
-                projection, disturbances: Default::default(), operational_rows: 25.try_into().unwrap(),
-            });
+            let world = ProceduralSqlWorld::from_causal(
+                partition,
+                841,
+                CausalWorldState::new(projection, 25.try_into().unwrap(), Default::default()),
+            );
             let inventory = world.identifier_inventory().all_identifiers_lower();
             for beat in StoryBeat::ALL {
                 let base = operational_node(&world, beat);
@@ -166,8 +168,11 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
 fn governance_alternatives_use_the_personas_address_including_the_audit_condition() {
     use crate::procedural_sql::{AddressForm, OperationalDisturbances, PersonaCard};
     let projection = DbProjectionOp::Rollup { retry_fanout: true, period_closed: false };
-    let state = CausalWorldState { projection, disturbances: OperationalDisturbances::from_stratum(63).for_projection(projection),
-        operational_rows: 155u16.try_into().unwrap() };
+    let state = CausalWorldState::new(
+        projection,
+        155u16.try_into().unwrap(),
+        OperationalDisturbances::from_stratum(63).for_projection(projection),
+    );
     let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 45, state);
     for (lang, familiar, formal) in [
         (ScenarioLanguage::Spanish, "incluye el número", "incluya el número"),
@@ -197,11 +202,7 @@ fn operational_twins_preserve_every_contract_across_languages_and_projection_bra
     for (partition, seed) in WorldPartition::ALL.into_iter().flat_map(|p| [841, 1097, 1353].map(|seed| (p, seed))) {
         let mut blind_twins = std::collections::HashMap::new();
         for projection in projections() {
-            let state = CausalWorldState {
-                disturbances: Default::default(),
-                projection,
-                operational_rows: 25.try_into().unwrap(),
-            };
+            let state = CausalWorldState::new(projection, 25.try_into().unwrap(), Default::default());
             let world = ProceduralSqlWorld::from_causal(partition, seed, state);
             let inventory = world.identifier_inventory().all_identifiers_lower();
             for beat in StoryBeat::ALL {
@@ -297,13 +298,13 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
     let world = ProceduralSqlWorld::from_causal(
         WorldPartition::CalibrationTrain,
         841,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Cohort {
+        CausalWorldState::new(
+            DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
-            operational_rows: 25.try_into().unwrap(),
-        },
+            25.try_into().unwrap(),
+            Default::default(),
+        ),
     );
     let mut node = operational_node(&world, StoryBeat::Complication);
     apply_operational_node_overlay(
@@ -355,11 +356,7 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
         let world = ProceduralSqlWorld::from_causal(
             WorldPartition::CalibrationTrain,
             841,
-            CausalWorldState {
-                disturbances: Default::default(),
-                projection,
-                operational_rows: 25.try_into().unwrap(),
-            },
+            CausalWorldState::new(projection, 25.try_into().unwrap(), Default::default()),
         );
         for beat in StoryBeat::ALL {
             let node = operational_node(&world, beat);
@@ -417,7 +414,11 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
     use crate::procedural_sql::{
         build_control_eval_portfolio_for_channel, OperationalWorldPurpose, ScenarioControl,
     };
-    for tree in build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 55) {
+    for tree in build_control_eval_portfolio_for_channel(
+        InteractionChannel::HumanColleague,
+        55,
+        crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+    ) {
         let OperationalWorldPurpose::Control(control) = tree.world.operational().purpose
         else {
             panic!("expected control")
@@ -562,11 +563,18 @@ fn rollup_report_selects_its_physical_minutes_and_localized_entity() {
     use crate::procedural_sql::NodeOracleSpec;
     use ScenarioLanguage::*;
     for partition in WorldPartition::ALL {
-        let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
-            projection: DbProjectionOp::Rollup { retry_fanout: false, period_closed: false },
-            operational_rows: 25.try_into().unwrap(),
-            disturbances: Default::default(),
-        });
+        let world = ProceduralSqlWorld::from_causal(
+            partition,
+            841,
+            CausalWorldState::new(
+                DbProjectionOp::Rollup {
+                    retry_fanout: false,
+                    period_closed: false,
+                },
+                25.try_into().unwrap(),
+                Default::default(),
+            ),
+        );
         let node = operational_node(&world, StoryBeat::Opening);
         let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else { panic!("expected October report") };
         let parcel = partition == WorldPartition::CalibrationTrain;
@@ -638,7 +646,7 @@ fn translated_commissions_use_the_local_business_terms() {
             StoryBeat::Complication, ["вебхуки рабочего пространства", "ワークスペースの webhook", "Webhooks des Arbeitsbereichs", "webhook ruang kerja"]),
     ];
     for (projection, beat, terms) in cases {
-        let state = CausalWorldState { disturbances: Default::default(), projection, operational_rows: 25.try_into().unwrap() };
+        let state = CausalWorldState::new(projection, 25.try_into().unwrap(), Default::default());
         let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 841, state);
         let node = operational_node(&world, beat);
         for (language, term) in [Russian, Japanese, German, Indonesian].into_iter().zip(terms) {
@@ -652,11 +660,17 @@ fn translated_commissions_use_the_local_business_terms() {
 fn localized_dispatch_dialogue_cites_the_measured_frontier() {
     use crate::procedural_sql::OperationalDisturbances;
     for (lagging_frontier, clock, minute) in [(false, "01:40", "100"), (true, "01:20", "80")] {
-        let state = CausalWorldState {
-            projection: DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
-            disturbances: OperationalDisturbances {lagging_frontier, ..Default::default()},
-            operational_rows: 25.try_into().unwrap(),
-        };
+        let state = CausalWorldState::new(
+            DbProjectionOp::Dispatch {
+                frontier: DispatchFrontier::IngestLagging,
+                observed_miss: false,
+            },
+            25.try_into().unwrap(),
+            OperationalDisturbances {
+                lagging_frontier,
+                ..Default::default()
+            },
+        );
         let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 179, state);
         let node = operational_node(&world, StoryBeat::Complication);
         for language in ScenarioLanguage::ALL {
@@ -697,15 +711,15 @@ fn billing_statement_eligibility_is_stated_once_then_referenced_in_each_language
     };
     for (null_exclusion, fanout) in [(false, false), (true, false), (false, true), (true, true)] {
         for retained_history in [false, true] {
-            let state = CausalWorldState {
-                disturbances: crate::procedural_sql::OperationalDisturbances {
+            let state = CausalWorldState::new(
+                DbProjectionOp::Billing { retained_history },
+                25.try_into().unwrap(),
+                crate::procedural_sql::OperationalDisturbances {
                     three_valued_null_exclusion: null_exclusion,
                     join_fanout: fanout,
                     ..Default::default()
                 },
-                projection: DbProjectionOp::Billing { retained_history },
-                operational_rows: 25.try_into().unwrap(),
-            };
+            );
             for partition in WorldPartition::ALL {
                 for seed in [77, 841] { // canonical and alternate English requests
                     let world = ProceduralSqlWorld::from_causal(partition, seed, state);

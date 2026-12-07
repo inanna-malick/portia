@@ -603,7 +603,7 @@ mod tests {
         let world = ProceduralSqlWorld::from_causal(
             WorldPartition::CalibrationTrain,
             77,
-            CausalWorldState { disturbances: Default::default(), projection, operational_rows: 160.try_into().unwrap() },
+            CausalWorldState::new(projection, 160.try_into().unwrap(), Default::default()),
         );
         try_operational_tree(world, crate::InteractionChannel::HumanColleague, 0).unwrap()
     }

@@ -4,7 +4,10 @@ use super::{
 };
 use crate::nursery_cmd::scenario_tree::{ProceduralTreeSweepReport, SourceTreeShape};
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{ArcTemplate, BranchNodeCoord, NurseryDialect, OperationalDisturbances, OperationalWorldPurpose, RoomClock, WorldPartition};
+use portia_nursery::procedural_sql::{
+    ArcTemplate, BranchNodeCoord, EntityNameStyle, NurseryDialect, OperationalDisturbances,
+    OperationalWorldPurpose, RoomClock, WorldPartition,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,6 +29,8 @@ pub struct BankTreeInventory {
     pub family: Option<ArcTemplate>,
     #[serde(default, skip_serializing_if = "OperationalDisturbances::is_empty")]
     pub disturbances: OperationalDisturbances,
+    #[serde(default, skip_serializing_if = "EntityNameStyle::is_realistic")]
+    pub entity_names: EntityNameStyle,
     pub nodes: Vec<BranchNodeCoord>,
 }
 
@@ -171,6 +176,7 @@ impl NurseryScenarioBankJson {
                             purpose: Some(tree.world.operational().purpose),
                             family: Some(tree.world.operational().story_arc()),
                             disturbances: tree.world.causal_state().disturbances,
+                            entity_names: tree.world.causal_state().entity_names,
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -466,7 +472,12 @@ mod tests {
         use portia_nursery::InteractionChannel;
 
         let channel = InteractionChannel::HumanColleague;
-        let mut tree = build_development_eval_portfolio_for_channel(channel, 17).remove(0);
+        let mut tree = build_development_eval_portfolio_for_channel(
+            channel,
+            17,
+            portia_nursery::procedural_sql::EntityNameStyle::RealisticCorporate,
+        )
+        .remove(0);
         let world = tree.world.operational();
         let seed = world.seed;
         let mut state = world.state;

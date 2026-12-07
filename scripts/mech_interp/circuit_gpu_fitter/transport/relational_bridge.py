@@ -24,28 +24,30 @@ from .types import RelationalBridgeReceipt, RelationalMatchPair, SwiGLUCoefficie
 _MAX_ON_WRITE_RATIO = 0.18
 
 
-def _check_tensor(t: Any, ndim: int, d: int, name: str, *, min_rows: int = 0) -> torch.Tensor:
+def _check_tensor(
+    t: Any, ndim: int, d: int, name: str, *, min_rows: int = 0, device: torch.device | None = None
+) -> torch.Tensor:
     ok = isinstance(t, torch.Tensor) and t.ndim == ndim and int(t.shape[-1]) == d and (ndim == 1 or int(t.shape[0]) >= min_rows)
     if not ok:
         got = tuple(t.shape) if isinstance(t, torch.Tensor) else type(t).__name__
         raise ValueError(f"{name} invalid shape {got} (expected ndim={ndim}, width={d}, min_rows={min_rows})")
     if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
         raise ValueError(f"{name} contains non-finite values")
-    return t.detach().to(dtype=torch.float64)
+    return t.detach().to(device=t.device if device is None else device, dtype=torch.float64)
 
 
 def _eval_norm_f32(norm_mod: nn.Module | None, x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
     if norm_mod is None:
         return x
     if isinstance(norm_mod, nn.LayerNorm):
-        w = norm_mod.weight.detach().float() if getattr(norm_mod, "weight", None) is not None else None
-        b = norm_mod.bias.detach().float() if getattr(norm_mod, "bias", None) is not None else None
+        w = norm_mod.weight.detach().to(device=x.device, dtype=torch.float32) if getattr(norm_mod, "weight", None) is not None else None
+        b = norm_mod.bias.detach().to(device=x.device, dtype=torch.float32) if getattr(norm_mod, "bias", None) is not None else None
         return F.layer_norm(x, (int(x.shape[-1]),), weight=w, bias=b, eps=float(norm_mod.eps))
     if "RMSNorm" in type(norm_mod).__name__ or hasattr(norm_mod, "_portia_rmsnorm_convention"):
         return apply_exact_rmsnorm(x, scale, eps=eps)
     params = list(norm_mod.parameters())
-    dev, dt = (params[0].device, params[0].dtype) if params else (torch.device("cpu"), torch.float32)
-    return norm_mod(x.to(device=dev, dtype=dt)).detach().float()
+    dev, dt = (params[0].device, params[0].dtype) if params else (x.device, torch.float32)
+    return norm_mod(x.to(device=dev, dtype=dt)).detach().to(device=x.device, dtype=torch.float32)
 
 
 def _head_norm_tangent(module, pre_norm, scale, epsilon):
@@ -61,7 +63,7 @@ def _head_norm_tangent(module, pre_norm, scale, epsilon):
         raise ValueError(f"Unsupported head normalization for S2 tangent: {type(module).__name__}")
     inv_rms = torch.rsqrt(pre_norm.square().mean(dim=-1) + epsilon)
     radial = pre_norm.T @ (pre_norm * inv_rms.pow(3).unsqueeze(1)) / (width * len(pre_norm))
-    return scale[:, None] * (inv_rms.mean() * identity - radial)
+    return scale.to(device=pre_norm.device, dtype=pre_norm.dtype)[:, None] * (inv_rms.mean() * identity - radial)
 
 
 def _resolve_gqa_geometry(model: nn.Module, attn: nn.Module, o_cols: int) -> tuple[int, float]:
@@ -104,22 +106,22 @@ def _resolve_gqa_geometry(model: nn.Module, attn: nn.Module, o_cols: int) -> tup
 
 
 def _fit_cursor_gate(X_pos: torch.Tensor, X_off: torch.Tensor, diffs: torch.Tensor | None) -> torch.Tensor:
-    np_r, d = int(X_pos.shape[0]), int(X_pos.shape[1])
+    np_r, d, dev = int(X_pos.shape[0]), int(X_pos.shape[1]), X_pos.device
     msq = max(1e-6, float(X_pos.pow(2).sum().item()) / float(max(1, np_r)))
-    G_reg = (0.03 * msq) * torch.eye(d, dtype=torch.float64)
+    G_reg = (0.03 * msq) * torch.eye(d, dtype=torch.float64, device=dev)
     if np_r > 1:
         Xc = X_pos - X_pos.mean(dim=0, keepdim=True)
         G_reg = G_reg + (6.0 / float(np_r)) * (Xc.T @ Xc)
     if diffs is not None and int(diffs.shape[0]) > 0:
         G_reg = G_reg + (5.0 / float(diffs.shape[0])) * (diffs.T @ diffs)
 
-    w_pos = torch.full((np_r,), 260.0 / float(np_r), dtype=torch.float64)
+    w_pos = torch.full((np_r,), 260.0 / float(np_r), dtype=torch.float64, device=dev)
     w_pos_cap = w_pos * 180.0
     n_off = int(X_off.shape[0])
-    w_off = torch.full((n_off,), 380.0 / float(max(1, n_off)), dtype=torch.float64) if n_off > 0 else None
+    w_off = torch.full((n_off,), 380.0 / float(max(1, n_off)), dtype=torch.float64, device=dev) if n_off > 0 else None
     w_off_cap = (w_off * 1800.0).clamp_min(120.0) if w_off is not None else None
 
-    wg = torch.zeros(d, dtype=torch.float64)
+    wg = torch.zeros(d, dtype=torch.float64, device=dev)
     for step in range(14):
         G = G_reg + (X_pos.T * w_pos.unsqueeze(0)) @ X_pos
         rhs = X_pos.T @ (w_pos * 5.2)
@@ -146,8 +148,8 @@ def _fit_cursor_gate(X_pos: torch.Tensor, X_off: torch.Tensor, diffs: torch.Tens
 def _fit_multichannel_up(
     X_t: torch.Tensor, Y_t: torch.Tensor, w_t: torch.Tensor, X_off: torch.Tensor, wg: torch.Tensor, lam_s: float
 ) -> torch.Tensor:
-    d, eff_r = int(X_t.shape[1]), int(Y_t.shape[1])
-    G_base = max(1e-8, 1.5e-3 * lam_s) * torch.eye(d, dtype=torch.float64) + (X_t.T * w_t.unsqueeze(0)) @ X_t
+    d, eff_r, dev = int(X_t.shape[1]), int(Y_t.shape[1]), X_t.device
+    G_base = max(1e-8, 1.5e-3 * lam_s) * torch.eye(d, dtype=torch.float64, device=dev) + (X_t.T * w_t.unsqueeze(0)) @ X_t
     rhs = (X_t.T * w_t.unsqueeze(0)) @ Y_t
     n_off = int(X_off.shape[0])
     if n_off == 0:
@@ -156,7 +158,7 @@ def _fit_multichannel_up(
     silu_off = F.silu((X_off @ wg).float()).double().abs()
     w_off = (320.0 / float(n_off)) * (1.0 + 60.0 * silu_off).pow(2)
     w_off_cap = (w_off * 900.0).clamp_min(140.0)
-    W_up_T = torch.zeros((d, eff_r), dtype=torch.float64)
+    W_up_T = torch.zeros((d, eff_r), dtype=torch.float64, device=dev)
     for step in range(8):
         W_up_T = torch.linalg.solve(G_base + (X_off.T * w_off.unsqueeze(0)) @ X_off, rhs)
         if step < 7:
@@ -171,7 +173,7 @@ def _fit_multichannel_up(
 def _build_signatures(
     X_ddl: torch.Tensor, X_qry: torch.Tensor, decoys_list: Sequence[torch.Tensor], eff_r: int
 ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
-    n_p = int(X_ddl.shape[0])
+    n_p, dev = int(X_ddl.shape[0]), X_ddl.device
     q_base = X_qry - X_qry.mean(dim=0, keepdim=True) if n_p > 1 else X_qry
     c_rows = [
         F.normalize(df if float(df.norm().item()) > 1e-8 else X_ddl[i], dim=0, eps=1e-12)
@@ -184,10 +186,10 @@ def _build_signatures(
     ]
     U_s, S_s, _ = torch.linalg.svd(torch.cat([torch.stack(c_rows), 0.5 * torch.stack(q_rows)], dim=1), full_matrices=False)
     if eff_r == 1:
-        T = torch.ones((1, 1), dtype=torch.float64) if n_p == 1 else torch.where(U_s[:, :1] >= 0.0, 1.0, -1.0)
+        T = torch.ones((1, 1), dtype=torch.float64, device=dev) if n_p == 1 else torch.where(U_s[:, :1] >= 0.0, 1.0, -1.0)
     else:
         k_av, s0 = min(eff_r, int(U_s.shape[1])), max(1e-12, float(S_s[0].item()))
-        T_raw = torch.zeros((n_p, eff_r), dtype=torch.float64)
+        T_raw = torch.zeros((n_p, eff_r), dtype=torch.float64, device=dev)
         T_raw[:, :k_av] = U_s[:, :k_av] * (S_s[:k_av] / torch.sqrt(S_s[:k_av].pow(2) + (0.15 * s0) ** 2)).unsqueeze(0)
         for i in range(n_p):
             if float(T_raw[i].norm().item()) < 1e-4:
@@ -216,7 +218,7 @@ def _build_signatures(
             _, s_o, vh_o = torch.linalg.svd(T[owners], full_matrices=True)
             t_dec = vh_o[min(int((s_o > 1e-6).sum().item()), eff_r - 1)]
         else:
-            t_dec = torch.zeros(eff_r, dtype=torch.float64)
+            t_dec = torch.zeros(eff_r, dtype=torch.float64, device=dev)
         dec_targets.append((y, t_dec))
     return T, dec_targets
 
@@ -257,14 +259,17 @@ class _RelationalRows:
         return rows.split([len(self.queries), *self.decoy_counts])
 
     @classmethod
-    def collect(cls, pairs, width, fold):
+    def collect(cls, pairs, width, fold, *, device: torch.device | None = None):
         keys, queries, decoys, raw_keys, raw_queries, raw_decoys = [], [], [], [], [], []
+        target_dev = device
         for i, pair in enumerate(pairs):
+            if target_dev is None and isinstance(getattr(pair, "x_ddl_pos", None), torch.Tensor):
+                target_dev = pair.x_ddl_pos.device
             for attr, group, ndim in (
                 ("x_ddl_pos", keys, 1), ("x_qry_pos", queries, 1), ("x_ddl_decoys", decoys, 2),
                 ("ddl_residual", raw_keys, 1), ("query_residual", raw_queries, 1), ("decoy_residuals", raw_decoys, 2),
             ):
-                group.append(_check_tensor(getattr(pair, attr), ndim, width, f"{fold}[{i}].{attr}", min_rows=1))
+                group.append(_check_tensor(getattr(pair, attr), ndim, width, f"{fold}[{i}].{attr}", min_rows=1, device=target_dev))
             if len(raw_decoys[-1]) != len(decoys[-1]):
                 raise ValueError(f"{fold}[{i}] decoy operands and raw residuals have different row counts")
         return cls(torch.cat([torch.stack(keys), *decoys]), torch.stack(queries),
@@ -354,20 +359,26 @@ def fit_relational_bridge(
     pass_d = hd - rot_d
 
     fit = _RelationalRows.collect(edge_pairs, d, "fit")
+    work_dev = fit.keys.device
+    wq, wk, wv, wo = (t.to(device=work_dev, dtype=torch.float64) for t in (wq, wk, wv, wo))
+    bq = bq.to(device=work_dev, dtype=torch.float32) if bq is not None else None
+    bk = bk.to(device=work_dev, dtype=torch.float32) if bk is not None else None
     X_ddl_pos, *decoys_l = fit.split_keys(fit.keys)
     X_qry_pos = fit.queries
-    X_ddl_off_d = _check_tensor(X_ddl_off, 2, d, "X_ddl_off")
-    X_qry_off_d = _check_tensor(X_qry_off, 2, d, "X_qry_off")
-    X_bg_d = _check_tensor(X_bg, 2, d, "X_bg")
-    v_forb_d = _check_tensor(v_forb_basis, 2, d, "v_forb_basis") if v_forb_basis is not None else None
+    X_ddl_off_d = _check_tensor(X_ddl_off, 2, d, "X_ddl_off", device=work_dev)
+    X_qry_off_d = _check_tensor(X_qry_off, 2, d, "X_qry_off", device=work_dev)
+    X_bg_d = _check_tensor(X_bg, 2, d, "X_bg", device=work_dev)
+    v_forb_d = _check_tensor(v_forb_basis, 2, d, "v_forb_basis", device=work_dev) if v_forb_basis is not None else None
 
-    params = list(model.parameters())
-    dev = params[0].device if params else torch.device("cpu")
+    def _norm_spec(mod: nn.Module | None, width: int) -> tuple[torch.Tensor, float]:
+        ps = list(mod.parameters()) if mod is not None else []
+        _, s, eps = inspect_hf_norm_spec(mod, width, ps[0].device if ps else work_dev, model=model)
+        return s.to(device=work_dev, dtype=torch.float32), eps
+
     in_norm_mod, q_norm_mod, k_norm_mod = getattr(gqa_block, "input_layernorm", None), getattr(attn, "q_norm", None), getattr(attn, "k_norm", None)
-    _, gamma_in_f32, in_eps = inspect_hf_norm_spec(in_norm_mod, d, dev, model=model)
-    _, q_norm_f32, q_eps = inspect_hf_norm_spec(q_norm_mod, hd, dev, model=model)
-    _, k_norm_f32, k_eps = inspect_hf_norm_spec(k_norm_mod, hd, dev, model=model)
-    gamma_in_f32, q_norm_f32, k_norm_f32 = gamma_in_f32.float(), q_norm_f32.float(), k_norm_f32.float()
+    gamma_in_f32, in_eps = _norm_spec(in_norm_mod, d)
+    q_norm_f32, q_eps = _norm_spec(q_norm_mod, hd)
+    k_norm_f32, k_eps = _norm_spec(k_norm_mod, hd)
     gamma_in, q_norm_d, k_norm_d = gamma_in_f32.double(), q_norm_f32.double(), k_norm_f32.double()
 
     X_ddl_u = F.normalize(X_ddl_pos, dim=-1, eps=1e-12)
@@ -459,13 +470,13 @@ def fit_relational_bridge(
     gq_pos = F.silu((X_qry_pos @ wg_qry).float()).double().clamp_min(0.25)
 
     k_rows, k_ys = [X_ddl_pos], [(T_sig * s_key.unsqueeze(0)) / gk_pos.unsqueeze(1)]
-    k_ws = [torch.full((len(edge_pairs),), 240.0 / float(len(edge_pairs)), dtype=torch.float64)]
+    k_ws = [torch.full((len(edge_pairs),), 240.0 / float(len(edge_pairs)), dtype=torch.float64, device=work_dev)]
     if decoy_targets:
         X_dp, T_dp = torch.stack([it[0] for it in decoy_targets]), torch.stack([it[1] for it in decoy_targets])
         gk_dp = F.silu((X_dp @ wg_key).float()).double().abs().clamp_min(0.5 * float(gk_pos.median().item()))
         k_rows.append(X_dp)
         k_ys.append((T_dp * s_key.unsqueeze(0)) / gk_dp.unsqueeze(1))
-        k_ws.append(torch.full((len(decoy_targets),), 190.0 / float(len(decoy_targets)), dtype=torch.float64))
+        k_ws.append(torch.full((len(decoy_targets),), 190.0 / float(len(decoy_targets)), dtype=torch.float64, device=work_dev))
 
     lam_k = float(diff_cat.pow(2).sum().item()) / float(max(1, int(diff_cat.shape[0])))
     qc = X_qry_pos - X_qry_pos.mean(dim=0, keepdim=True) if len(edge_pairs) > 1 else X_qry_pos
@@ -477,7 +488,7 @@ def fit_relational_bridge(
     W_up_q0 = _fit_multichannel_up(
         X_qry_pos,
         (T_sig * s_qry.unsqueeze(0)) / gq_pos.unsqueeze(1),
-        torch.full((len(edge_pairs),), 240.0 / float(len(edge_pairs)), dtype=torch.float64),
+        torch.full((len(edge_pairs),), 240.0 / float(len(edge_pairs)), dtype=torch.float64, device=work_dev),
         X_off_qry,
         wg_qry,
         lam_q,
@@ -562,7 +573,7 @@ def fit_relational_bridge(
         raise ValueError(f"Off-cursor activation bound violated: {off_cursor_act_max:.6f} >= 0.02")
     guard_margins = guard_max = guard_median = None
     if guard_pairs:
-        guard = _RelationalRows.collect(guard_pairs, d, "guard")
+        guard = _RelationalRows.collect(guard_pairs, d, "guard", device=work_dev)
         guard_margins, guard_max, guard_median = measure("guard", guard, _margin(guard))
 
     return RelationalBridgeReceipt(

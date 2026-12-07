@@ -73,6 +73,7 @@ fn ensure_shared_portfolio_audited() {
         let dev = portia_nursery::procedural_sql::build_development_eval_portfolio_for_channel(
             InteractionChannel::HumanColleague,
             0x2026_1120,
+            portia_nursery::EntityNameStyle::RealisticCorporate,
         );
         assert_eq!(dev.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 12);
         for tree in dev {

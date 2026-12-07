@@ -18,12 +18,14 @@ fn place(partition: WorldPartition, key: u64) -> String {
     format!("{}{}", roots[(key % 12) as usize], endings[((key >> 16) % 16) as usize])
 }
 
-fn organization(w: &OperationalSqlWorld, legacy: &str, trades: &[&str]) -> String {
-    w.public_label(legacy, ' ', |key| format!("{} {}", place(w.partition, key), trades[((key >> 32) % trades.len() as u64) as usize]))
+fn organization(w: &OperationalSqlWorld, legacy: &str, anodyne_stem: &str, trades: &[&str]) -> String {
+    w.public_label(legacy, ' ', anodyne_stem, 0, |key| {
+        format!("{} {}", place(w.partition, key), trades[((key >> 32) % trades.len() as u64) as usize])
+    })
 }
 
-fn project(w: &OperationalSqlWorld, kind: &str, codenames: &[&str]) -> String {
-    w.public_label(kind, '-', |key| {
+fn project(w: &OperationalSqlWorld, kind: &str, anodyne_stem: &str, codenames: &[&str]) -> String {
+    w.public_label(kind, '-', anodyne_stem, 0, |key| {
         let name = codenames[(key % codenames.len() as u64) as usize];
         let series = 1 + ((key >> 24) % 99);
         format!("{kind} {name}-{series:02}")

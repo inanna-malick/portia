@@ -8,8 +8,9 @@ use portia_lab::{
     save_verified_scenario_bank_json, NurseryScenarioBankJson, ProceduralTreeRunConfig,
 };
 use portia_nursery::procedural_sql::{
-    tree::try_operational_tree, CausalWorldState, DbProjectionOp, OperationalDisturbances,
-    OperationalWorldPurpose, ProceduralSqlWorld, RowShrinkPolicy, ScenarioControl, WorldPartition,
+    tree::try_operational_tree, CausalWorldState, DbProjectionOp, EntityNameStyle,
+    OperationalDisturbances, OperationalWorldPurpose, ProceduralSqlWorld, RowShrinkPolicy,
+    ScenarioControl, WorldPartition,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,11 +30,8 @@ fn authored_bank(
     let world = ProceduralSqlWorld::for_purpose(
         purpose,
         SOURCE_SEED,
-        CausalWorldState {
-            projection,
-            operational_rows: 152u16.try_into()?,
-            disturbances,
-        },
+        CausalWorldState::new(projection, 152u16.try_into()?, disturbances)
+            .with_entity_names(EntityNameStyle::AnodyneFixture),
     )?;
     bank.trees
         .push(try_operational_tree(world, bank.channel, SOURCE_EPISODE)?);
@@ -473,5 +471,184 @@ fn ancestor_transport_abort_and_target_restore_error_cannot_publish_twins() -> R
         assert!(receipt["out_bank_sha256"].is_null());
         assert!(!dir.join("twins.json").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn entity_name_style_cli_and_shrinker_isolate_corporate_twin_and_guard_luna_surface() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+
+    // 1. Operator CLI builds an anodyne bank upfront and rejects combining `--entity-names` with `--load-bank-json`.
+    pass(
+        dir,
+        &[
+            "--entity-names",
+            "anodyne-fixture",
+            "--episodes",
+            "2",
+            "--bank-only",
+            "--save-bank-json",
+            "anodyne-bank.json",
+        ],
+    );
+    let anodyne_raw = read(dir, "anodyne-bank.json");
+    assert!(anodyne_raw["trees"].as_array().unwrap().iter().all(|tree| {
+        tree["world"]["operational"]["state"]["entity_names"] == "anodyne_fixture"
+    }));
+    pass(
+        dir,
+        &[
+            "--load-bank-json",
+            "anodyne-bank.json",
+            "--self-check",
+            "--out-json",
+            "anodyne-check.json",
+        ],
+    );
+    assert_eq!(read(dir, "anodyne-check.json")["overall"]["pass_rate"], 1.0);
+    super::rejected(
+        dir,
+        &[
+            "--load-bank-json",
+            "anodyne-bank.json",
+            "--entity-names",
+            "anodyne-fixture",
+            "--self-check",
+        ],
+        "--entity-names",
+    );
+
+    // 2. Shrinker isolates `flipped_coordinate == "entity_names"` on a `RealisticCorporate` authored bank.
+    let (mut bank, _) = super::physical_dispatch_bank(WorldPartition::HeldOutEval, 71);
+    let world = ProceduralSqlWorld::for_purpose(
+        OperationalWorldPurpose::Standard,
+        SOURCE_SEED,
+        CausalWorldState::new(
+            DbProjectionOp::Rollup {
+                retry_fanout: false,
+                period_closed: false,
+            },
+            152u16.try_into()?,
+            OperationalDisturbances::default(),
+        ),
+    )?;
+    bank.trees
+        .push(try_operational_tree(world, bank.channel, SOURCE_EPISODE)?);
+    portia_lab::test_support::author_personas(&mut bank.trees)?;
+    save_verified_scenario_bank_json(&bank, &dir.join("corporate.json"))?;
+    pass(
+        dir,
+        &[
+            "--load-bank-json",
+            "corporate.json",
+            "--self-check",
+            "--model",
+            MODEL,
+            "--max-turns",
+            "2",
+            "--only-episode",
+            &SOURCE_EPISODE.to_string(),
+            "--only-node",
+            "1",
+            "--out-json",
+            "corp-history.json",
+        ],
+    );
+    let mut history = read(dir, "corp-history.json");
+    history["episodes"][0]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["node_id"] == 1)
+        .unwrap()["verdict"] = json!({"failed": {"failure": "result_mismatch"}});
+    write(dir, "corp-history.json", &history);
+
+    let loaded = load_scenario_bank_json(&dir.join("corporate.json"))?;
+    let config = ProceduralTreeRunConfig {
+        model: MODEL.into(),
+        load_bank_path: Some(dir.join("corporate.json")),
+        loaded_bank: Some(loaded),
+        max_turns: 37,
+        structural_only: true,
+        ..Default::default()
+    };
+    let report = shrink_failures_with_worker(
+        &config,
+        &dir.join("corp-history.json"),
+        &dir.join("corp-twins.json"),
+        Some(&dir.join("corp-pairs.json")),
+        RowShrinkPolicy::PreserveRows,
+        24,
+        |tree, target| {
+            let state = *tree.world.causal_state();
+            ScriptedWorker::lineage(tree, target, state.entity_names.is_realistic())
+        },
+    )?;
+    let receipt = serde_json::to_value(report)?;
+    let outcome = &receipt["outcomes"][0];
+    assert_eq!(outcome["outcome"], "isolated_twin", "{outcome:#}");
+    assert_eq!(outcome["flipped_coordinate"], "entity_names");
+    assert_eq!(outcome["eval_count"], 2);
+
+    let twins = load_scenario_bank_json(&dir.join("corp-twins.json"))?;
+    assert_eq!(twins.trees.len(), 2);
+    assert_eq!(
+        twins.trees[0].world.causal_state().entity_names,
+        EntityNameStyle::AnodyneFixture
+    );
+    assert_eq!(
+        twins.trees[1].world.causal_state().entity_names,
+        EntityNameStyle::RealisticCorporate
+    );
+    assert!(twins.trees[0].world.seed_sql().contains("fixture_route_"));
+    assert!(!twins.trees[1].world.seed_sql().contains("fixture_route_"));
+    assert_ne!(
+        twins.trees[0].nodes[1].reference_steps,
+        twins.trees[1].nodes[1].reference_steps
+    );
+    pass(
+        dir,
+        &[
+            "--load-bank-json",
+            "corp-twins.json",
+            "--self-check",
+            "--out-json",
+            "corp-twins-check.json",
+        ],
+    );
+    assert_eq!(read(dir, "corp-twins-check.json")["overall"]["pass_rate"], 1.0);
+
+    // 3. Rewritten (`Luna`) reports mark entity-name flips inapplicable instead of publishing unsealed twins.
+    let mut luna_history = read(dir, "corp-history.json");
+    luna_history["prompt_surface"] = Value::Null;
+    luna_history["rewriter_model"] = json!("luna-runtime");
+    write(dir, "luna-history.json", &luna_history);
+
+    let luna_loaded = load_scenario_bank_json(&dir.join("corporate.json"))?;
+    let luna_config = ProceduralTreeRunConfig {
+        model: MODEL.into(),
+        load_bank_path: Some(dir.join("corporate.json")),
+        loaded_bank: Some(luna_loaded),
+        max_turns: 37,
+        structural_only: true,
+        ..Default::default()
+    };
+    let luna_report = shrink_failures_with_worker(
+        &luna_config,
+        &dir.join("luna-history.json"),
+        &dir.join("luna-twins.json"),
+        Some(&dir.join("luna-pairs.json")),
+        RowShrinkPolicy::PreserveRows,
+        24,
+        |tree, target| {
+            let state = *tree.world.causal_state();
+            ScriptedWorker::lineage(tree, target, state.entity_names.is_realistic())
+        },
+    )?;
+    let luna_receipt = serde_json::to_value(luna_report)?;
+    assert_eq!(luna_receipt["outcomes"][0]["outcome"], "inapplicable_neighbors");
+    assert_eq!(luna_receipt["outcomes"][0]["trace"][1]["grade"], "inapplicable");
+    assert!(!dir.join("luna-twins.json").exists());
     Ok(())
 }

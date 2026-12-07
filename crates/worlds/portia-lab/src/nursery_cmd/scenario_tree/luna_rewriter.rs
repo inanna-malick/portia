@@ -731,6 +731,7 @@ mod ancestor_literal_tests {
             max_depth: 2,
             max_total_nodes: 16,
             blind_schema: false,
+            ..Default::default()
         }
         .materialize();
         let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
@@ -795,7 +796,7 @@ mod ancestor_literal_tests {
         }
         let mut tree = BranchTreeConfig { partition: WorldPartition::HeldOutEval,
             channel: InteractionChannel::HumanColleague, scale_band: None, episode_index: 0,
-            seed: 0x51A6_1E77, branch_factor: 3, max_depth: 2, max_total_nodes: 16, blind_schema: false }.materialize();
+            seed: 0x51A6_1E77, branch_factor: 3, max_depth: 2, max_total_nodes: 16, blind_schema: false, ..Default::default() }.materialize();
         let child = tree.nodes.iter().find(|node| node.depth() == 1).unwrap().node_id();
         let parent = tree.nodes[child].parent_node_id().unwrap();
         tree.nodes[parent].prompt_contract.required_literals = vec![SqlLiteralToken::text("north"), SqlLiteralToken::int(93457)];

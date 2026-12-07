@@ -144,6 +144,19 @@ fn raw_terminal(body: &str, out: &mut String) {
     })
 }
 
+pub(super) fn owns_leading_layout(name: &str) -> bool {
+    matches!(
+        name,
+        "CALL_LPAREN"
+            | "CALL_EMPTY_PARENS"
+            | "QUALIFIER_DOT"
+            | "QUALIFIED_STAR"
+            | "IMPLICIT_ALIAS"
+            | "AW_OPEN_IMPLICIT"
+    ) || name.starts_with("NAMED_IMPLICIT_")
+        || name.starts_with("WIDE_IMPLICIT_ALIAS_")
+}
+
 pub(crate) fn append(grammar: &str, prefix: &str, out: &mut String) {
     let mut lexemes = Lexemes::default();
     let mut lines = grammar.lines().peekable();
@@ -164,7 +177,7 @@ pub(crate) fn append(grammar: &str, prefix: &str, out: &mut String) {
                 raw_terminal(next, out);
                 out.push('\n');
             }
-            let layout = if matches!(name, "CALL_LPAREN" | "CALL_EMPTY_PARENS" | "QUALIFIER_DOT" | "QUALIFIED_STAR") {
+            let layout = if owns_leading_layout(name) {
                 ""
             } else {
                 r"/[ \n]{0,4}/ "

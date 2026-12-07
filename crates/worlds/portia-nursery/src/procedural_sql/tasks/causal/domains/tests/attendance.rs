@@ -82,7 +82,14 @@ fn actual_attendance_preserves_the_operative_r6_on_both_standard_and_calibration
             ..Default::default()
         }
         .materialize();
-        let calibration = calibration_corpus_for_channel(channel, None, 24, CALIBRATION_SEED, None);
+        let calibration = calibration_corpus_for_channel(
+            channel,
+            None,
+            24,
+            CALIBRATION_SEED,
+            None,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        );
         let calibration: Vec<_> = calibration
             .iter()
             .filter(|tree| {
@@ -136,7 +143,11 @@ fn actual_attendance_preserves_the_operative_r6_on_both_standard_and_calibration
 #[test]
 fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals() {
     for channel in InteractionChannel::ALL {
-        let controls = build_control_eval_portfolio_for_channel(channel, EVAL_SEED);
+        let controls = build_control_eval_portfolio_for_channel(
+            channel,
+            EVAL_SEED,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        );
         let tree = controls
             .get(4)
             .expect("controls portfolio must contain the audience claim world");
@@ -327,7 +338,11 @@ fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals()
 #[test]
 fn every_reported_endpoint_must_support_the_claim_and_the_attendance_ask_stays_redundant() {
     for channel in InteractionChannel::ALL {
-        let controls = build_control_eval_portfolio_for_channel(channel, EVAL_SEED);
+        let controls = build_control_eval_portfolio_for_channel(
+            channel,
+            EVAL_SEED,
+            crate::procedural_sql::EntityNameStyle::RealisticCorporate,
+        );
         let tree = &controls[4];
         let node = &tree.nodes[END];
         let b = names(tree.world.operational());

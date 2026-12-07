@@ -18,11 +18,18 @@ fn check_rescued_room(dialect: portia_nursery::procedural_sql::NurseryDialect) {
 
     // A settled invoice permits the operator to revise the proposal down to the
     // failing production webhook while its healthy staging peer remains enabled.
-    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
-        projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
-        operational_rows: std::num::NonZeroU16::new(160).unwrap(),
-        disturbances: Default::default(),
-    });
+    let world = ProceduralSqlWorld::from_causal(
+        WorldPartition::HeldOutEval,
+        77,
+        CausalWorldState::new(
+            DbProjectionOp::Workspace {
+                open_invoice: false,
+                staging_failure: false,
+            },
+            std::num::NonZeroU16::new(160).unwrap(),
+            Default::default(),
+        ),
+    );
     let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap().for_dialect(dialect).unwrap();
     let middle = &tree.nodes[1];
     let NodeOracleSpec::CommitWrite {

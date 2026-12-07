@@ -618,13 +618,13 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
     let w = ProceduralSqlWorld::from_causal(
         WorldPartition::HeldOutEval,
         77,
-        CausalWorldState {
-            disturbances: Default::default(),
-            projection: DbProjectionOp::Cohort {
+        CausalWorldState::new(
+            DbProjectionOp::Cohort {
                 unfinished_jobs: true,
             },
-            operational_rows: 160.try_into().unwrap(),
-        },
+            160.try_into().unwrap(),
+            Default::default(),
+        ),
     );
     let tree = try_operational_tree(w, InteractionChannel::HumanColleague, 0).unwrap();
     let node = &tree.nodes[1];

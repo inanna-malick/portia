@@ -241,8 +241,13 @@ proptest! {
                 unreachable!()
             };
             prop_assert!(probe_lark.contains("\";\\n</sql>\""));
-            prop_assert!(probe_lark.contains("\"SHOW TABLES\""));
-            prop_assert!(probe_lark.contains("\"DESCRIBE\""));
+            let paged = all_table_names.len() > crate::session::MAX_SHOW_TABLES_PAGE_ROWS;
+            let omit_show = catalog_discovered
+                && !paged
+                && !unprobed_empty
+                && task_phase != DiscoveryPhase::TaskStart;
+            prop_assert_eq!(probe_lark.contains("\"SHOW TABLES\""), !omit_show);
+            prop_assert_eq!(probe_lark.contains("\"DESCRIBE\""), !empty_discovered_cat);
         }
 
         if !probed_view.is_empty() {
@@ -264,7 +269,7 @@ proptest! {
                     }
                 }
                 for unprobed in &unprobed_names {
-                    prop_assert!(!sql_lark.contains(unprobed));
+                    prop_assert_eq!(sql_lark.contains(unprobed), catalog_discovered);
                 }
             }
         }

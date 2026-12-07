@@ -137,7 +137,12 @@ impl TurnGrammars<'_, '_> {
                 .turns
                 .iter()
                 .skip(1)
-                .filter(|turn| turn.key.dialect == key.dialect && turn.key.catalog == key.catalog)
+                .filter(|turn| {
+                    turn.key.dialect == key.dialect
+                        && turn.key.catalog == key.catalog
+                        && turn.key.surfaced == key.surfaced
+                        && turn.key.has_unsurfaced_tables == key.has_unsurfaced_tables
+                })
                 .filter_map(|turn| turn.read.as_ref())
                 .find(|read| read.scope == scope);
             let grammar = previous.map_or_else(
@@ -241,6 +246,19 @@ mod tests {
         );
         let driver = LiveSqlSessionDriver::from_setup_sql("", portia_core::SessionWritePolicy::ReadOnly)?;
         assert!(driver.payload_grammar_spec(Mode::Write).is_err());
+
+        let mut turn0_driver = LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE freight_orders(id INTEGER PRIMARY KEY);
+             CREATE TABLE freight_receipts(id INTEGER PRIMARY KEY);",
+            portia_core::SessionWritePolicy::ReadOnly,
+        )?;
+        let turn0_read = turn0_driver.payload_grammar_spec(Mode::Read)?;
+        assert!(turn0_driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+        let post_show_read = turn0_driver.payload_grammar_spec(Mode::Read)?;
+        assert_ne!(
+            turn0_read, post_show_read,
+            "Turn-0 open CachedRead must not be reused once SHOW TABLES closes surfaced relations"
+        );
         Ok(())
     }
 }
