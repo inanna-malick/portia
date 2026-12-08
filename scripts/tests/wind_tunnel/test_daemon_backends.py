@@ -77,10 +77,11 @@ class WorkerBackendSpecTests(unittest.TestCase):
                 "OMP_NUM_THREADS": "1",
                 "MKL_NUM_THREADS": "1",
                 "OPENBLAS_NUM_THREADS": "1",
+                "PORTIA_LAZY_EXPERTS": "auto",
                 "PORTIA_PIN_COMPRESSED_GPU": "1",
-                "PORTIA_EXPERT_GPU_CACHE_MB": "4096",
             },
         )
+        self.assertNotIn("PORTIA_EXPERT_GPU_CACHE_MB", INKLING_HTTP_BACKEND.default_env)
         # `14.59 GiB` compressed experts + activations must clear both `22.5 GiB` L4 and `40 GB` A100/H100.
         self.assertLess(18432, 21000)  # 22.5 GiB L4 advertises ~21000 MiB free
         self.assertLess(18432, 40960)
@@ -244,11 +245,12 @@ class SpawnAndHeartbeatTests(unittest.TestCase):
                 ],
             )
             env = kwargs["env"]
+            self.assertEqual(env["PORTIA_LAZY_EXPERTS"], "auto")
             self.assertEqual(env["PORTIA_PIN_COMPRESSED_GPU"], "1")
             self.assertEqual(env["OMP_NUM_THREADS"], "1")
             self.assertEqual(env["MKL_NUM_THREADS"], "1")
             self.assertEqual(env["OPENBLAS_NUM_THREADS"], "1")
-            # An explicit caller override wins over the backend default (`setdefault`).
+            # An explicit caller override passes straight through while no default LRU cap is injected.
             self.assertEqual(env["PORTIA_EXPERT_GPU_CACHE_MB"], "8192")
             self.assertEqual(env["PORTIA_ALLOW_WIND_TUNNEL"], "1")
             self.assertIs(kwargs["start_new_session"], True)

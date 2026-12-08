@@ -13,14 +13,14 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None
 
 import colab_appliance
-from colab_appliance.bundle import INKLING_PYTHON_BUNDLE_ITEMS, bootstrap_remote_scripts, build_pure_python_bundle_bytes, normalize_worker_kind
+from colab_appliance.bundle import INKLING_PYTHON_BUNDLE_ITEMS, _OPTIONAL_WHEELS, bootstrap_remote_scripts, build_pure_python_bundle_bytes, normalize_worker_kind
 from colab_appliance.cli import build_arg_parser, main as cli_main, resolve_worker_kind, start_remote_inkling_worker, start_remote_worker, stop_remote_qwen_worker, stop_remote_worker
 from colab_appliance.direct_proxy import DirectRuntimeProxyClient, is_worker_blob_404
 from colab_appliance.http_bridge import ColabHttpBridgeServer
 from colab_appliance.mcp_client import ColabMcpClient, ColabMcpError, ExecutionFailureError
 from colab_appliance.mcp_wire import KeepAliveHttpPool, build_ssl_context
 
-_EXPECTED_INKLING_ENV: dict[str, str] = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "PORTIA_LAZY_EXPERTS": "1", "PORTIA_PIN_COMPRESSED_GPU": "1", "PORTIA_EXPERT_GPU_CACHE_MB": "4096", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}
+_EXPECTED_INKLING_ENV: dict[str, str] = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "PORTIA_LAZY_EXPERTS": "auto", "PORTIA_PIN_COMPRESSED_GPU": "1", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}
 
 
 class _HeaderPairs(list):  # type: ignore[type-arg]
@@ -63,6 +63,8 @@ class _InProcessKernelMcpClient(ColabMcpClient):
 class ColabApplianceInklingTests(unittest.TestCase):
     def test_bundle_items_normalize_and_bootstrap_wheels(self) -> None:
         self.assertIsInstance(INKLING_PYTHON_BUNDLE_ITEMS, tuple)
+        self.assertIn(("fla", "fla-core"), _OPTIONAL_WHEELS)
+        self.assertIn(("kernels", "kernels"), _OPTIONAL_WHEELS)
         for req_item in ("portia_inkling_stdio_worker.py", "inkling_worker", "worker_common"):
             self.assertIn(req_item, INKLING_PYTHON_BUNDLE_ITEMS)
         for raw, expected in (("qwen", "qwen"), ("qwen_http", "qwen"), (" QWEN_HTTP\n", "qwen"), ("inkling", "inkling"), ("inkling_http", "inkling"), (" Inkling_Http\t", "inkling")):
@@ -168,7 +170,7 @@ class ColabApplianceInklingTests(unittest.TestCase):
                     "for f, t in (('--model-path', str), ('--http-host', str), ('--http-port', int), ('--blob-dir', str), ('--warmup-batches', int)): p.add_argument(f, type=t)\n"
                     "ns, _ = p.parse_known_args()\n"
                     f"keys = {tuple(_EXPECTED_INKLING_ENV)!r}\n"
-                    f"(pathlib.Path({str(rec_dir)!r}) / f'rec_{{ns.http_port}}.json').write_text(json.dumps({{'pid': os.getpid(), 'argv': sys.argv[1:], 'parsed': vars(ns), 'env': {{k: os.environ.get(k) for k in keys}}}}), encoding='utf-8')\n"
+                    f"(pathlib.Path({str(rec_dir)!r}) / f'rec_{{ns.http_port}}.json').write_text(json.dumps({{'pid': os.getpid(), 'argv': sys.argv[1:], 'parsed': vars(ns), 'env': {{k: os.environ.get(k) for k in keys}}, 'cache_mb': os.environ.get('PORTIA_EXPERT_GPU_CACHE_MB')}}), encoding='utf-8')\n"
                     "if 'hang_model' in str(ns.model_path): time.sleep(60)\n"
                     "class H(http.server.BaseHTTPRequestHandler):\n"
                     "    def log_message(self, *a): pass\n"
@@ -178,12 +180,13 @@ class ColabApplianceInklingTests(unittest.TestCase):
                     "http.server.ThreadingHTTPServer((ns.http_host, ns.http_port), H).serve_forever()\n",
                     encoding="utf-8",
                 )
-                clean_env = {k: v for k, v in os.environ.items() if k not in _EXPECTED_INKLING_ENV}
+                clean_env = {k: v for k, v in os.environ.items() if k not in _EXPECTED_INKLING_ENV and k != "PORTIA_EXPERT_GPU_CACHE_MB"}
                 with patch.dict(os.environ, clean_env, clear=True), patch("shutil.which", return_value=None):
                     res_a = start_remote_worker(mcp, sess, worker_kind="auto", model_path=str(model_dir), remote_port=port_a, remote_scripts_dir=str(scripts_dir), cartridge_json=None, model_family=None, attn_implementation=None, warmup_batches=3, startup_timeout_secs=5.0)
                     rec_a = json.loads((rec_dir / f"rec_{port_a}.json").read_text(encoding="utf-8"))
                     self.assertEqual((res_a["worker_kind"], res_a["port"], res_a["pid"], res_a["health"]["status"]), ("inkling", port_a, rec_a["pid"], "ok"))
                     self.assertEqual(rec_a["env"], _EXPECTED_INKLING_ENV)
+                    self.assertIsNone(rec_a["cache_mb"])
                     self.assertEqual(rec_a["parsed"], {"model_path": str(model_dir), "http_host": "127.0.0.1", "http_port": port_a, "blob_dir": f"/tmp/portia_inkling_blobs_{port_a}", "warmup_batches": 3})
                     stop_remote_qwen_worker(mcp, sess, remote_port=port_a)
                     self.assertFalse(Path(f"/tmp/portia_inkling_worker_{port_a}.pid").exists())

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -111,12 +112,28 @@ def _install_inkling_causal_conv1d_dtype_guard() -> None:
                 if is_2d:
                     out = out.squeeze(-1)
                 return out.to(dtype=orig_dtype)
+            x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
+            if (
+                hidden_states.ndim == 3
+                and int(hidden_states.shape[-1]) == 1
+                and getattr(raw_update, "__module__", "").startswith("transformers.")
+                and importlib.util.find_spec("causal_conv1d") is None
+            ):
+                state_len = int(conv_state.shape[-1])
+                hs_new = torch.cat([conv_state.to(dtype=w_dtype), x_in], dim=-1)
+                if int(hs_new.shape[-1]) == int(weight.shape[-1]):
+                    if state_len > 0:
+                        conv_state.copy_(hs_new[:, :, -state_len:].to(dtype=conv_state.dtype))
+                    out = (hs_new.float() * weight.float().unsqueeze(0)).sum(dim=-1, keepdim=True)
+                    if b_in is not None:
+                        out = out + b_in.float().view(1, -1, 1)
+                    if activation is not None:
+                        out = m_ink.ACT2FN[activation](out)
+                    return out.to(dtype=orig_dtype)
             if conv_state.dtype == w_dtype:
-                x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
                 out = raw_update(x_in, conv_state, weight, b_in, activation=activation)
                 return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
             tmp_state = conv_state.to(dtype=w_dtype).contiguous()
-            x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
             out = raw_update(x_in, tmp_state, weight, b_in, activation=activation)
             conv_state.copy_(tmp_state.to(dtype=conv_state.dtype))
             return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out

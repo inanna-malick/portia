@@ -67,8 +67,8 @@ INKLING_HTTP_BACKEND = WorkerBackendSpec(
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
+        "PORTIA_LAZY_EXPERTS": "auto",
         "PORTIA_PIN_COMPRESSED_GPU": "1",
-        "PORTIA_EXPERT_GPU_CACHE_MB": "4096",
     },
 )
 

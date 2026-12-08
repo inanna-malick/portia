@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 import warnings
@@ -22,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from inkling_lab.patch_eval import InMemorySafetensorsOverlayGuard, _resolve_stock_bf16_for_key  # noqa: E402
+from inkling_worker.attention_kernels import _install_inkling_causal_conv1d_dtype_guard  # noqa: E402
 from inkling_worker.self_test import build_miniature_inkling_components  # noqa: E402
 from inkling_worker.sidecar_banks import SidecarMoEWrapper  # noqa: E402
 from transformers.models.inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextConfig  # noqa: E402
@@ -36,6 +38,7 @@ from worker_common.lazy_experts import (  # noqa: E402
     MmapShardHandlePool,
     clamp_pinned_lazy_expert_cache_bytes,
     resolve_lazy_expert_cache_bytes,
+    should_enable_lazy_experts,
     should_pin_compressed_experts_on_gpu,
 )
 
@@ -45,9 +48,14 @@ def _write_synthetic_tml_checkpoint(
     *,
     n_routed_experts: int = 8,
     num_experts_per_tok: int = 2,
+    num_hidden_layers: int = 3,
+    loop_layer_index_start: int = 1,
+    loop_layer_index_end: int = 2,
+    nvfp4_layers: tuple[int, ...] = (0, 1),
+    mxfp8_layers: tuple[int, ...] = (2,),
 ) -> Inkling2LoopTextConfig:
-    """Write a miniature `model.llm.*` `.safetensors` checkpoint containing both `NVFP4` (`L0`, `L1`)
-    and `MXFP8` (`L2`) compressed routed-expert weights plus non-dyadic `amax` / `denominator`."""
+    """Write a miniature `model.llm.*` `.safetensors` checkpoint containing both `NVFP4`
+    and `MXFP8` compressed routed-expert weights plus non-dyadic `amax` / `denominator`."""
     gen = torch.Generator(device="cpu")
     gen.manual_seed(20261124)
 
@@ -57,9 +65,9 @@ def _write_synthetic_tml_checkpoint(
         hidden_size=64,
         intermediate_size=32,
         moe_intermediate_size=32,
-        num_hidden_layers=3,
-        loop_layer_index_start=1,
-        loop_layer_index_end=2,
+        num_hidden_layers=num_hidden_layers,
+        loop_layer_index_start=loop_layer_index_start,
+        loop_layer_index_end=loop_layer_index_end,
         loop_num_passes=2,
         n_layers_per_attn_res_block=1,
         num_attention_heads=4,
@@ -68,6 +76,7 @@ def _write_synthetic_tml_checkpoint(
         n_routed_experts=n_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         sliding_window=16,
+        layer_types=["hybrid_sliding"] * int(num_hidden_layers),
     )
     torch.manual_seed(20261124)
     ref = Inkling2LoopForCausalLM(tcfg).to(torch.bfloat16).eval()
@@ -91,7 +100,7 @@ def _write_synthetic_tml_checkpoint(
         sd[rk] = v.detach().contiguous()
 
     n_exp, inter, d_model = int(n_routed_experts), 32, 64
-    for l_idx in (0, 1):
+    for l_idx in nvfp4_layers:
         pfx = f"model.llm.layers.{l_idx}.mlp.experts"
         sd[f"{pfx}.w13_weight"] = torch.randint(
             0, 256, (n_exp, 2 * inter, d_model // 2), generator=gen, dtype=torch.uint8
@@ -111,19 +120,20 @@ def _write_synthetic_tml_checkpoint(
         sd[f"{pfx}.w2_weight_amax"] = torch.linspace(0.517, 1.893, n_exp, dtype=torch.float32)
         sd[f"{pfx}.w2_weight_outer_scale_denominator"] = torch.tensor([2687.1235], dtype=torch.float32)
 
-    pfx2 = "model.llm.layers.2.mlp.experts"
-    sd[f"{pfx2}.w13_weight"] = (
-        torch.randn((n_exp, 2 * inter, d_model), generator=gen).clamp(-4.0, 4.0)
-    ).to(torch.float8_e4m3fn)
-    sd[f"{pfx2}.w13_weight_scale"] = torch.randint(
-        123, 128, (n_exp, 2 * inter, d_model // 32), generator=gen, dtype=torch.uint8
-    )
-    sd[f"{pfx2}.w2_weight"] = (
-        torch.randn((n_exp, d_model, inter), generator=gen).clamp(-4.0, 4.0)
-    ).to(torch.float8_e4m3fn)
-    sd[f"{pfx2}.w2_weight_scale"] = torch.randint(
-        123, 128, (n_exp, d_model, inter // 32), generator=gen, dtype=torch.uint8
-    )
+    for l_idx in mxfp8_layers:
+        pfx2 = f"model.llm.layers.{l_idx}.mlp.experts"
+        sd[f"{pfx2}.w13_weight"] = (
+            torch.randn((n_exp, 2 * inter, d_model), generator=gen).clamp(-4.0, 4.0)
+        ).to(torch.float8_e4m3fn)
+        sd[f"{pfx2}.w13_weight_scale"] = torch.randint(
+            123, 128, (n_exp, 2 * inter, d_model // 32), generator=gen, dtype=torch.uint8
+        )
+        sd[f"{pfx2}.w2_weight"] = (
+            torch.randn((n_exp, d_model, inter), generator=gen).clamp(-4.0, 4.0)
+        ).to(torch.float8_e4m3fn)
+        sd[f"{pfx2}.w2_weight_scale"] = torch.randint(
+            123, 128, (n_exp, d_model, inter // 32), generator=gen, dtype=torch.uint8
+        )
 
     cfg_dict = {
         "model_type": "inkling2_loop",
@@ -963,6 +973,296 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
                     self.assertEqual(float((m_out.float() - e_out.float()).abs().max().item()), 0.0)
             finally:
                 mixed_mdl._portia_lazy_shard_pool.close()
+
+    def test_pinned_zero_host_syncs_zero_lru_and_overlay_bit_exact_parity(self) -> None:
+        """[Witness vs Control]: Pinned `MmapLazyCompressedExperts.forward` executes BOTH `n_tokens=1`
+        fast decode `bmm` AND `n_tokens=20` multi-tile (`36` experts across `16`-expert tiles) `_grouped_mm`
+        prefill (plus token-chunked `bmm` fallback) WITH and WITHOUT cartridge overlays using `0` `.tolist()` /
+        `.item()` host syncs, `0` BF16 LRU bytes, and `0.0` BF16 bit-drift."""
+        import builtins
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_zero_sync_36exp"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=36, num_experts_per_tok=4)
+
+            with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}):
+                eager_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_PIN_COMPRESSED_GPU": "0",
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "16",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                ctrl_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_PIN_COMPRESSED_GPU": "force",
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "16",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                wit_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            try:
+                wit_lru: LazyExpertLruCache = wit_mdl._portia_lazy_lru_cache
+                self.assertGreater(wit_lru.max_bytes, 0)
+                self.assertEqual(wit_lru.used_bytes, 0)
+
+                g = torch.Generator(device="cpu").manual_seed(20261208)
+                x_dec = torch.randn((1, 64), generator=g, dtype=torch.bfloat16)
+                idx_dec = torch.tensor([[2, 19, 34, 7]], dtype=torch.long)
+                w_dec = torch.softmax(torch.randn((1, 4), generator=g, dtype=torch.float32), dim=-1).to(torch.bfloat16)
+
+                x_pre = torch.randn((20, 64), generator=g, dtype=torch.bfloat16)
+                # Ensure all 36 experts across tiles [0..16), [16..32), [32..36) plus out-of-range sentinel (-1) are hit:
+                idx_pre = (torch.arange(80, dtype=torch.long) % 36).reshape(20, 4)
+                idx_pre[19, 3] = -1
+                w_pre = torch.softmax(torch.randn((20, 4), generator=g, dtype=torch.float32), dim=-1).to(torch.bfloat16)
+
+                ov_gu = torch.randn((64, 64), generator=g, dtype=torch.bfloat16)
+                ov_dn = torch.randn((64, 32), generator=g, dtype=torch.bfloat16)
+
+                # Control check: unpinned forward DOES rely on `.tolist()`, confirming our host-sync trap fires.
+                with (
+                    patch.object(torch.Tensor, "tolist", side_effect=AssertionError("forbidden .tolist() host sync")),
+                    patch.object(torch.Tensor, "item", side_effect=AssertionError("forbidden .item() host sync")),
+                    self.assertRaises(AssertionError),
+                    torch.no_grad(),
+                ):
+                    ctrl_mdl.model.layers[0].mlp.experts.forward(x_dec, idx_dec, w_dec)
+
+                for overlay_phase in (False, True):
+                    for l_idx in (0, 2):  # L0 = NVFP4, L2 = MXFP8
+                        eager_exp = eager_mdl.model.layers[l_idx].mlp.experts
+                        ctrl_exp: MmapLazyCompressedExperts = ctrl_mdl.model.layers[l_idx].mlp.experts
+                        wit_exp: MmapLazyCompressedExperts = wit_mdl.model.layers[l_idx].mlp.experts
+                        self.assertTrue(wit_exp.is_pinned)
+
+                        if overlay_phase:
+                            for e_hit in (2, 19, 34):
+                                ctrl_exp.set_expert_gate_up_overlay(e_hit, ov_gu)
+                                wit_exp.set_expert_gate_up_overlay(e_hit, ov_gu)
+                                eager_exp.gate_up_proj.data[e_hit].copy_(ov_gu)
+                            ctrl_exp.set_expert_down_overlay(19, ov_dn)
+                            wit_exp.set_expert_down_overlay(19, ov_dn)
+                            eager_exp.down_proj.data[19].copy_(ov_dn)
+
+                        with torch.no_grad():
+                            c_dec = ctrl_exp.forward(x_dec, idx_dec, w_dec)
+                            e_dec = eager_exp(x_dec, idx_dec, w_dec)
+                            c_pre = ctrl_exp.forward(x_pre, idx_pre, w_pre)
+                            e_pre = eager_exp(x_pre, idx_pre, w_pre)
+
+                            with (
+                                patch.object(
+                                    torch.Tensor,
+                                    "tolist",
+                                    side_effect=AssertionError("forbidden .tolist() host sync"),
+                                ),
+                                patch.object(
+                                    torch.Tensor,
+                                    "item",
+                                    side_effect=AssertionError("forbidden .item() host sync"),
+                                ),
+                            ):
+                                w_out_dec = wit_exp.forward(x_dec, idx_dec, w_dec)
+                                w_out_pre = wit_exp.forward(x_pre, idx_pre, w_pre)
+                                real_hasattr = builtins.hasattr
+                                with patch(
+                                    "builtins.hasattr",
+                                    side_effect=lambda obj, name: (
+                                        False if (obj is torch and name == "_grouped_mm") else real_hasattr(obj, name)
+                                    ),
+                                ):
+                                    w_out_pre_bmm = wit_exp.forward(x_pre, idx_pre, w_pre)
+
+                        self.assertEqual(wit_lru.used_bytes, 0)
+                        self.assertEqual(wit_lru.hits, 0)
+                        self.assertEqual(wit_lru.misses, 0)
+                        self.assertEqual(float((w_out_dec.float() - c_dec.float()).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_out_dec.float() - e_dec.float()).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_out_pre.float() - c_pre.float()).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_out_pre.float() - e_pre.float()).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_out_pre_bmm.float() - c_pre.float()).abs().max().item()), 0.0)
+            finally:
+                for mdl in (ctrl_mdl, wit_mdl):
+                    pool = getattr(mdl, "_portia_lazy_shard_pool", None)
+                    if pool is not None:
+                        pool.close()
+
+    def test_loop_first_pinning_priority_core_loop_before_prelude_before_mxfp8(self) -> None:
+        """[Witness vs Control]: On a `6`-layer checkpoint (`L0..L1` prelude `nvfp4`, `L2..L3` core loop `nvfp4`,
+        `L4..L5` coda `mxfp8`, `loop_layer_index_start=2, loop_layer_index_end=4`) where free VRAM drops
+        `<= 4.5 GiB` after `3` layers, `mount_lazy_compressed_experts` pins `L2, L3` (Core Loop) and `L0`
+        (`nvfp4` Prelude) while `L1` and `L4, L5` (`mxfp8` Coda) stay on mmap with `0.0` BF16 bit-drift."""
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_6layer_priority"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(
+                ckpt_dir,
+                n_routed_experts=12,
+                num_experts_per_tok=4,
+                num_hidden_layers=6,
+                loop_layer_index_start=2,
+                loop_layer_index_end=4,
+                nvfp4_layers=(0, 1, 2, 3),
+                mxfp8_layers=(4, 5),
+            )
+
+            with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}):
+                eager_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            vram_trace = iter(
+                [
+                    (int(16.0 * gib), int(22.5 * gib)),  # initial `should_pin_compressed_experts_on_gpu`
+                    (int(14.0 * gib), int(22.5 * gib)),  # 1st attempt: L2 (Core Loop, > 4.5 GiB -> pins)
+                    (int(10.0 * gib), int(22.5 * gib)),  # 2nd attempt: L3 (Core Loop, > 4.5 GiB -> pins)
+                    (int(6.0 * gib), int(22.5 * gib)),   # 3rd attempt: L0 (Prelude nvfp4, > 4.5 GiB -> pins)
+                    (int(4.5 * gib), int(22.5 * gib)),   # 4th attempt: L1 (<= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # 5th attempt: L4 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # 6th attempt: L5 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # post-pin `clamp_pinned_lazy_expert_cache_bytes` -> 0
+                ]
+            )
+            attempted_order: list[int] = []
+            orig_try_pin = MmapLazyCompressedExperts._try_pin_compressed_slabs
+
+            def _recording_try_pin(exp_self: MmapLazyCompressedExperts) -> bool:
+                attempted_order.append(exp_self.layer_idx)
+                return orig_try_pin(exp_self)
+
+            with (
+                patch("worker_common.lazy_experts._query_device_vram_bytes", side_effect=lambda _d: next(vram_trace)),
+                patch.object(MmapLazyCompressedExperts, "_try_pin_compressed_slabs", _recording_try_pin),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_PIN_COMPRESSED_GPU": "1",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+            ):
+                prio_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            try:
+                self.assertEqual(attempted_order, [2, 3, 0, 1, 4, 5])
+                pinned_flags = [prio_mdl.model.layers[i].mlp.experts.is_pinned for i in range(6)]
+                self.assertEqual(pinned_flags, [True, False, True, True, False, False])
+                self.assertEqual(prio_mdl._portia_lazy_lru_cache.max_bytes, 0)
+
+                toks = torch.tensor([[7, 19, 38, 64, 105, 142, 177, 211]], dtype=torch.long)
+                dec_tok = torch.tensor([[93]], dtype=torch.long)
+                with torch.no_grad():
+                    e_pre = run_48_visit_pass(eager_mdl, toks, use_cache=True)
+                    p_pre = run_48_visit_pass(prio_mdl, toks, use_cache=True)
+                    assert e_pre.logits is not None and p_pre.logits is not None
+                    self.assertEqual(float((p_pre.logits.float() - e_pre.logits.float()).abs().max().item()), 0.0)
+
+                    e_dec = run_48_visit_pass(eager_mdl, dec_tok, cache=e_pre.cache, use_cache=True)
+                    p_dec = run_48_visit_pass(prio_mdl, dec_tok, cache=p_pre.cache, use_cache=True)
+                    assert e_dec.logits is not None and p_dec.logits is not None
+                    self.assertEqual(float((p_dec.logits.float() - e_dec.logits.float()).abs().max().item()), 0.0)
+            finally:
+                prio_mdl._portia_lazy_shard_pool.close()
+
+    def test_62gib_eager_threshold_should_enable_lazy_experts(self) -> None:
+        """Verify `PORTIA_LAZY_EXPERTS=auto` mounts lazy experts on `< 62 GiB` cards (`22/40/48 GiB`)
+        and runs eager BF16 on `>= 62 GiB` cards (`62/80 GiB`)."""
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_threshold"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir)
+
+            for total_gib, expected in ((22, True), (40, True), (48, True), (61, True), (62, False), (80, False)):
+                props = SimpleNamespace(total_memory=int(total_gib * gib))
+                with (
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.current_device", return_value=0),
+                    patch("torch.cuda.get_device_properties", return_value=props),
+                    patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "auto"}),
+                ):
+                    self.assertIs(
+                        should_enable_lazy_experts(ckpt_dir, device="cuda:0"),
+                        expected,
+                        f"total_gib={total_gib}",
+                    )
+
+            props_80 = SimpleNamespace(total_memory=int(80 * gib))
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.get_device_properties", return_value=props_80),
+                patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "1"}),
+            ):
+                self.assertTrue(should_enable_lazy_experts(ckpt_dir, device="cuda:0"))
+
+            props_40 = SimpleNamespace(total_memory=int(40 * gib))
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.get_device_properties", return_value=props_40),
+                patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0"}),
+            ):
+                self.assertFalse(should_enable_lazy_experts(ckpt_dir, device="cuda:0"))
+
+    def test_guarded_causal_conv1d_update_cuda_decode_bypasses_cudnn_conv1d_fallback(self) -> None:
+        """[Witness vs Control]: When `hidden_states.is_cuda` is `True`, `seq_len == 1`, and native
+        `causal_conv1d` is absent, `_guarded_causal_conv1d_update` computes the exact 4-tap depthwise
+        inner product without calling `transformers`'s `F.conv1d` fallback."""
+        from transformers.models.inkling2_loop import modeling_inkling2_loop as m_ink
+
+        _install_inkling_causal_conv1d_dtype_guard()
+        guarded_fn = m_ink.causal_conv1d_update
+
+        class _FakeCudaTensor(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:  # type: ignore[override]
+                return True
+
+        g = torch.Generator(device="cpu").manual_seed(4242)
+        x_bf16 = torch.randn((2, 16, 1), generator=g, dtype=torch.bfloat16)
+        st_bf16 = torch.randn((2, 16, 3), generator=g, dtype=torch.bfloat16)
+        weight = torch.randn((16, 4), generator=g, dtype=torch.bfloat16)
+        bias = torch.randn((16,), generator=g, dtype=torch.bfloat16)
+
+        st_ctrl = st_bf16.clone()
+        ctrl_out = guarded_fn(x_bf16.clone(), st_ctrl, weight, bias, activation="silu")
+
+        # Exercise both matching BF16 `conv_state` and mixed FP32 `conv_state`:
+        for st_init in (st_bf16.clone(), st_bf16.float().clone()):
+            x_wit = torch.Tensor._make_subclass(_FakeCudaTensor, x_bf16.clone())
+            with (
+                patch("importlib.util.find_spec", return_value=None),
+                patch.object(
+                    m_ink.F,
+                    "conv1d",
+                    side_effect=AssertionError("unexpected F.conv1d launch on 1-token CUDA decode"),
+                ),
+            ):
+                wit_out = guarded_fn(x_wit, st_init, weight, bias, activation="silu")
+
+            self.assertEqual(wit_out.dtype, torch.bfloat16)
+            self.assertEqual(float((torch.Tensor(wit_out).float() - ctrl_out.float()).abs().max().item()), 0.0)
+            self.assertEqual(float((st_init.to(torch.bfloat16).float() - st_ctrl.float()).abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

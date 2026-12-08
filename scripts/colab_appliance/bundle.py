@@ -59,7 +59,7 @@ _INKLING_EXTRA_WHEELS: tuple[tuple[str, str], ...] = (
     ("httpx", "httpx"),
     ("transformers.models.inkling2_loop", "transformers>=5.24.0"),
 )
-_OPTIONAL_WHEELS: tuple[tuple[str, str], ...] = (("fla", "fla-core"),)
+_OPTIONAL_WHEELS: tuple[tuple[str, str], ...] = (("fla", "fla-core"), ("kernels", "kernels"))
 JSON_MARKER = "__PORTIA_APPLIANCE_JSON__:"
 _SLICE_MARKER = "__PORTIA_APPLIANCE_SLICE__:"
 
