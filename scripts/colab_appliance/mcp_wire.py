@@ -44,10 +44,31 @@ def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
     return cleaned
 
 
+_STATUS_PHRASES: tuple[tuple[str, str], ...] = (
+    ("PRECONDITION CHECK FAILED", "FAILED_PRECONDITION"),
+    ("FAILED PRECONDITION", "FAILED_PRECONDITION"),
+    ("DEADLINE EXPIRED", "DEADLINE_EXCEEDED"),
+    ("DEADLINE EXCEEDED", "DEADLINE_EXCEEDED"),
+    ("RESOURCE HAS BEEN EXHAUSTED", "RESOURCE_EXHAUSTED"),
+    ("QUOTA EXCEEDED", "RESOURCE_EXHAUSTED"),
+    ("TOO MANY REQUESTS", "RESOURCE_EXHAUSTED"),
+    ("ALREADY EXISTS", "ALREADY_EXISTS"),
+    ("WAS NOT FOUND", "NOT_FOUND"),
+    ("SERVICE IS CURRENTLY UNAVAILABLE", "UNAVAILABLE"),
+    ("INSUFFICIENT AUTHENTICATION SCOPES", "UNAUTHENTICATED"),
+    ("INVALID AUTHENTICATION CREDENTIALS", "UNAUTHENTICATED"),
+    ("DOES NOT HAVE PERMISSION", "PERMISSION_DENIED"),
+    ("INVALID ARGUMENT", "INVALID_ARGUMENT"),
+)
+
+
 def detect_status(text: str, http_status: int | None = None) -> str | None:
     upper = text.upper()
     for code in _STATUS_CODES:
         if code in upper:
+            return code
+    for phrase, code in _STATUS_PHRASES:
+        if phrase in upper:
             return code
     return _HTTP_STATUS_MAP.get(http_status or 0)
 

@@ -118,6 +118,10 @@ class ColabApplianceInklingTests(unittest.TestCase):
             ("inkling_http", "Qwen/Qwen3.5-4B", "inkling"),
         ):
             self.assertEqual(resolve_worker_kind(wk_in, mp), exp)
+        from colab_appliance.mcp_wire import detect_status
+        self.assertEqual(detect_status("Precondition check failed."), "FAILED_PRECONDITION")
+        self.assertEqual(detect_status("Deadline expired before operation could complete."), "DEADLINE_EXCEEDED")
+        self.assertEqual(detect_status("Resource has been exhausted (e.g. check quota)."), "RESOURCE_EXHAUSTED")
         with self.assertRaises(ValueError):
             resolve_worker_kind("bogus", "inkling")
 
