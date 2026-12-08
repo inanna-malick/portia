@@ -15,8 +15,8 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::CartridgeRequestSpec;
 use portia_nursery::WorldPartition;
 use portia_runtime::{
-    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
-    SessionOutcomeStatus, StdioQwenWorkerClient,
+    connect_qwen_worker_endpoint, resolve_and_inspect_worker_cartridge, SessionOutcomeStatus,
+    SharedStdioWorkerHandle, WorkerTransport,
 };
 use portia_worlds_extra::rust_ast::offline_sweep::{
     build_oracle_nursery_policy_for_coordinate, run_nursery_batch_sweep,
@@ -88,15 +88,19 @@ fn build_rust_ast_coords(episodes: usize, only_episode: Option<usize>) -> Vec<Ru
     coords
 }
 
-fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
+fn drive_rust_ast_coords_with_env<U, W>(
     coords: &[RustFixture],
     synth_user: &mut U,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     max_turns: usize,
     decode_policy: portia_runtime::TurnDecodePolicy,
     followup_waves: usize,
     isolation: RustVerifyIsolation,
-) -> Result<(RustAstLiveSweepSummary, Vec<usize>)> {
+) -> Result<(RustAstLiveSweepSummary, Vec<usize>)>
+where
+    U: SynthUserEnv + ?Sized,
+    W: WorkerTransport + ?Sized,
+{
     let effective_max_turns = max_turns.max(1);
     let mut completed_episodes = 0usize;
     let mut abstained_episodes = 0usize;
@@ -159,16 +163,20 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
+fn drive_rust_ast_openai_env<T, W>(
     coords: &[RustFixture],
     synth_user: &mut OpenAiChatSynthUserEnv<T>,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     max_turns: usize,
     decode_policy: portia_runtime::TurnDecodePolicy,
     followup_waves: usize,
     run_coroner: bool,
     isolation: RustVerifyIsolation,
-) -> Result<RustAstLiveSweepSummary> {
+) -> Result<RustAstLiveSweepSummary>
+where
+    T: ChatCompletionTransport,
+    W: WorkerTransport + ?Sized,
+{
     let (mut summary, failed_indices) = drive_rust_ast_coords_with_env(
         coords,
         synth_user,
@@ -203,21 +211,20 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
     }
 
     let resolved = resolve_and_inspect_worker_cartridge(model, cartridge, launch_options)?;
-    let mut worker = spawn_configured_worker_with_resolved(
-        model,
-        &resolved,
-        match worker_endpoint {
-            portia_core::WorkerEndpointSpec::ManagedLocalStdio => None,
-            portia_core::WorkerEndpointSpec::CustomShellStdio(cmd) => Some(cmd),
-            portia_core::WorkerEndpointSpec::ResidentHttp(_) => anyhow::bail!("--worker-url requires a SQL nursery worker"),
-        },
-        &resolved.display_label,
-        false,
-        launch_options,
-    )?;
+    let physical =
+        connect_qwen_worker_endpoint(model, &resolved, worker_endpoint, launch_options)?;
+    let mut worker = if physical.is_http() {
+        let lane = SharedStdioWorkerHandle::qwen_job(physical, 0);
+        if let Some(path) = launch_options.trace_jsonl.as_deref() {
+            lane.set_trace_jsonl(path)?;
+        }
+        lane
+    } else {
+        SharedStdioWorkerHandle::new(physical, "default")
+    };
 
     let decode_policy = cfg.decode_policy();
-    let summary = match cfg.synth_mode {
+    let run_result = match cfg.synth_mode {
         NurserySynthMode::Oracle => unreachable!(),
         NurserySynthMode::Deterministic => {
             let mut det = DeterministicStewardUserEnv::new();
@@ -229,8 +236,8 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 decode_policy,
                 cfg.followup_waves,
                 cfg.isolation,
-            )?
-            .0
+            )
+            .map(|(summary, _)| summary)
         }
         NurserySynthMode::Luna => {
             let transport = CodexExecChatTransport::from_luna_env(cfg.openai_model.as_deref());
@@ -248,7 +255,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 cfg.followup_waves,
                 cfg.run_coroner,
                 cfg.isolation,
-            )?
+            )
         }
         NurserySynthMode::OpenAi => {
             let transport = AutoOpenAiTransport::from_env(cfg.openai_model.as_deref())?;
@@ -263,8 +270,10 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 cfg.followup_waves,
                 cfg.run_coroner,
                 cfg.isolation,
-            )?
+            )
         }
     };
+    worker.close_slot();
+    let summary = run_result?;
     serde_json::to_value(summary).context("serialize RustAstLiveSweepSummary")
 }

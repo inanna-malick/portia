@@ -63,10 +63,68 @@ fn astra_a14_cli_stream_fresh_rejects_watch_cartridge_hot_reload() {
         bank: None,
         register_mux_json: None,
         tensor_vm_bundle_dir: None,
+        worker_cmd: None,
+        worker_url: None,
     })
     .expect_err("--partition fresh with --watch-cartridge must fail closed before worker spawn");
     assert!(
         err.to_string().contains("watch-cartridge"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn wsm_stream_cli_accepts_worker_url_and_rejects_blank_or_conflicting_worker_flags() {
+    let cli = TestCli::try_parse_from([
+        "test",
+        "stream",
+        "--run-dir",
+        "/tmp/wsm_http_stream",
+        "--world-source",
+        "quantitative",
+        "--worker-url",
+        "http://127.0.0.1:18882",
+    ])
+    .unwrap();
+    let WsmSubcommand::Stream {
+        worker_url,
+        worker_cmd,
+        world_source,
+        ..
+    } = cli.sub
+    else {
+        panic!("expected Stream subcommand");
+    };
+    assert_eq!(worker_url.as_deref(), Some("http://127.0.0.1:18882"));
+    assert_eq!(worker_cmd, None);
+    assert_eq!(world_source, WsmWorldSource::Quantitative);
+
+    for (flag, val, needle) in [
+        ("--worker-url", "   ", "--worker-url requires a nonblank value"),
+        ("--worker-cmd", "", "--worker-cmd requires a nonblank value"),
+    ] {
+        let parsed = TestCli::try_parse_from([
+            "test", "stream", "--run-dir", "/tmp/wsm_err", flag, val,
+        ])
+        .unwrap();
+        let err = execute_wsm_subcommand(parsed.sub).unwrap_err();
+        assert!(err.to_string().contains(needle), "unexpected error: {err}");
+    }
+
+    let conflict = TestCli::try_parse_from([
+        "test",
+        "stream",
+        "--run-dir",
+        "/tmp/wsm_conflict",
+        "--worker-url",
+        "http://127.0.0.1:18882",
+        "--worker-cmd",
+        "python3 worker.py",
+    ])
+    .unwrap();
+    let err = execute_wsm_subcommand(conflict.sub).unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting worker flags"),
         "unexpected error: {err}"
     );
 }

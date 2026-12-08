@@ -5,7 +5,7 @@ use super::{prompt::CheckpointChatTemplateStyle, select_active_bank_from_manifes
 use crate::category::stream_epochs::{
     LiveTwinEpochExecutor, StreamTwin, TwinEvaluation, TwinSideTokenIds,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_arch::bpe_encoder::{resolve_tokenizer_json_for_model, HfPlainBpeEncoder};
@@ -13,9 +13,13 @@ use portia_core::relay::protocol::sibling_deflation::{
     BranchlessBankMuxWireSpec, GenerateRawTokensRequest,
 };
 use portia_core::relay::GenerationStopReason;
-use portia_core::{CartridgeBank, CartridgeRequestSpec, NormalizedWireChunk, PenOwner};
+use portia_core::{
+    CartridgeBank, CartridgeRequestSpec, KvPrefillDisposition, NormalizedWireChunk, PenOwner,
+    WorkerEndpointSpec,
+};
 use portia_runtime::{
-    StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+    connect_qwen_worker_endpoint, resolve_and_inspect_worker_cartridge, PhysicalQwenWorker,
+    RuntimeProvenance, SharedStdioWorkerHandle, StdioQwenWorkerClient, WorkerTransport,
 };
 use portia_worlds_extra::category::{
     CategoryGrader, CategoryPartition, GenerationTokenBudget, ModelObservation,
@@ -26,16 +30,14 @@ use portia_arch::model_identity::{EffectiveTokenizer, ResolvedStopProfile, RoleB
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// An advertised effective backend is authoritative even if the checkpoint on
-/// disk has different token IDs. Older workers may expose their local snapshot.
-pub(crate) fn worker_tokenizer(
-    worker: &mut StdioQwenWorkerClient,
+fn resolve_tokenizer_from_provenance(
+    provenance: &RuntimeProvenance,
+    effective: Option<Vec<u8>>,
     model: &str,
     use_plain_bpe: bool,
     roles: RoleBoundaryRequirement,
 ) -> Result<(ResolvedStopProfile, Option<HfPlainBpeEncoder>)> {
-    let snapshot = worker
-        .provenance
+    let snapshot = provenance
         .resolved_model_path
         .as_deref()
         .map(Path::new)
@@ -44,33 +46,22 @@ pub(crate) fn worker_tokenizer(
             path.is_file().then_some(path)
         })
         .or_else(|| resolve_tokenizer_json_for_model(model));
-    let effective = worker
-        .provenance
-        .effective_tokenizer_sha256
-        .is_some()
-        .then(|| worker.effective_tokenizer_json())
-        .transpose()?;
-    let snapshot =
-        snapshot
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|dir| match worker.measured_hello() {
-                Some(hello) => {
-                    portia_arch::model_identity::compute_raw_config_and_tokenizer_digests(dir)
-                        .is_ok_and(|(cfg, tok)| {
-                            cfg == hello.config_sha256 && tok == hello.tokenizer_sha256
-                        })
-                }
-                None => {
-                    effective.is_none()
-                        || worker
-                            .provenance
-                            .resolved_model_path
-                            .as_deref()
-                            .map(Path::new)
-                            == Some(*dir)
-                }
-            });
+    let hello = provenance.measured_hello.as_ref();
+    let snapshot = snapshot
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| match hello {
+            Some(hello) => {
+                portia_arch::model_identity::compute_raw_config_and_tokenizer_digests(dir)
+                    .is_ok_and(|(cfg, tok)| {
+                        cfg == hello.config_sha256 && tok == hello.tokenizer_sha256
+                    })
+            }
+            None => {
+                effective.is_none()
+                    || provenance.resolved_model_path.as_deref().map(Path::new) == Some(*dir)
+            }
+        });
     ensure!(
         snapshot.is_some() || effective.is_some(),
         "WSM requires the loaded tokenizer or a matching checkpoint snapshot"
@@ -80,11 +71,46 @@ pub(crate) fn worker_tokenizer(
         None => EffectiveTokenizer::read(snapshot.context("missing matching tokenizer")?)?,
     };
     let stops = ResolvedStopProfile::resolve(
-        &tokenizer, snapshot, worker.measured_hello(),
-        worker.provenance.resolved_model_family.as_ref(), roles,
+        &tokenizer,
+        snapshot,
+        hello,
+        provenance.resolved_model_family.as_ref(),
+        roles,
     )?;
     let local = use_plain_bpe.then(|| tokenizer.encoder()).transpose()?;
     Ok((stops, local))
+}
+
+/// An advertised effective backend is authoritative even if the checkpoint on
+/// disk has different token IDs. Older workers may expose their local snapshot.
+pub(crate) fn worker_tokenizer(
+    worker: &mut StdioQwenWorkerClient,
+    model: &str,
+    use_plain_bpe: bool,
+    roles: RoleBoundaryRequirement,
+) -> Result<(ResolvedStopProfile, Option<HfPlainBpeEncoder>)> {
+    let effective = worker
+        .provenance
+        .effective_tokenizer_sha256
+        .is_some()
+        .then(|| worker.effective_tokenizer_json())
+        .transpose()?;
+    resolve_tokenizer_from_provenance(&worker.provenance, effective, model, use_plain_bpe, roles)
+}
+
+pub(crate) fn physical_worker_tokenizer(
+    worker: &PhysicalQwenWorker,
+    model: &str,
+    use_plain_bpe: bool,
+    roles: RoleBoundaryRequirement,
+) -> Result<(ResolvedStopProfile, Option<HfPlainBpeEncoder>)> {
+    let prov = worker.provenance();
+    let effective = prov
+        .effective_tokenizer_sha256
+        .is_some()
+        .then(|| worker.effective_tokenizer_json())
+        .transpose()?;
+    resolve_tokenizer_from_provenance(&prov, effective, model, use_plain_bpe, roles)
 }
 
 pub(super) fn load_register_mux_json(path: &Path) -> Result<(BranchlessBankMuxWireSpec, String)> {
@@ -131,7 +157,14 @@ pub struct LiveQwenEpochExecutor {
     local_bpe_encoder: Option<HfPlainBpeEncoder>,
     initial_worker_pid: u32,
     mounted_cartridge_sha256: Option<String>,
-    worker: StdioQwenWorkerClient,
+    launch_options: WorkerLaunchOptions,
+    worker: SharedStdioWorkerHandle,
+}
+
+impl Drop for LiveQwenEpochExecutor {
+    fn drop(&mut self) {
+        self.worker.close_slot();
+    }
 }
 
 impl LiveQwenEpochExecutor {
@@ -167,6 +200,31 @@ impl LiveQwenEpochExecutor {
         register_mux: Option<BranchlessBankMuxWireSpec>,
         register_mux_sha256: Option<String>,
     ) -> Result<Self> {
+        Self::spawn_with_endpoint(
+            model,
+            explicit_model_family,
+            initial_cartridge,
+            partition,
+            renderer,
+            explicit_bank,
+            register_mux,
+            register_mux_sha256,
+            &WorkerEndpointSpec::ManagedLocalStdio,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_endpoint(
+        model: &str,
+        explicit_model_family: Option<&str>,
+        initial_cartridge: Option<&Path>,
+        partition: CategoryPartition,
+        renderer: StreamRenderer,
+        explicit_bank: Option<CartridgeBank>,
+        register_mux: Option<BranchlessBankMuxWireSpec>,
+        register_mux_sha256: Option<String>,
+        worker_endpoint: &WorkerEndpointSpec,
+    ) -> Result<Self> {
         ensure!(
             partition != CategoryPartition::InternalFresh || renderer != StreamRenderer::CategoryPrimary,
             "InternalFresh requires a holdout renderer"
@@ -200,24 +258,28 @@ impl LiveQwenEpochExecutor {
             model_family: explicit_model_family.map(|s| s.trim().to_string()),
             ..Default::default()
         };
-        let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
-            model,
-            &cartridge,
-            &launch_opts,
-        )
-        .with_context(|| format!("failed spawning Qwen stdio worker for {model:?}"))?;
-        ensure!(worker.provenance.cartridge_sha256 == mounted_sha
-            && worker.provenance.cartridge_mounted == mounted_sha.is_some(),
-            "worker mount differs from the cartridge selected for the stream");
-        let (stop_tokens, local_bpe_encoder) = worker_tokenizer(
-            &mut worker,
+        let resolved = resolve_and_inspect_worker_cartridge(model, &cartridge, &launch_opts)?;
+        let physical = connect_qwen_worker_endpoint(model, &resolved, worker_endpoint, &launch_opts)
+            .with_context(|| format!("failed connecting Qwen worker for {model:?}"))?;
+        let prov = physical.provenance();
+        ensure!(
+            prov.cartridge_sha256 == mounted_sha && prov.cartridge_mounted == mounted_sha.is_some(),
+            "worker mount differs from the cartridge selected for the stream"
+        );
+        let (stop_tokens, local_bpe_encoder) = physical_worker_tokenizer(
+            &physical,
             model,
             has_mux,
             RoleBoundaryRequirement::GradeDecoded,
         )?;
+        let handle = if physical.is_http() {
+            SharedStdioWorkerHandle::qwen_job(physical, 0)
+        } else {
+            SharedStdioWorkerHandle::new(physical, "default")
+        };
         let mux_sha =
             register_mux_sha256.or_else(|| register_mux.as_ref().and_then(compute_mux_spec_sha256));
-        let mut out = Self::from_worker(
+        let mut out = Self::from_shared_worker(
             model,
             stop_tokens,
             model_family,
@@ -227,7 +289,8 @@ impl LiveQwenEpochExecutor {
             register_mux,
             local_bpe_encoder,
             mounted_sha,
-            worker,
+            launch_opts,
+            handle,
         )?;
         out.register_mux_sha256 = mux_sha;
         Ok(out)
@@ -246,9 +309,46 @@ impl LiveQwenEpochExecutor {
         mounted_cartridge_sha256: Option<String>,
         worker: StdioQwenWorkerClient,
     ) -> Result<Self> {
-        let measured_family = worker.measured_hello().map(|h| h.canonical_model_family.as_str());
-        let prompt_style = CheckpointChatTemplateStyle::from_profile(&stop_tokens, measured_family.or(Some(&model_family)))?;
-        let initial_worker_pid = worker.worker_pid();
+        let handle = SharedStdioWorkerHandle::new(PhysicalQwenWorker::from(worker), "default");
+        Self::from_shared_worker(
+            model,
+            stop_tokens,
+            model_family,
+            partition,
+            explicit_bank,
+            active_bank,
+            register_mux,
+            local_bpe_encoder,
+            mounted_cartridge_sha256,
+            WorkerLaunchOptions::default(),
+            handle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shared_worker(
+        model: &str,
+        stop_tokens: ResolvedStopProfile,
+        model_family: String,
+        partition: CategoryPartition,
+        explicit_bank: Option<CartridgeBank>,
+        active_bank: CartridgeBank,
+        register_mux: Option<BranchlessBankMuxWireSpec>,
+        local_bpe_encoder: Option<HfPlainBpeEncoder>,
+        mounted_cartridge_sha256: Option<String>,
+        launch_options: WorkerLaunchOptions,
+        worker: SharedStdioWorkerHandle,
+    ) -> Result<Self> {
+        let prov = worker.provenance();
+        let measured_family = prov
+            .measured_hello
+            .as_ref()
+            .map(|h| h.canonical_model_family.as_str());
+        let prompt_style = CheckpointChatTemplateStyle::from_profile(
+            &stop_tokens,
+            measured_family.or(Some(&model_family)),
+        )?;
+        let initial_worker_pid = worker.worker_pid().unwrap_or(0);
         let register_mux_sha256 = register_mux.as_ref().and_then(compute_mux_spec_sha256);
         Ok(Self {
             model: model.to_string(),
@@ -264,6 +364,7 @@ impl LiveQwenEpochExecutor {
             local_bpe_encoder,
             initial_worker_pid,
             mounted_cartridge_sha256,
+            launch_options,
             worker,
         })
     }
@@ -272,6 +373,10 @@ impl LiveQwenEpochExecutor {
     /// for `Row A2` deterministic decode-time evaluation.
     pub fn with_tensor_vm_bundle_dir(mut self, bundle_dir: Option<PathBuf>) -> Result<Self> {
         if let Some(ref dir) = bundle_dir {
+            ensure!(
+                !self.worker.physical().is_http(),
+                "--tensor-vm-bundle-dir requires a local stdio worker"
+            );
             ensure!(
                 dir.is_dir(),
                 "--tensor-vm-bundle-dir does not exist or is not a directory: {}",
@@ -334,78 +439,58 @@ impl LiveQwenEpochExecutor {
             let copy = prompt_token_ids.clone();
             (
                 copy,
-                WorkerRequest::GenerateRawTokens {
-                    request: GenerateRawTokensRequest {
-                        phase: None,
-                        slot_id: Some("default".to_owned()),
-                        prompt_token_ids,
-                        prefix_slot_id: None,
-                        append_token_ids: Vec::new(),
-                        max_new_tokens,
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        min_p: 0.0,
-                        seed: None,
-                        stop_token_ids: self.stop_tokens.stop_ids(true),
-                        bank: self.active_bank,
-                        register_mux: self.register_mux.clone(),
-                        kv_persistence: Default::default(),
-                        tensor_vm_bundle_dir: self.tensor_vm_bundle_dir.clone(),
-                    },
+                GenerateRawTokensRequest {
+                    phase: None,
+                    slot_id: Some("default".to_owned()),
+                    prompt_token_ids,
+                    prefix_slot_id: None,
+                    append_token_ids: Vec::new(),
+                    max_new_tokens,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: None,
+                    stop_token_ids: self.stop_tokens.stop_ids(true),
+                    bank: self.active_bank,
+                    register_mux: self.register_mux.clone(),
+                    kv_persistence: Default::default(),
+                    tensor_vm_bundle_dir: self.tensor_vm_bundle_dir.clone(),
                 },
             )
         } else {
-            let prefill_req = WorkerRequest::Prefill {
-                bank: self.active_bank,
-                pen: PenOwner::HarnessPen,
-                text: NormalizedWireChunk::from_user_prompt_envelope(&formatted),
-                token_batches: Vec::new(),
-                reset_kv: true,
-                capture_layers: Vec::new(),
-                capture_sites: Vec::new(),
-                capture_residual: false,
-            };
-            let prefilled_ids =
-                match self.worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
-                    WorkerResponse::Prefilled { token_ids, .. } => {
-                        ensure!(
-                            !token_ids.is_empty(),
-                            "worker tokenized non-empty prompt into 0 token IDs"
-                        );
-                        token_ids
-                    }
-                    other => {
-                        bail!("expected Prefilled response for prompt prefill, got {other:?}")
-                    }
-                };
+            let prefilled = self.worker.prefill_untraced(
+                self.active_bank,
+                PenOwner::HarnessPen,
+                NormalizedWireChunk::from_user_prompt_envelope(&formatted),
+                KvPrefillDisposition::ResetSessionKv,
+            )?;
+            ensure!(
+                !prefilled.token_ids.is_empty(),
+                "worker tokenized non-empty prompt into 0 token IDs"
+            );
             (
-                prefilled_ids,
-                WorkerRequest::GenerateRawTokens {
-                    request: GenerateRawTokensRequest {
-                        phase: None,
-                        slot_id: Some("default".to_owned()),
-                        prompt_token_ids: Vec::new(),
-                        prefix_slot_id: Some("default".to_owned()),
-                        append_token_ids: Vec::new(),
-                        max_new_tokens,
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        min_p: 0.0,
-                        seed: None,
-                        stop_token_ids: self.stop_tokens.stop_ids(true),
-                        bank: self.active_bank,
-                        register_mux: self.register_mux.clone(),
-                        kv_persistence: Default::default(),
-                        tensor_vm_bundle_dir: self.tensor_vm_bundle_dir.clone(),
-                    },
+                prefilled.token_ids,
+                GenerateRawTokensRequest {
+                    phase: None,
+                    slot_id: Some("default".to_owned()),
+                    prompt_token_ids: Vec::new(),
+                    prefix_slot_id: Some("default".to_owned()),
+                    append_token_ids: Vec::new(),
+                    max_new_tokens,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed: None,
+                    stop_token_ids: self.stop_tokens.stop_ids(true),
+                    bank: self.active_bank,
+                    register_mux: self.register_mux.clone(),
+                    kv_persistence: Default::default(),
+                    tensor_vm_bundle_dir: self.tensor_vm_bundle_dir.clone(),
                 },
             )
         };
 
-        let reply = match self.worker.query_stdio_worker_on_slot(Some("default"), &gen_req)? {
-            WorkerResponse::GeneratedRawTokens { reply } => reply,
-            other => bail!("expected GeneratedRawTokens response, got {other:?}"),
-        };
+        let reply = self.worker.generate_raw_tokens(gen_req)?;
         let raw_stop_reason = reply.stop_reason;
         let side_tokens = TwinSideTokenIds {
             prompt_token_ids: captured_prompt_token_ids,
@@ -445,11 +530,12 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
             self.partition != CategoryPartition::InternalFresh,
             "hot_mount_cartridge multi-epoch reload is forbidden on InternalFresh holdout executor"
         );
+        let current_pid = self.worker.worker_pid().unwrap_or(0);
         ensure!(
-            self.worker.worker_pid() == self.initial_worker_pid,
+            current_pid == self.initial_worker_pid,
             "worker PID drifted before hot_mount_cartridge: expected {}, got {}",
             self.initial_worker_pid,
-            self.worker.worker_pid()
+            current_pid
         );
         let (disk_sha, manifest) = read_and_parse_manifest(cartridge_json_path)?;
         ensure!(
@@ -471,21 +557,28 @@ impl LiveTwinEpochExecutor for LiveQwenEpochExecutor {
             return Ok(());
         }
 
-        let reply = self
+        let reloaded_pid = self
             .worker
-            .reload_cartridge_in_place(Some(cartridge_json_path), Some(expected_sha256))
+            .physical()
+            .reload_cartridge_in_place(
+                &self.model,
+                Some(cartridge_json_path),
+                Some(expected_sha256),
+                &self.launch_options,
+            )
             .with_context(|| {
                 format!(
                     "failed reloading cartridge {} in place on worker {}",
                     cartridge_json_path.display(),
                     self.model
                 )
-            })?;
+            })?
+            .unwrap_or(0);
         ensure!(
-            reply.worker_pid == self.initial_worker_pid,
+            reloaded_pid == self.initial_worker_pid,
             "worker PID changed during in-place cartridge reload: expected {}, got {}",
             self.initial_worker_pid,
-            reply.worker_pid
+            reloaded_pid
         );
         self.mounted_cartridge_sha256 = Some(expected_sha256.trim().to_ascii_lowercase());
         Ok(())

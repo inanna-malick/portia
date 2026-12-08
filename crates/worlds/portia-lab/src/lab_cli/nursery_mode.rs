@@ -1008,8 +1008,15 @@ impl NurseryCommandMode {
             });
         }
 
-        ensure!(!worker_endpoint.is_http() || effective_self_check || app_filter == NurseryAppFilter::Sql,
-            "--worker-url requires --app sql for live nursery evaluation");
+        ensure!(
+            !worker_endpoint.is_http()
+                || effective_self_check
+                || matches!(
+                    app_filter,
+                    NurseryAppFilter::Sql | NurseryAppFilter::RustAstHylo | NurseryAppFilter::All
+                ),
+            "--worker-url requires --app sql, --app rust-ast, or --app all for live nursery evaluation"
+        );
         if parsed_channel.is_subagent() && app_filter == NurseryAppFilter::RustAstHylo {
             bail!("--channel subagent applies to procedural SQL scenario trees (--app sql)");
         }

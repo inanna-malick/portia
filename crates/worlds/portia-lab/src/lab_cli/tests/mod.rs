@@ -748,6 +748,45 @@ fn nursery_cli_rejects_conflicting_worker_url_and_process_per_job() {
         let error = NurseryCommandMode::try_from_cli(cli.command).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
+
+    for (app, expected_filter) in [
+        ("rust-ast", crate::NurseryAppFilter::RustAstHylo),
+        ("all", crate::NurseryAppFilter::All),
+    ] {
+        let cli = LabCli::try_parse_from([
+            "portia-lab",
+            "nursery",
+            "--app",
+            app,
+            "--worker-url",
+            "http://127.0.0.1:18882",
+        ])
+        .unwrap();
+        let mode = NurseryCommandMode::try_from_cli(cli.command).unwrap();
+        assert!(matches!(
+            mode,
+            NurseryCommandMode::EvalSweep {
+                app_filter,
+                worker_endpoint: portia_core::WorkerEndpointSpec::ResidentHttp(ref url),
+                ..
+            } if app_filter == expected_filter && url == "http://127.0.0.1:18882"
+        ));
+    }
+
+    let category_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--app",
+        "category",
+        "--worker-url",
+        "http://127.0.0.1:18882",
+    ])
+    .unwrap();
+    let category_err = NurseryCommandMode::try_from_cli(category_cli.command).unwrap_err();
+    assert!(
+        category_err.to_string().contains("--worker-url requires --app sql, --app rust-ast, or --app all"),
+        "{category_err}"
+    );
 }
 
 #[test]

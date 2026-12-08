@@ -35,6 +35,10 @@ PYTHON_SUITES = {
         bins = _CLI,
         env = {"PORTIA_STAGE_FORWARD_E2E": "1"},
     ),
+    "colab_appliance": dict(
+        modules = ["colab_appliance/test_*.py"],
+        deps = [":colab_appliance_modules", ":python_tree"],
+    ),
     "frontier": dict(modules = ["frontier/test_*.py"], deps = _QWEN),
     "garak": dict(
         modules = ["garak/test_*.py"], deps = _COMMON + [":garak_modules", ":model_hooks", ":garak_cartridge"],

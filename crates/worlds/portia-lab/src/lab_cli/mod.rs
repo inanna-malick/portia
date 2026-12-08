@@ -219,7 +219,7 @@ pub enum LabCommands {
         cartridge: Option<PathBuf>,
         #[arg(long)]
         worker_cmd: Option<String>,
-        /// Connect SQL execution and capture to a resident Qwen worker.
+        /// Connect SQL or Rust-AST execution and capture to a resident Qwen worker.
         #[arg(long)]
         worker_url: Option<String>,
         #[arg(long)]

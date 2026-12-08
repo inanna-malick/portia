@@ -283,4 +283,37 @@ impl PhysicalQwenWorker {
             }
         }
     }
+
+    pub fn reload_cartridge_in_place(
+        &self,
+        model: &str,
+        cartridge_path: Option<&Path>,
+        expected_sha256: Option<&str>,
+        options: &portia_arch::model_identity::WorkerLaunchOptions,
+    ) -> Result<Option<u32>> {
+        match &self.0 {
+            Backend::Stdio(w) => {
+                let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
+                let reply = w.reload_cartridge_in_place(cartridge_path, expected_sha256)?;
+                Ok(Some(reply.worker_pid))
+            }
+            Backend::Http { worker, .. } => {
+                let spec = match cartridge_path {
+                    Some(p) => portia_core::CartridgeRequestSpec::ExplicitFile(p.to_path_buf()),
+                    None => portia_core::CartridgeRequestSpec::UnpatchedBase,
+                };
+                let resolved = crate::stdio_client::launch::resolve_and_inspect_worker_cartridge(
+                    model, &spec, options,
+                )?;
+                if expected_sha256.is_some()
+                    && resolved.expected_sha256.as_deref() != expected_sha256
+                {
+                    return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+                }
+                let mut w = worker.write().unwrap_or_else(PoisonError::into_inner);
+                w.sync_resolved_cartridge(model, &resolved)?;
+                Ok(w.worker_pid())
+            }
+        }
+    }
 }

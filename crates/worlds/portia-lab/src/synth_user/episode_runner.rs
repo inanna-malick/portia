@@ -28,12 +28,13 @@ pub struct SynthUserEpisodeReceipt<
 }
 
 /// Drive a full multi-turn [`EpistemicDomainEnv`] episode (`LiveRustAstDailyDriver` or
-/// `LiveSqlSessionDriver`) over OS pipes against [`StdioQwenWorkerClient`] using `synth_user`
+/// `LiveSqlSessionDriver`) against any [`WorkerTransport`] (`StdioQwenWorkerClient`,
+/// `SharedStdioWorkerHandle`, or `HttpInklingWorkerClient`) using `synth_user`
 /// (`Cofree EnvResponseF`) to generate the opening task and answer every interactive `[MODE: Ask]` turn.
-pub fn run_synth_user_epistemic_episode<E, U, C: Clone>(
+pub fn run_synth_user_epistemic_episode<E, U, W, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
@@ -42,6 +43,7 @@ pub fn run_synth_user_epistemic_episode<E, U, C: Clone>(
 where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
+    W: portia_runtime::WorkerTransport + ?Sized,
 {
     run_synth_user_epistemic_episode_with_followups(
         env,
@@ -64,10 +66,10 @@ struct SynthWaveParams<'a, C> {
     kv_has_tool_obs: &'a mut bool,
 }
 
-fn drive_single_synth_wave<E, U, C: Clone>(
+fn drive_single_synth_wave<E, U, W, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     params: SynthWaveParams<'_, C>,
     events: &mut Vec<portia_runtime::SessionEvent<E::Observation>>,
     ask_exchanges: &mut Vec<SynthUserAskExchange>,
@@ -75,9 +77,10 @@ fn drive_single_synth_wave<E, U, C: Clone>(
 where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
+    W: portia_runtime::WorkerTransport + ?Sized,
 {
     let config = EpisodeConfig {
-        model_family: worker.provenance.protocol_family(),
+        model_family: worker.provenance().protocol_family(),
         prior_kv_has_tool_obs: *params.kv_has_tool_obs,
         max_turns: params.max_turns,
         decode_policy: params.decode_policy,
@@ -134,10 +137,10 @@ where
 /// Drive a multi-turn [`EpistemicDomainEnv`] episode plus `followup_waves` stateful REPL follow-up
 /// waves (`reset_model_session = false` on follow-ups so worker KV state persists across waves).
 #[allow(clippy::too_many_arguments)]
-pub fn run_synth_user_epistemic_episode_with_followups<E, U, C: Clone>(
+pub fn run_synth_user_epistemic_episode_with_followups<E, U, W, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
@@ -147,6 +150,7 @@ pub fn run_synth_user_epistemic_episode_with_followups<E, U, C: Clone>(
 where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
+    W: portia_runtime::WorkerTransport + ?Sized,
 {
     run_synth_user_epistemic_episode_with_decode_policy(
         env,
@@ -163,10 +167,10 @@ where
 
 /// Drive a multi-turn [`EpistemicDomainEnv`] episode under an explicit [`portia_runtime::TurnDecodePolicy`].
 #[allow(clippy::too_many_arguments)]
-pub fn run_synth_user_epistemic_episode_with_decode_policy<E, U, C: Clone>(
+pub fn run_synth_user_epistemic_episode_with_decode_policy<E, U, W, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut W,
     coordinate: &C,
     max_turns: usize,
     decode_policy: portia_runtime::TurnDecodePolicy,
@@ -177,6 +181,7 @@ pub fn run_synth_user_epistemic_episode_with_decode_policy<E, U, C: Clone>(
 where
     E: EpistemicDomainEnv + ?Sized,
     U: SynthUserEnv<C> + ?Sized,
+    W: portia_runtime::WorkerTransport + ?Sized,
 {
     synth_user.reset_episode();
     let opening_prompt = synth_user.opening_prompt(coordinate)?;
@@ -268,7 +273,7 @@ where
         state_version_before,
         state_version_after,
     );
-    summary.provenance = worker.provenance.clone();
+    summary.provenance = worker.provenance();
     if summary.termination_reason.is_none() {
         summary.termination_reason = termination_error;
     }

@@ -72,6 +72,12 @@ pub enum WsmSubcommand {
         /// Optional compiled `TorchTensorVm` bundle directory (`manifest.json` + `tables.safetensors`) for decode-time evaluation.
         #[arg(long)]
         tensor_vm_bundle_dir: Option<PathBuf>,
+        /// Custom stdio worker launch command.
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// Connect streaming evaluation to a resident Qwen HTTP worker (e.g. `http://127.0.0.1:18882`).
+        #[arg(long)]
+        worker_url: Option<String>,
     },
     /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
     Harvest {
@@ -248,7 +254,18 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             bank,
             register_mux_json,
             tensor_vm_bundle_dir,
+            worker_cmd,
+            worker_url,
         } => {
+            for (flag, value) in [("--worker-url", &worker_url), ("--worker-cmd", &worker_cmd)] {
+                if let Some(raw) = value {
+                    ensure!(!raw.trim().is_empty(), "{flag} requires a nonblank value");
+                }
+            }
+            let worker_endpoint = portia_core::WorkerEndpointSpec::try_from_cli(
+                worker_url.as_deref(),
+                worker_cmd.as_deref(),
+            )?;
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
             let cartridge = match (cartridge, watch_cartridge) {
                 (None, None) => StreamCartridge::Stock,
@@ -295,7 +312,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             };
             world_source.validate_stream(&config)?;
             let renderer = StreamRenderer::for_stream(world_source, &config);
-            let mut executor = LiveQwenEpochExecutor::spawn_with_family(
+            let mut executor = LiveQwenEpochExecutor::spawn_with_endpoint(
                 &model,
                 model_family.as_deref(),
                 config.cartridge.initial_path(),
@@ -304,6 +321,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 explicit_bank,
                 register_mux,
                 register_mux_sha256,
+                &worker_endpoint,
             )?
             .with_tensor_vm_bundle_dir(tensor_vm_bundle_dir)?;
             let transitions = run_unbounded_category_epoch_stream_with_source(
