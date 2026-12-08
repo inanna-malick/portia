@@ -1,6 +1,6 @@
 # portia-compiler-inkling
 
-Inkling-2-Mini checkpoint surgery, D1 calibration and export planning. `portia_compiler::inkling` re-exports this crate; do not depend back on the compiler. Read the root AGENTS.md and the Exo architecture decisions before changing a recipe.
+Inkling-2-Mini checkpoint surgery, D1 calibration and export planning. `portia_compiler::inkling` re-exports this crate; do not depend back on the compiler. Read the root AGENTS.md, the [Exo architecture decisions](../../../docs/EXO_ARCHITECTURE_DECISIONS.md), and the [Inkling organism field map](../../../docs/INKLING_FIELD_MAP.md) before changing a recipe.
 
 - `src/d1_bundle/parquet_io/` separates record-batch construction and atomic writes (`write_batch`) from open-file decoding (`read_records`).
 - `src/lib.rs`: public surface, checkpoint contracts and shared linear algebra. Matrix/subspace primitives come from `portia-numerics`.
