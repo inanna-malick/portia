@@ -31,6 +31,15 @@ PURE_PYTHON_BUNDLE_ITEMS: tuple[str, ...] = (
     "portia_mech_interp_workbench.py",
     "mech_interp",
 )
+INKLING_PYTHON_BUNDLE_ITEMS: tuple[str, ...] = (
+    "portia_inkling_stdio_worker.py",
+    "inkling_worker",
+    "inkling_lab",
+    "worker_common",
+    "portia_schemas",
+    "portia_mech_interp_workbench.py",
+    "mech_interp",
+)
 _REQUIRED_WHEELS: tuple[tuple[str, str], ...] = (
     ("llguidance", "llguidance"),
     ("fastapi", "fastapi"),
@@ -40,9 +49,28 @@ _REQUIRED_WHEELS: tuple[tuple[str, str], ...] = (
     ("jaxtyping", "jaxtyping"),
     ("einops", "einops"),
 )
+_INKLING_EXTRA_WHEELS: tuple[tuple[str, str], ...] = (
+    ("accelerate", "accelerate>=1.15.0"),
+    ("duckdb", "duckdb"),
+    ("pyarrow", "pyarrow"),
+    ("httpx", "httpx"),
+    ("transformers.models.inkling2_loop", "transformers>=5.24.0"),
+)
 _OPTIONAL_WHEELS: tuple[tuple[str, str], ...] = (("fla", "fla-core"),)
 JSON_MARKER = "__PORTIA_APPLIANCE_JSON__:"
 _SLICE_MARKER = "__PORTIA_APPLIANCE_SLICE__:"
+
+
+def normalize_worker_kind(worker_kind: str) -> str:
+    """Normalize worker kind identifier to canonical `'qwen'` or `'inkling'`."""
+    if not isinstance(worker_kind, str):
+        raise ValueError(f"unsupported worker_kind: {worker_kind!r}")
+    cleaned = worker_kind.strip().lower()
+    if cleaned in ("qwen", "qwen_http"):
+        return "qwen"
+    if cleaned in ("inkling", "inkling_http"):
+        return "inkling"
+    raise ValueError(f"unsupported worker_kind: {worker_kind!r} (expected 'qwen' or 'inkling')")
 
 
 def run_marked_json(client: ColabMcpClient, session_name: str, body_code: str) -> dict[str, Any]:
@@ -65,11 +93,13 @@ def _should_skip_bundle_path(rel: Path) -> bool:
     return rel.name.endswith((".pyc", ".pyo", ".so")) or rel.name.startswith("test_")
 
 
-def build_pure_python_bundle_bytes(scripts_dir: Path | None = None) -> bytes:
-    """Pack pure-Python Qwen HTTP worker + mech_interp modules into a deterministic .tar.gz."""
+def build_pure_python_bundle_bytes(scripts_dir: Path | None = None, *, worker_kind: str = "qwen") -> bytes:
+    """Pack pure-Python Qwen or Inkling worker + mech_interp modules into a deterministic .tar.gz."""
+    kind = normalize_worker_kind(worker_kind)
+    bundle_items = INKLING_PYTHON_BUNDLE_ITEMS if kind == "inkling" else PURE_PYTHON_BUNDLE_ITEMS
     root = (scripts_dir or _SCRIPTS_DIR).resolve()
     files: list[tuple[str, Path]] = []
-    for item in PURE_PYTHON_BUNDLE_ITEMS:
+    for item in bundle_items:
         target = root / item
         if not target.exists():
             raise FileNotFoundError(f"missing required script bundle entry: {target}")
@@ -192,9 +222,11 @@ def bootstrap_remote_scripts(
     remote_scripts_dir: str = "/content/portia_py/scripts",
     install_wheels: bool = True,
     chunk_bytes: int = CHUNK_THRESHOLD_BYTES,
+    worker_kind: str = "qwen",
 ) -> dict[str, Any]:
-    """Pack pure-Python worker/X-ray scripts (~350 KB .tar.gz), upload in 192 KB chunks, and install wheels."""
-    bundle = build_pure_python_bundle_bytes(scripts_dir)
+    """Pack pure-Python worker/X-ray scripts (.tar.gz), upload in 192 KB chunks, and install wheels."""
+    kind = normalize_worker_kind(worker_kind)
+    bundle = build_pure_python_bundle_bytes(scripts_dir, worker_kind=kind)
     bundle_sha = hashlib.sha256(bundle).hexdigest()
     stamp_check = run_marked_json(
         client,
@@ -235,14 +267,20 @@ def bootstrap_remote_scripts(
     installed_wheels: list[str] = []
     optional_failed: list[str] = []
     if install_wheels:
+        required_wheels = _REQUIRED_WHEELS + (_INKLING_EXTRA_WHEELS if kind == "inkling" else ())
         wheel_code = (
             "import importlib.util, json, subprocess, sys\n"
-            f"_missing = [pkg for mod, pkg in {list(_REQUIRED_WHEELS)!r} if importlib.util.find_spec(mod) is None]\n"
+            "def _spec_missing(mod):\n"
+            "    try:\n"
+            "        return importlib.util.find_spec(mod) is None\n"
+            "    except ModuleNotFoundError:\n"
+            "        return True\n"
+            f"_missing = [pkg for mod, pkg in {list(required_wheels)!r} if _spec_missing(mod)]\n"
             "if _missing:\n"
             "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', *_missing])\n"
             "_opt_failed = []\n"
             f"for mod, pkg in {list(_OPTIONAL_WHEELS)!r}:\n"
-            "    if importlib.util.find_spec(mod) is None:\n"
+            "    if _spec_missing(mod):\n"
             "        if subprocess.call([sys.executable, '-m', 'pip', 'install', '-q', pkg]) == 0:\n"
             "            _missing.append(pkg)\n"
             "        else:\n"
@@ -254,6 +292,7 @@ def bootstrap_remote_scripts(
         optional_failed = list(wheel_res.get("optional_failed") or ())
 
     return {
+        "worker_kind": kind,
         "bundle_sha256": bundle_sha,
         "bundle_size_bytes": len(bundle),
         "uploaded": uploaded,

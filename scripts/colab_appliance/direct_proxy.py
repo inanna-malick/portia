@@ -23,6 +23,7 @@ else:
 
 PROXY_REFRESH_MARGIN_SECS = 120.0
 _FRAC_SECS_RE = re.compile(r"(\.\d{6})\d+")
+_BLOB_SHA256_PATH_RE = re.compile(r"^/blobs/[0-9a-fA-F]{64}$")
 _PROXY_ONLY_STRIP_HEADERS: frozenset[str] = frozenset({
     "authorization", "cookie", "x-colab-runtime-proxy-token", "x-colab-tunnel", "x-goog-user-project",
 })
@@ -50,19 +51,22 @@ def is_worker_blob_404(
     resp_headers: list[tuple[str, str]],
     resp_body: bytes,
 ) -> bool:
-    """Distinguish a `qwen_worker` `/blobs/{sha}` cache miss from a Colab `/_proxy/` edge 404."""
-    if not clean_path.startswith("/blobs/") or method not in ("GET", "HEAD"):
+    """Distinguish a worker `/blobs/{sha}` cache miss from a Colab `/_proxy/` edge 404."""
+    verb = method.upper()
+    if not clean_path.startswith("/blobs/") or verb not in ("GET", "HEAD"):
         return False
-    ctype = next((v for k, v in resp_headers if k.lower() == "content-type"), "").lower()
-    if "application/json" not in ctype:
-        return False
-    if method == "HEAD":
-        return True
-    try:
-        parsed = json.loads(resp_body.decode("utf-8"))
-    except Exception:
-        return False
-    return isinstance(parsed, dict) and "status" in parsed
+    ctype = next((v for k, v in resp_headers if k.lower() == "content-type"), "").strip().lower()
+    if "application/json" in ctype:
+        if verb == "HEAD":
+            return True
+        try:
+            parsed = json.loads(resp_body.decode("utf-8"))
+        except Exception:
+            return False
+        return isinstance(parsed, dict) and "status" in parsed
+    if verb == "HEAD" and ctype == "" and _BLOB_SHA256_PATH_RE.match(clean_path) is not None:
+        return any("uvicorn" in v.lower() for k, v in resp_headers if k.lower() == "server")
+    return False
 
 
 class DirectRuntimeProxyClient:

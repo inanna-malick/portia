@@ -342,8 +342,14 @@ pub enum FlightSubcommand {
         /// Replay this turn under a substitute manifest or stock (`none`).
         #[arg(long, value_name = "PATH|none")]
         counterfactual_cartridge: Option<PathBuf>,
-        /// Also render `card5_gate1_diode_router_wake.png` stop-the-line audit plate.
-        #[arg(long, default_value_t = true)]
+        /// Require `card5_gate1_diode_router_wake.png` stop-the-line audit plate (fails closed without a mounted cartridge).
+        #[arg(
+            long,
+            default_value_t = false,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
         include_gate1: bool,
         #[arg(long)]
         out_dir: Option<PathBuf>,

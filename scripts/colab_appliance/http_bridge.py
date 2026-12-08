@@ -377,6 +377,16 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
         staged_req_path: str | None = None
         staged_resp_candidate = f"/tmp/portia_bridge_resp_{uuid.uuid4().hex}.bin"
         need_resp_cleanup = False
+
+        def _cleanup_staged() -> None:
+            nonlocal staged_req_path, need_resp_cleanup
+            if staged_req_path is not None:
+                req_p, staged_req_path = staged_req_path, None
+                self.server.unlink_remote_file(session_name, req_p)
+            if need_resp_cleanup:
+                need_resp_cleanup = False
+                self.server.unlink_remote_file(session_name, staged_resp_candidate)
+
         try:
             if pre_read_body is not None:
                 inline_b64, staged_req_path = self._stage_buffered_body(session_name, pre_read_body)
@@ -393,19 +403,19 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
             staged_req_path = None
             need_resp_cleanup = False
         except ValueError as exc:
+            _cleanup_staged()
             self._send_json_error(400, str(exc))
             return
         except ColabMcpError as exc:
+            _cleanup_staged()
             self._send_json_error(504 if exc.status == "DEADLINE_EXCEEDED" else 502, str(exc))
             return
         except Exception as exc:
+            _cleanup_staged()
             self._send_json_error(502, f"bridge execution error: {type(exc).__name__}: {exc}")
             return
         finally:
-            if staged_req_path is not None:
-                self.server.unlink_remote_file(session_name, staged_req_path)
-            if need_resp_cleanup:
-                self.server.unlink_remote_file(session_name, staged_resp_candidate)
+            _cleanup_staged()
 
         if "transport_error" in reply:
             if reply.get("staged_path"):

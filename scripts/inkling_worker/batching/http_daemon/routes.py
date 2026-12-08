@@ -46,7 +46,10 @@ class _HttpRoutes:
                     status_code=int(_pkg.HTTPStatus.BAD_REQUEST),
                 )
             if hit is None:
-                return _pkg.Response(status_code=int(_pkg.HTTPStatus.NOT_FOUND))
+                return _pkg.Response(
+                    status_code=int(_pkg.HTTPStatus.NOT_FOUND),
+                    media_type="application/json",
+                )
             _, size_bytes = hit
             return _pkg.Response(
                 status_code=int(_pkg.HTTPStatus.OK),

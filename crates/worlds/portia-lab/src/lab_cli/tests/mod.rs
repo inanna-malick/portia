@@ -1181,3 +1181,29 @@ fn rust_ast_wind_tunnel_rapid_budget_progress_failure_raii_and_enum_spelling_par
     }
     Ok(())
 }
+
+#[test]
+fn flight_xray_include_gate1_defaults_false_and_accepts_explicit_bool_overrides() -> anyhow::Result<()> {
+    for (extra, expected) in [
+        (&[][..], false),
+        (&["--include-gate1"][..], true),
+        (&["--include-gate1", "true"][..], true),
+        (&["--include-gate1=true"][..], true),
+        (&["--include-gate1", "false"][..], false),
+        (&["--include-gate1=false"][..], false),
+    ] {
+        let cli = LabCli::try_parse_from(
+            ["portia-lab", "flight", "xray", "--run-dir", ".", "--at", "t1"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )?;
+        let LabCommands::Flight {
+            action: super::FlightSubcommand::Xray { include_gate1, .. },
+        } = cli.command
+        else {
+            panic!("expected flight xray subcommand");
+        };
+        assert_eq!(include_gate1, expected, "extra={extra:?}");
+    }
+    Ok(())
+}

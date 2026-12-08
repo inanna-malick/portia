@@ -1,4 +1,4 @@
-"""CLI and remote Qwen worker / branch-xray lifecycle over the pure-MCP Colab GPU appliance."""
+"""CLI and remote Qwen / Inkling worker and branch-xray lifecycle over the pure-MCP Colab GPU appliance."""
 from __future__ import annotations
 
 import argparse
@@ -13,11 +13,13 @@ if __package__ in (None, ""):
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from colab_appliance.bundle import (
+        INKLING_PYTHON_BUNDLE_ITEMS,
         JSON_MARKER,
         PURE_PYTHON_BUNDLE_ITEMS,
         bootstrap_remote_scripts,
         build_pure_python_bundle_bytes,
         download_file_chunked,
+        normalize_worker_kind,
         run_marked_json,
         upload_file_chunked,
     )
@@ -26,17 +28,28 @@ if __package__ in (None, ""):
     from colab_appliance.mcp_wire import normalize_runtime_name
 else:
     from .bundle import (
+        INKLING_PYTHON_BUNDLE_ITEMS,
         JSON_MARKER,
         PURE_PYTHON_BUNDLE_ITEMS,
         bootstrap_remote_scripts,
         build_pure_python_bundle_bytes,
         download_file_chunked,
+        normalize_worker_kind,
         run_marked_json,
         upload_file_chunked,
     )
     from .http_bridge import CHUNK_THRESHOLD_BYTES, ColabHttpBridgeServer
     from .mcp_client import ColabMcpClient, ColabMcpError, DEFAULT_GPU_ACCELERATORS
     from .mcp_wire import normalize_runtime_name
+
+
+def resolve_worker_kind(worker_kind: str | None, model_path: str | None = None) -> str:
+    """Resolve `'auto'` / omitted worker kind from `model_path`, or normalize an explicit kind."""
+    if worker_kind is None or str(worker_kind).strip().lower() in ("", "auto"):
+        if model_path is not None and "inkling" in str(model_path).lower():
+            return "inkling"
+        return "qwen"
+    return normalize_worker_kind(worker_kind)
 
 
 def stop_remote_qwen_worker(
@@ -49,30 +62,42 @@ def stop_remote_qwen_worker(
     proc_root: str = "/proc",
     pid_file_override: str | None = None,
 ) -> dict[str, Any]:
-    """Terminate remote `portia_qwen_http_worker.py` and verify GPU VRAM drains below 600 MiB."""
-    pid_path_str = pid_file_override or f"/tmp/portia_qwen_worker_{int(remote_port)}.pid"
+    """Terminate remote Qwen or Inkling HTTP worker on `remote_port` and verify GPU VRAM drains below 600 MiB."""
+    port_int = int(remote_port)
+    pid_paths = (
+        [pid_file_override]
+        if pid_file_override is not None
+        else [
+            f"/tmp/portia_qwen_worker_{port_int}.pid",
+            f"/tmp/portia_inkling_worker_{port_int}.pid",
+        ]
+    )
     code = (
         "import json, os, pathlib, shutil, signal, subprocess, time\n"
-        f"_port, _max_vram = {int(remote_port)}, {int(max_vram_mib)}\n"
+        f"_port, _max_vram = {port_int}, {int(max_vram_mib)}\n"
         f"_proc_root = {proc_root!r}\n"
         f"_deadline = time.monotonic() + {float(drain_timeout_secs)}\n"
-        f"_pid_file = pathlib.Path({pid_path_str!r})\n"
+        f"_pid_files = [pathlib.Path(p) for p in {pid_paths!r}]\n"
         "_pstr = str(_port)\n"
+        "_worker_markers = ('portia_qwen_http_worker.py', 'qwen_worker', 'portia_inkling_stdio_worker.py', 'inkling_worker')\n"
         "def _matches_worker_pid(_pid):\n"
         "    try: _raw = pathlib.Path(f'{_proc_root}/{_pid}/cmdline').read_bytes()\n"
         "    except OSError: return False\n"
         "    _argv = [t for t in _raw.decode('utf-8', 'ignore').split('\\x00') if t]\n"
-        "    if not any('portia_qwen_http_worker.py' in t or 'qwen_worker' in t for t in _argv):\n"
+        "    if any('ipykernel_launcher' in t for t in _argv):\n"
+        "        return False\n"
+        "    if not any(any(m in t for m in _worker_markers) for t in _argv):\n"
         "        return False\n"
         "    if any(t in (f'--port={_pstr}', f'--http-port={_pstr}') for t in _argv):\n"
         "        return True\n"
         "    return any(_argv[i] in ('--port', '--http-port') and _argv[i + 1] == _pstr for i in range(len(_argv) - 1))\n"
         "_pids = set()\n"
-        "if _pid_file.is_file():\n"
-        "    try:\n"
-        "        _cand = int(_pid_file.read_text(encoding='utf-8').strip())\n"
-        "        if _matches_worker_pid(_cand): _pids.add(_cand)\n"
-        "    except ValueError: pass\n"
+        "for _pf in _pid_files:\n"
+        "    if _pf.is_file():\n"
+        "        try:\n"
+        "            _cand = int(_pf.read_text(encoding='utf-8').strip())\n"
+        "            if _matches_worker_pid(_cand): _pids.add(_cand)\n"
+        "        except ValueError: pass\n"
         "for _entry in os.listdir(_proc_root) if os.path.isdir(_proc_root) else ():\n"
         "    if _entry.isdigit() and _matches_worker_pid(_entry):\n"
         "        _pids.add(int(_entry))\n"
@@ -86,7 +111,8 @@ def stop_remote_qwen_worker(
         "    for _ in range(25):\n"
         "        time.sleep(0.2)\n"
         "        if not any(os.path.exists(f'{_proc_root}/{p}') for p in _alive): break\n"
-        "_pid_file.unlink(missing_ok=True)\n"
+        "for _pf in _pid_files:\n"
+        "    _pf.unlink(missing_ok=True)\n"
         "_vram = None\n"
         "if shutil.which('nvidia-smi'):\n"
         "    while True:\n"
@@ -108,44 +134,93 @@ def stop_remote_qwen_worker(
     return info
 
 
-def start_remote_qwen_worker(
+_DEFAULT_STOP_REMOTE_WORKER = stop_remote_qwen_worker
+stop_remote_worker = stop_remote_qwen_worker
+
+
+def start_remote_worker(
     client: ColabMcpClient,
     session_name: str,
     *,
+    worker_kind: str = "auto",
     model_path: str = "Qwen/Qwen3.5-2B",
     remote_port: int = 18882,
     remote_scripts_dir: str = "/content/portia_py/scripts",
     cartridge_json: str | None = None,
     model_family: str | None = None,
     attn_implementation: str | None = None,
-    startup_timeout_secs: float = 360.0,
+    warmup_batches: str | None = None,
+    startup_timeout_secs: float | None = None,
 ) -> dict[str, Any]:
-    """Stop any prior worker on `remote_port`, launch `portia_qwen_http_worker.py`, and await `/health`."""
-    stop_remote_qwen_worker(client, session_name, remote_port=remote_port)
+    """Stop any prior worker on `remote_port`, launch Qwen or Inkling HTTP worker, and await `/health`."""
+    kind = resolve_worker_kind(worker_kind, model_path)
+    port_int = int(remote_port)
+    timeout_secs = (
+        float(startup_timeout_secs)
+        if startup_timeout_secs is not None
+        else (600.0 if kind == "inkling" else 360.0)
+    )
+    stop_fn = (
+        stop_remote_worker
+        if stop_remote_worker is not _DEFAULT_STOP_REMOTE_WORKER
+        else stop_remote_qwen_worker
+    )
+    stop_fn(client, session_name, remote_port=port_int)
+
+    entry_script = "portia_inkling_stdio_worker.py" if kind == "inkling" else "portia_qwen_http_worker.py"
+    worker_label = "inkling_worker" if kind == "inkling" else "qwen_worker"
+    log_path_str = f"/tmp/portia_{kind}_worker_{port_int}.log"
+    pid_path_str = f"/tmp/portia_{kind}_worker_{port_int}.pid"
+    blob_dir_str = f"/tmp/portia_{kind}_blobs_{port_int}"
+
     spec_json = json.dumps({
-        "model_path": model_path, "port": int(remote_port), "scripts_dir": remote_scripts_dir,
-        "cartridge_json": cartridge_json, "model_family": model_family,
-        "attn": attn_implementation, "timeout": float(startup_timeout_secs),
+        "worker_kind": kind,
+        "model_path": model_path,
+        "port": port_int,
+        "scripts_dir": remote_scripts_dir,
+        "cartridge_json": cartridge_json,
+        "model_family": model_family,
+        "attn": attn_implementation,
+        "warmup_batches": warmup_batches if kind == "inkling" else None,
+        "timeout": timeout_secs,
     })
+    inkling_env_block = (
+        "_env.setdefault('OMP_NUM_THREADS', '1')\n"
+        "_env.setdefault('MKL_NUM_THREADS', '1')\n"
+        "_env.setdefault('OPENBLAS_NUM_THREADS', '1')\n"
+        "_env.setdefault('PORTIA_LAZY_EXPERTS', '1')\n"
+        "_env.setdefault('PORTIA_PIN_COMPRESSED_GPU', '1')\n"
+        "_env.setdefault('PORTIA_EXPERT_GPU_CACHE_MB', '4096')\n"
+        "_env.setdefault('PORTIA_REQUIRE_CAUSAL_CONV1D', '0')\n"
+        if kind == "inkling"
+        else ""
+    )
+    warmup_block = (
+        "if _s['warmup_batches'] is not None: _cmd.extend(['--warmup-batches', str(_s['warmup_batches'])])\n"
+        if kind == "inkling"
+        else ""
+    )
     code = (
         "import http.client, json, os, pathlib, subprocess, sys, time\n"
         f"_s = json.loads({spec_json!r})\n"
         "_port = _s['port']\n"
-        "_log_path = pathlib.Path(f'/tmp/portia_qwen_worker_{_port}.log')\n"
-        "_pid_path = pathlib.Path(f'/tmp/portia_qwen_worker_{_port}.pid')\n"
-        "_blob_dir = f'/tmp/portia_qwen_blobs_{_port}'\n"
+        f"_log_path = pathlib.Path({log_path_str!r})\n"
+        f"_pid_path = pathlib.Path({pid_path_str!r})\n"
+        f"_blob_dir = {blob_dir_str!r}\n"
         "os.makedirs(_blob_dir, exist_ok=True)\n"
         "_cmd = [\n"
-        "    sys.executable, '-u', os.path.join(_s['scripts_dir'], 'portia_qwen_http_worker.py'),\n"
+        f"    sys.executable, '-u', os.path.join(_s['scripts_dir'], {entry_script!r}),\n"
         "    '--model-path', _s['model_path'], '--http-host', '127.0.0.1',\n"
         "    '--http-port', str(_port), '--blob-dir', _blob_dir,\n"
         "]\n"
         "if _s['cartridge_json']: _cmd.extend(['--cartridge-json', _s['cartridge_json']])\n"
         "if _s['model_family']: _cmd.extend(['--model-family', _s['model_family']])\n"
-        "_env = dict(os.environ)\n"
+        + warmup_block
+        + "_env = dict(os.environ)\n"
         "_env['PYTHONPATH'] = _s['scripts_dir'] + (':' + _env['PYTHONPATH'] if _env.get('PYTHONPATH') else '')\n"
         "if _s['attn']: _env['PORTIA_ATTN_IMPLEMENTATION'] = _s['attn']\n"
-        "with _log_path.open('wb') as _log_f:\n"
+        + inkling_env_block
+        + "with _log_path.open('wb') as _log_f:\n"
         "    _proc = subprocess.Popen(_cmd, stdout=_log_f, stderr=subprocess.STDOUT, env=_env, start_new_session=True)\n"
         "_pid_path.write_text(str(_proc.pid), encoding='utf-8')\n"
         "_deadline, _health = time.monotonic() + _s['timeout'], None\n"
@@ -153,7 +228,7 @@ def start_remote_qwen_worker(
         "    if _proc.poll() is not None:\n"
         "        _tail = _log_path.read_bytes()[-2000:].decode('utf-8', 'replace')\n"
         "        _pid_path.unlink(missing_ok=True)\n"
-        "        raise RuntimeError(f'qwen_worker exited with {_proc.returncode}: {_tail}')\n"
+        f"        raise RuntimeError(f'{worker_label} exited with {{_proc.returncode}}: {{_tail}}')\n"
         "    try:\n"
         "        _c = http.client.HTTPConnection('127.0.0.1', _port, timeout=3)\n"
         "        _c.request('GET', '/health'); _r = _c.getresponse(); _body = _r.read(); _c.close()\n"
@@ -175,10 +250,98 @@ def start_remote_qwen_worker(
         "            try: _proc.wait(timeout=5.0)\n"
         "            except subprocess.TimeoutExpired: pass\n"
         "    _pid_path.unlink(missing_ok=True)\n"
-        "    raise TimeoutError(f'qwen_worker /health timed out: {_tail}')\n"
-        f"print({JSON_MARKER!r} + json.dumps({{'pid': _proc.pid, 'port': _port, 'health': _health}}))\n"
+        f"    raise TimeoutError(f'{worker_label} /health timed out: {{_tail}}')\n"
+        f"print({JSON_MARKER!r} + json.dumps({{'worker_kind': {kind!r}, 'pid': _proc.pid, 'port': _port, 'health': _health}}))\n"
     )
-    return run_marked_json(client, session_name, code)
+    res = dict(run_marked_json(client, session_name, code))
+    res.setdefault("worker_kind", kind)
+    return res
+
+
+def start_remote_qwen_worker(
+    client: ColabMcpClient,
+    session_name: str,
+    *,
+    model_path: str = "Qwen/Qwen3.5-2B",
+    remote_port: int = 18882,
+    remote_scripts_dir: str = "/content/portia_py/scripts",
+    cartridge_json: str | None = None,
+    model_family: str | None = None,
+    attn_implementation: str | None = None,
+    startup_timeout_secs: float = 360.0,
+) -> dict[str, Any]:
+    """Stop any prior worker on `remote_port`, launch `portia_qwen_http_worker.py`, and await `/health`."""
+    return start_remote_worker(
+        client,
+        session_name,
+        worker_kind="qwen",
+        model_path=model_path,
+        remote_port=remote_port,
+        remote_scripts_dir=remote_scripts_dir,
+        cartridge_json=cartridge_json,
+        model_family=model_family,
+        attn_implementation=attn_implementation,
+        startup_timeout_secs=startup_timeout_secs,
+    )
+
+
+def start_remote_inkling_worker(
+    client: ColabMcpClient,
+    session_name: str,
+    *,
+    model_path: str = "thinkingmachines/Inkling-2-Mini",
+    remote_port: int = 18882,
+    remote_scripts_dir: str = "/content/portia_py/scripts",
+    cartridge_json: str | None = None,
+    model_family: str | None = None,
+    attn_implementation: str | None = None,
+    warmup_batches: str | None = None,
+    startup_timeout_secs: float = 600.0,
+) -> dict[str, Any]:
+    """Stop any prior worker on `remote_port`, launch `portia_inkling_stdio_worker.py` HTTP daemon, and await `/health`."""
+    return start_remote_worker(
+        client,
+        session_name,
+        worker_kind="inkling",
+        model_path=model_path,
+        remote_port=remote_port,
+        remote_scripts_dir=remote_scripts_dir,
+        cartridge_json=cartridge_json,
+        model_family=model_family,
+        attn_implementation=attn_implementation,
+        warmup_batches=warmup_batches,
+        startup_timeout_secs=startup_timeout_secs,
+    )
+
+
+def swap_remote_worker(
+    client: ColabMcpClient,
+    session_name: str,
+    *,
+    model_path: str,
+    worker_kind: str = "auto",
+    remote_port: int = 18882,
+    remote_scripts_dir: str = "/content/portia_py/scripts",
+    cartridge_json: str | None = None,
+    model_family: str | None = None,
+    attn_implementation: str | None = None,
+    warmup_batches: str | None = None,
+    startup_timeout_secs: float | None = None,
+) -> dict[str, Any]:
+    """Hot-swap the remote Qwen or Inkling checkpoint without deallocating the Colab runtime."""
+    return start_remote_worker(
+        client,
+        session_name,
+        worker_kind=worker_kind,
+        model_path=model_path,
+        remote_port=remote_port,
+        remote_scripts_dir=remote_scripts_dir,
+        cartridge_json=cartridge_json,
+        model_family=model_family,
+        attn_implementation=attn_implementation,
+        warmup_batches=warmup_batches,
+        startup_timeout_secs=startup_timeout_secs,
+    )
 
 
 def swap_remote_qwen_worker(
@@ -193,10 +356,16 @@ def swap_remote_qwen_worker(
     attn_implementation: str | None = None,
 ) -> dict[str, Any]:
     """Hot-swap the remote Qwen checkpoint without deallocating the Colab runtime."""
-    return start_remote_qwen_worker(
-        client, session_name, model_path=model_path, remote_port=remote_port,
-        remote_scripts_dir=remote_scripts_dir, cartridge_json=cartridge_json,
-        model_family=model_family, attn_implementation=attn_implementation,
+    return swap_remote_worker(
+        client,
+        session_name,
+        model_path=model_path,
+        worker_kind="qwen",
+        remote_port=remote_port,
+        remote_scripts_dir=remote_scripts_dir,
+        cartridge_json=cartridge_json,
+        model_family=model_family,
+        attn_implementation=attn_implementation,
     )
 
 
@@ -311,30 +480,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Stateless pure-MCP Colab GPU appliance & localhost:18882 bridge")
     sub = p.add_subparsers(dest="subcommand", required=True)
 
-    up = sub.add_parser("up", help="Provision/reuse runtime, upload scripts, boot qwen_worker, and serve local HTTP bridge")
+    up = sub.add_parser("up", help="Provision/reuse runtime, upload scripts, boot worker, and serve local HTTP bridge")
     up.add_argument("--runtime-id", default="portia-gpu")
     up.add_argument("--variant", default="VARIANT_GPU", choices=("VARIANT_GPU", "VARIANT_CPU", "VARIANT_TPU"))
     up.add_argument("--accelerators", default=",".join(DEFAULT_GPU_ACCELERATORS))
     up.add_argument("--shape", default="SHAPE_STANDARD")
-    up.add_argument("--model", default="Qwen/Qwen3.5-2B")
+    up.add_argument("--worker-kind", default="auto", choices=("auto", "qwen", "inkling"))
+    up.add_argument("--model", "--model-path", dest="model", default="Qwen/Qwen3.5-2B")
     up.add_argument("--cartridge-json")
     up.add_argument("--model-family")
     up.add_argument("--attn-implementation")
+    up.add_argument("--warmup-batches", default=None)
     up.add_argument("--no-worker", action="store_true")
     up.add_argument("--no-wheel-install", action="store_true")
     up.add_argument("--local-host", default="127.0.0.1")
     up.add_argument("--local-port", type=int, default=18882)
     up.add_argument("--remote-port", type=int, default=18882)
 
-    swap = sub.add_parser("swap-model", help="Restart remote qwen_worker on a new checkpoint without tearing down runtime")
+    swap = sub.add_parser("swap-model", help="Restart remote worker on a new checkpoint without tearing down runtime")
     swap.add_argument("--runtime-name", required=True)
-    swap.add_argument("--model", required=True)
+    swap.add_argument("--worker-kind", default="auto", choices=("auto", "qwen", "inkling"))
+    swap.add_argument("--model", "--model-path", dest="model", required=True)
     swap.add_argument("--cartridge-json")
     swap.add_argument("--model-family")
     swap.add_argument("--attn-implementation")
+    swap.add_argument("--warmup-batches", default=None)
+    swap.add_argument("--no-wheel-install", action="store_true")
     swap.add_argument("--remote-port", type=int, default=18882)
 
-    stop_w = sub.add_parser("stop-worker", help="Stop remote qwen_worker and verify < 600 MiB VRAM drain")
+    stop_w = sub.add_parser("stop-worker", help="Stop remote worker and verify < 600 MiB VRAM drain")
     stop_w.add_argument("--runtime-name", required=True)
     stop_w.add_argument("--remote-port", type=int, default=18882)
 
@@ -369,14 +543,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.subcommand == "stop-worker":
             sess = client.create_session(args.runtime_name, "ctrl")["name"]
-            print(json.dumps(stop_remote_qwen_worker(client, sess, remote_port=args.remote_port), indent=2))
+            print(json.dumps(stop_remote_worker(client, sess, remote_port=args.remote_port), indent=2))
             return 0
         if args.subcommand == "swap-model":
+            resolved_kind = resolve_worker_kind(args.worker_kind, args.model)
             sess = client.create_session(args.runtime_name, "ctrl")["name"]
-            res = swap_remote_qwen_worker(
-                client, sess, model_path=args.model, remote_port=args.remote_port,
-                cartridge_json=args.cartridge_json, model_family=args.model_family,
+            bootstrap_remote_scripts(
+                client,
+                sess,
+                install_wheels=not args.no_wheel_install,
+                worker_kind=resolved_kind,
+            )
+            res = swap_remote_worker(
+                client,
+                sess,
+                model_path=args.model,
+                worker_kind=resolved_kind,
+                remote_port=args.remote_port,
+                cartridge_json=args.cartridge_json,
+                model_family=args.model_family,
                 attn_implementation=args.attn_implementation,
+                warmup_batches=args.warmup_batches,
             )
             print(json.dumps(res, indent=2))
             return 0
@@ -393,16 +580,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0
         if args.subcommand == "up":
+            resolved_kind = resolve_worker_kind(args.worker_kind, args.model)
             accels = [a.strip() for a in args.accelerators.split(",") if a.strip()]
             rt = client.create_runtime(args.runtime_id, accelerators=accels, variant=args.variant, shape=args.shape)
             rt_name = rt["name"]
             ctrl_sess = client.create_session(rt_name, "ctrl")["name"]
             rpc_sess = client.create_session(rt_name, "rpc")["name"]
-            boot = bootstrap_remote_scripts(client, ctrl_sess, install_wheels=not args.no_wheel_install)
-            worker_info = None if args.no_worker else start_remote_qwen_worker(
-                client, ctrl_sess, model_path=args.model, remote_port=args.remote_port,
-                cartridge_json=args.cartridge_json, model_family=args.model_family,
+            boot = bootstrap_remote_scripts(
+                client,
+                ctrl_sess,
+                install_wheels=not args.no_wheel_install,
+                worker_kind=resolved_kind,
+            )
+            worker_info = None if args.no_worker else start_remote_worker(
+                client,
+                ctrl_sess,
+                worker_kind=resolved_kind,
+                model_path=args.model,
+                remote_port=args.remote_port,
+                cartridge_json=args.cartridge_json,
+                model_family=args.model_family,
                 attn_implementation=args.attn_implementation,
+                warmup_batches=args.warmup_batches,
             )
             server = ColabHttpBridgeServer(
                 (args.local_host, args.local_port), mcp_client=client,
