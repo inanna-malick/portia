@@ -68,8 +68,11 @@ from .inkling_loop_pass import (
 from .lazy_experts import (
     LazyExpertLruCache,
     MmapLazyCompressedExperts,
+    clamp_pinned_lazy_expert_cache_bytes,
     mount_lazy_compressed_experts,
+    resolve_lazy_expert_cache_bytes,
     should_enable_lazy_experts,
+    should_pin_compressed_experts_on_gpu,
 )
 from .sampling import sample_next_token
 from .utf8_stream import IncrementalUtf8Decoder
@@ -105,6 +108,7 @@ __all__ = [
     "build_ll_tokenizer",
     "canonical_manifest_bank",
     "cartridge_family",
+    "clamp_pinned_lazy_expert_cache_bytes",
     "coord_to_visit_step",
     "llguidance",
     "load_inkling_text_checkpoint",
@@ -112,10 +116,12 @@ __all__ = [
     "mount_lazy_compressed_experts",
     "parse_canonical_site_key",
     "resolve_fallback_bank_key",
+    "resolve_lazy_expert_cache_bytes",
     "resolve_local_or_hf_checkpoint",
     "resolve_portia_cli_binary",
     "sample_next_token",
     "should_enable_lazy_experts",
+    "should_pin_compressed_experts_on_gpu",
     "unwrap_inkling_text_model",
     "unwrap_text_backbone",
     "validate_and_stage_recurrent_span_gates",

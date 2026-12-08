@@ -30,10 +30,22 @@ from worker_common.inkling_loop_pass import (  # noqa: E402
     run_48_visit_pass,
     verify_cuda_causal_conv1d,
 )
-from worker_common.lazy_experts import LazyExpertLruCache, MmapLazyCompressedExperts  # noqa: E402
+from worker_common.lazy_experts import (  # noqa: E402
+    LazyExpertLruCache,
+    MmapLazyCompressedExperts,
+    MmapShardHandlePool,
+    clamp_pinned_lazy_expert_cache_bytes,
+    resolve_lazy_expert_cache_bytes,
+    should_pin_compressed_experts_on_gpu,
+)
 
 
-def _write_synthetic_tml_checkpoint(ckpt_dir: Path) -> Inkling2LoopTextConfig:
+def _write_synthetic_tml_checkpoint(
+    ckpt_dir: Path,
+    *,
+    n_routed_experts: int = 8,
+    num_experts_per_tok: int = 2,
+) -> Inkling2LoopTextConfig:
     """Write a miniature `model.llm.*` `.safetensors` checkpoint containing both `NVFP4` (`L0`, `L1`)
     and `MXFP8` (`L2`) compressed routed-expert weights plus non-dyadic `amax` / `denominator`."""
     gen = torch.Generator(device="cpu")
@@ -53,8 +65,8 @@ def _write_synthetic_tml_checkpoint(ckpt_dir: Path) -> Inkling2LoopTextConfig:
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=16,
-        n_routed_experts=8,
-        num_experts_per_tok=2,
+        n_routed_experts=n_routed_experts,
+        num_experts_per_tok=num_experts_per_tok,
         sliding_window=16,
     )
     torch.manual_seed(20261124)
@@ -78,7 +90,7 @@ def _write_synthetic_tml_checkpoint(ckpt_dir: Path) -> Inkling2LoopTextConfig:
             rk = rk.replace(".conv1d.weight", ".weight")
         sd[rk] = v.detach().contiguous()
 
-    n_exp, inter, d_model = 8, 32, 64
+    n_exp, inter, d_model = int(n_routed_experts), 32, 64
     for l_idx in (0, 1):
         pfx = f"model.llm.layers.{l_idx}.mlp.experts"
         sd[f"{pfx}.w13_weight"] = torch.randint(
@@ -503,6 +515,454 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
                     pool = getattr(mdl, "_portia_lazy_shard_pool", None)
                     if pool is not None:
                         pool.close()
+
+    def _run_pinned_parity_overlays_and_tiling_on_device(self, dev_str: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_pinned_24exp"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            # 24 routed experts (> 16 tile size) exercises tiled `_dequantize_proj_batch` on both NVFP4 and MXFP8.
+            _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=24, num_experts_per_tok=4)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "0",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                eager_model, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device=dev_str,
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_PIN_COMPRESSED_GPU": "0",
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "0.02",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                control_mmap, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device=dev_str,
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+
+            pin_env = "1" if dev_str.startswith("cuda") else "force"
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_PIN_COMPRESSED_GPU": pin_env,
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "0",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                witness_pinned, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device=dev_str,
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+
+            try:
+                dev = torch.device(dev_str)
+                tiled_batch_ids = [23, 0, 19, 4, 17, 2, 21, 8, 15, 1, 22, 6, 18, 3, 20, 9, 16, 11, 14, 7, 12]
+                self.assertGreater(len(tiled_batch_ids), 16)
+
+                for l_idx in range(3):
+                    ctrl_exp: MmapLazyCompressedExperts = control_mmap.model.layers[l_idx].mlp.experts
+                    wit_exp: MmapLazyCompressedExperts = witness_pinned.model.layers[l_idx].mlp.experts
+                    eager_exp = eager_model.model.layers[l_idx].mlp.experts
+                    self.assertFalse(ctrl_exp.is_pinned)
+                    self.assertEqual(ctrl_exp.pinned_bytes, 0)
+                    self.assertTrue(wit_exp.is_pinned)
+                    self.assertGreater(wit_exp.pinned_bytes, 0)
+
+                    # 1a. Per-expert BF16 parity across all 24 experts (NVFP4 L0/L1 + MXFP8 L2):
+                    for e_idx in range(24):
+                        w_gu = wit_exp.get_expert_gate_up(e_idx).float()
+                        c_gu = ctrl_exp.get_expert_gate_up(e_idx).float()
+                        e_gu = eager_exp.gate_up_proj[e_idx].float()
+                        self.assertEqual(float((w_gu - c_gu).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_gu - e_gu).abs().max().item()), 0.0)
+
+                        w_dn = wit_exp.get_expert_down(e_idx).float()
+                        c_dn = ctrl_exp.get_expert_down(e_idx).float()
+                        e_dn = eager_exp.down_proj[e_idx].float()
+                        self.assertEqual(float((w_dn - c_dn).abs().max().item()), 0.0)
+                        self.assertEqual(float((w_dn - e_dn).abs().max().item()), 0.0)
+
+                    # 1b. Tiled >16-expert batch dequantization & `_gather_unique_experts` parity:
+                    ctrl_tile_gu = ctrl_exp._dequantize_proj_batch(tiled_batch_ids, is_down=False, device=dev)
+                    wit_tile_gu = wit_exp._dequantize_proj_batch(tiled_batch_ids, is_down=False, device=dev)
+                    self.assertEqual(float((wit_tile_gu.float() - ctrl_tile_gu.float()).abs().max().item()), 0.0)
+
+                    ctrl_tile_dn = ctrl_exp._dequantize_proj_batch(tiled_batch_ids, is_down=True, device=dev)
+                    wit_tile_dn = wit_exp._dequantize_proj_batch(tiled_batch_ids, is_down=True, device=dev)
+                    self.assertEqual(float((wit_tile_dn.float() - ctrl_tile_dn.float()).abs().max().item()), 0.0)
+
+                    ctrl_exp._cache.clear()
+                    wit_exp._cache.clear()
+                    sorted_20 = list(range(20))
+                    c_ug, c_ud = ctrl_exp._gather_unique_experts(sorted_20, dev)
+                    w_ug, w_ud = wit_exp._gather_unique_experts(sorted_20, dev)
+                    self.assertEqual(float((w_ug.float() - c_ug.float()).abs().max().item()), 0.0)
+                    self.assertEqual(float((w_ud.float() - c_ud.float()).abs().max().item()), 0.0)
+
+                # 1c. Multi-token 48-visit prefill (>16 active experts per layer) + KV decode parity:
+                prefill_ids = torch.tensor(
+                    [[5, 11, 23, 41, 67, 89, 102, 134, 150, 171, 19, 37, 52, 74, 96, 118, 141, 163, 185, 201]],
+                    dtype=torch.long,
+                    device=dev,
+                )
+                decode_ids = torch.tensor([[44]], dtype=torch.long, device=dev)
+
+                with torch.no_grad():
+                    e_pre = run_48_visit_pass(eager_model, prefill_ids, use_cache=True)
+                    c_pre = run_48_visit_pass(control_mmap, prefill_ids, use_cache=True)
+                    w_pre = run_48_visit_pass(witness_pinned, prefill_ids, use_cache=True)
+                    assert e_pre.logits is not None and c_pre.logits is not None and w_pre.logits is not None
+                    self.assertEqual(float((w_pre.logits.float() - c_pre.logits.float()).abs().max().item()), 0.0)
+                    self.assertEqual(float((w_pre.logits.float() - e_pre.logits.float()).abs().max().item()), 0.0)
+
+                    c_dec = run_48_visit_pass(control_mmap, decode_ids, cache=c_pre.cache, use_cache=True)
+                    w_dec = run_48_visit_pass(witness_pinned, decode_ids, cache=w_pre.cache, use_cache=True)
+                    assert c_dec.logits is not None and w_dec.logits is not None
+                    self.assertEqual(float((w_dec.logits.float() - c_dec.logits.float()).abs().max().item()), 0.0)
+
+                # 1d. Direct `set_expert_*_overlay` (partial + full pair) and `clear_overlays` parity:
+                g_ov = torch.Generator(device="cpu").manual_seed(777)
+                ov_gu_l0 = torch.randn((64, 64), generator=g_ov, dtype=torch.bfloat16, device="cpu").to(dev)
+                ov_dn_l2 = torch.randn((64, 32), generator=g_ov, dtype=torch.bfloat16, device="cpu").to(dev)
+                ov_gu_l2 = torch.randn((64, 64), generator=g_ov, dtype=torch.bfloat16, device="cpu").to(dev)
+
+                for mdl in (control_mmap, witness_pinned):
+                    mdl.model.layers[0].mlp.experts.set_expert_gate_up_overlay(0, ov_gu_l0)
+                    for e_hit in range(24):
+                        mdl.model.layers[2].mlp.experts.set_expert_gate_up_overlay(e_hit, ov_gu_l2)
+                    mdl.model.layers[2].mlp.experts.set_expert_down_overlay(1, ov_dn_l2)
+
+                with torch.no_grad():
+                    c_ov_direct = run_48_visit_pass(control_mmap, prefill_ids[:, :8]).logits
+                    w_ov_direct = run_48_visit_pass(witness_pinned, prefill_ids[:, :8]).logits
+                    assert c_ov_direct is not None and w_ov_direct is not None
+                    self.assertEqual(float((w_ov_direct.float() - c_ov_direct.float()).abs().max().item()), 0.0)
+                    self.assertGreater(
+                        float((w_ov_direct.float() - w_pre.logits[:, :8].float()).abs().max().item()),
+                        0.0,
+                    )
+
+                for mdl in (control_mmap, witness_pinned):
+                    mdl.model.layers[0].mlp.experts.clear_overlays()
+                    mdl.model.layers[2].mlp.experts.clear_overlays()
+
+                with torch.no_grad():
+                    w_cleared = run_48_visit_pass(witness_pinned, prefill_ids).logits
+                    assert w_cleared is not None and w_pre.logits is not None
+                    self.assertEqual(float((w_cleared.float() - w_pre.logits.float()).abs().max().item()), 0.0)
+
+                # 1e. `InMemorySafetensorsOverlayGuard` 2D + 3D delta overlay parity & bit-exact restore:
+                ov_path = Path(td) / "pinned_alcove_delta.safetensors"
+                save_file(
+                    {
+                        "model.layers.2.mlp.experts.0.gate_up_proj": torch.full(
+                            (64, 64), 0.125, dtype=torch.bfloat16
+                        ),
+                        "model.layers.0.mlp.experts.down_proj": torch.full(
+                            (24, 64, 32), -0.0625, dtype=torch.bfloat16
+                        ),
+                        "model.layers.2.mlp.experts.down_proj": torch.full(
+                            (24, 64, 32), 0.25, dtype=torch.bfloat16
+                        ),
+                    },
+                    str(ov_path),
+                    metadata={"format": "pt"},
+                )
+                with (
+                    InMemorySafetensorsOverlayGuard(eager_model, ov_path, is_delta=True) as g_e,
+                    InMemorySafetensorsOverlayGuard(control_mmap, ov_path, is_delta=True) as g_c,
+                    InMemorySafetensorsOverlayGuard(witness_pinned, ov_path, is_delta=True) as g_w,
+                    torch.no_grad(),
+                ):
+                    e_guard = run_48_visit_pass(eager_model, prefill_ids[:, :6]).logits
+                    c_guard = run_48_visit_pass(control_mmap, prefill_ids[:, :6]).logits
+                    w_guard = run_48_visit_pass(witness_pinned, prefill_ids[:, :6]).logits
+                    assert e_guard is not None and c_guard is not None and w_guard is not None
+                    self.assertEqual(float((w_guard.float() - c_guard.float()).abs().max().item()), 0.0)
+                    self.assertEqual(float((w_guard.float() - e_guard.float()).abs().max().item()), 0.0)
+                    self.assertGreater(
+                        float((w_guard.float() - w_pre.logits[:, :6].float()).abs().max().item()),
+                        0.0,
+                    )
+                self.assertTrue(g_e.bit_exact_restored)
+                self.assertTrue(g_c.bit_exact_restored)
+                self.assertTrue(g_w.bit_exact_restored)
+                self.assertEqual(g_w.max_restore_abs_diff, 0.0)
+            finally:
+                for mdl in (control_mmap, witness_pinned):
+                    pool = getattr(mdl, "_portia_lazy_shard_pool", None)
+                    if pool is not None:
+                        pool.close()
+
+    def test_cpu_pinned_compressed_slabs_bit_exact_parity_overlays_and_tiling(self) -> None:
+        self._run_pinned_parity_overlays_and_tiling_on_device("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA device not available")
+    def test_cuda_pinned_compressed_slabs_bit_exact_parity_overlays_and_tiling(self) -> None:
+        self._run_pinned_parity_overlays_and_tiling_on_device("cuda:0")
+
+    def test_pinned_forward_makes_zero_get_slice_calls(self) -> None:
+        """[Witness vs Control]: With `PORTIA_EXPERT_GPU_CACHE_MB=0` (every forward dequantizes live),
+        unpinned `[Control]` invokes `get_slice` during forward passes while pinned `[Witness]` makes
+        `0` `get_slice` calls across mount, prefill, decode, and overlay cycles."""
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_zero_slice"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=18, num_experts_per_tok=4)
+
+            orig_get_slice = MmapShardHandlePool.get_slice
+            slice_calls = 0
+
+            def _counting_get_slice(pool_self: MmapShardHandlePool, shard_path: Path, key: str):
+                nonlocal slice_calls
+                slice_calls += 1
+                return orig_get_slice(pool_self, shard_path, key)
+
+            tokens = torch.tensor([[3, 9, 15, 27, 42, 68, 91, 120, 144, 188]], dtype=torch.long)
+
+            with (
+                patch.object(MmapShardHandlePool, "get_slice", _counting_get_slice),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_PIN_COMPRESSED_GPU": "0",
+                        "PORTIA_EXPERT_GPU_CACHE_MB": "0",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+            ):
+                ctrl_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+                try:
+                    slice_calls = 0
+                    with torch.no_grad():
+                        ctrl_out = run_48_visit_pass(ctrl_mdl, tokens, use_cache=True)
+                    self.assertGreater(slice_calls, 0)
+                finally:
+                    ctrl_mdl._portia_lazy_shard_pool.close()
+
+            slice_calls = 0
+            with (
+                patch.object(MmapShardHandlePool, "get_slice", _counting_get_slice),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_PIN_COMPRESSED_GPU": "1",
+                        "PORTIA_PIN_COMPRESSED_ALLOW_CPU": "1",
+                        "PORTIA_EXPERT_GPU_CACHE_MB": "0",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+            ):
+                wit_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+                try:
+                    self.assertEqual(slice_calls, 0)
+                    wit_pool: MmapShardHandlePool = wit_mdl._portia_lazy_shard_pool
+                    with (
+                        patch.object(
+                            wit_pool,
+                            "get_slice",
+                            side_effect=AssertionError("unexpected get_slice on pinned compressed layer"),
+                        ),
+                        torch.no_grad(),
+                    ):
+                        wit_out = run_48_visit_pass(wit_mdl, tokens, use_cache=True)
+                        wit_dec = run_48_visit_pass(
+                            wit_mdl,
+                            torch.tensor([[55]], dtype=torch.long),
+                            cache=wit_out.cache,
+                            use_cache=True,
+                        )
+                        assert wit_dec.logits is not None
+                    self.assertEqual(slice_calls, 0)
+                    assert ctrl_out.logits is not None and wit_out.logits is not None
+                    self.assertEqual(
+                        float((wit_out.logits.float() - ctrl_out.logits.float()).abs().max().item()),
+                        0.0,
+                    )
+                finally:
+                    wit_mdl._portia_lazy_shard_pool.close()
+
+    def test_sub32g_vram_headroom_clamp_and_mid_load_graceful_fallback(self) -> None:
+        """Verify `should_pin_compressed_experts_on_gpu` `11.5 GiB` threshold, `< 32 GiB` post-pin
+        `4.5 GiB` free-VRAM LRU clamp, and `> 2.5 GiB` per-layer dynamic fallback guard."""
+        gib = 1024**3
+
+        # 1. `should_pin_compressed_experts_on_gpu` gating on mocked CUDA `mem_get_info`:
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(int(18.5 * gib), int(22.5 * gib))),
+        ):
+            for truthy in ("1", "true", "YES", "on"):
+                with patch.dict(os.environ, {"PORTIA_PIN_COMPRESSED_GPU": truthy}):
+                    self.assertTrue(should_pin_compressed_experts_on_gpu("cuda:0"))
+            for falsy in ("0", "false", "NO", "off", ""):
+                with patch.dict(os.environ, {"PORTIA_PIN_COMPRESSED_GPU": falsy}):
+                    self.assertFalse(should_pin_compressed_experts_on_gpu("cuda:0"))
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(int(11.2 * gib), int(16.0 * gib))),
+            patch.dict(os.environ, {"PORTIA_PIN_COMPRESSED_GPU": "1"}),
+        ):
+            self.assertFalse(should_pin_compressed_experts_on_gpu("cuda:0"))
+
+        # 2. `< 32 GiB` L4 `4.5 GiB` free-VRAM headroom clamp vs `>= 32 GiB` A100 unclamped:
+        req_4g = 4 * gib
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(int(6.5 * gib), int(22.5 * gib))),
+            patch.dict(os.environ, {"PORTIA_EXPERT_GPU_CACHE_MB": "4096"}),
+        ):
+            self.assertEqual(clamp_pinned_lazy_expert_cache_bytes(req_4g, "cuda:0"), 2 * gib)
+            self.assertEqual(resolve_lazy_expert_cache_bytes("cuda:0", pinned_on_gpu=True), 2 * gib)
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(int(4.2 * gib), int(22.5 * gib))),
+        ):
+            self.assertEqual(clamp_pinned_lazy_expert_cache_bytes(req_4g, "cuda:0"), 0)
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.mem_get_info", return_value=(int(6.5 * gib), 40 * gib)),
+        ):
+            self.assertEqual(clamp_pinned_lazy_expert_cache_bytes(req_4g, "cuda:0"), req_4g)
+
+        # 3. End-to-end `mount_lazy_compressed_experts`: post-pin L4 LRU shrink AND mid-load `<= 2.5 GiB` fallback:
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_vram_guards"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir)
+
+            with patch.dict(
+                os.environ,
+                {"PORTIA_LAZY_EXPERTS": "0", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"},
+            ):
+                eager_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+
+            # 3a. Simulated `22.5 GiB` L4 where free VRAM is `18.5 GiB` pre-pin and `6.25 GiB` post-pin:
+            l4_trace = iter(
+                [
+                    (int(18.5 * gib), int(22.5 * gib)),  # initial `should_pin_compressed_experts_on_gpu`
+                    (int(18.0 * gib), int(22.5 * gib)),  # L0 guard (> 2.5 GiB -> pins)
+                    (int(12.0 * gib), int(22.5 * gib)),  # L1 guard (> 2.5 GiB -> pins)
+                    (int(8.0 * gib), int(22.5 * gib)),   # L2 guard (> 2.5 GiB -> pins)
+                    (int(6.25 * gib), int(22.5 * gib)),  # post-pin `clamp_pinned_lazy_expert_cache_bytes`
+                ]
+            )
+            with (
+                patch("worker_common.lazy_experts._query_device_vram_bytes", side_effect=lambda _d: next(l4_trace)),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_PIN_COMPRESSED_GPU": "1",
+                        "PORTIA_EXPERT_GPU_CACHE_MB": "4096",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+            ):
+                clamped_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+            try:
+                self.assertTrue(all(clamped_mdl.model.layers[i].mlp.experts.is_pinned for i in range(3)))
+                self.assertEqual(
+                    clamped_mdl._portia_lazy_lru_cache.max_bytes,
+                    int(6.25 * gib) - int(4.5 * gib),
+                )
+            finally:
+                clamped_mdl._portia_lazy_shard_pool.close()
+
+            # 3b. Simulated mid-load VRAM drop below `2.5 GiB` before L2: L0 & L1 pin, L2 stays on CPU mmap!
+            low_vram_trace = iter(
+                [
+                    (int(14.0 * gib), int(22.5 * gib)),  # initial check (>= 11.5 GiB)
+                    (int(13.5 * gib), int(22.5 * gib)),  # L0 (> 2.5 GiB -> pins)
+                    (int(9.0 * gib), int(22.5 * gib)),   # L1 (> 2.5 GiB -> pins)
+                    (int(2.4 * gib), int(22.5 * gib)),   # L2 (<= 2.5 GiB -> graceful mmap fallback!)
+                    (int(2.4 * gib), int(22.5 * gib)),   # post-pin clamp (2.4 - 4.5 -> 0 LRU budget)
+                ]
+            )
+            with (
+                patch(
+                    "worker_common.lazy_experts._query_device_vram_bytes",
+                    side_effect=lambda _d: next(low_vram_trace),
+                ),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_PIN_COMPRESSED_GPU": "1",
+                        "PORTIA_EXPERT_GPU_CACHE_MB": "4096",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+            ):
+                mixed_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+            try:
+                self.assertTrue(mixed_mdl.model.layers[0].mlp.experts.is_pinned)
+                self.assertTrue(mixed_mdl.model.layers[1].mlp.experts.is_pinned)
+                self.assertFalse(mixed_mdl.model.layers[2].mlp.experts.is_pinned)
+                self.assertEqual(mixed_mdl._portia_lazy_lru_cache.max_bytes, 0)
+
+                toks = torch.tensor([[4, 12, 29, 55, 88, 131]], dtype=torch.long)
+                with torch.no_grad():
+                    e_out = run_48_visit_pass(eager_mdl, toks).logits
+                    m_out = run_48_visit_pass(mixed_mdl, toks).logits
+                    assert e_out is not None and m_out is not None
+                    self.assertEqual(float((m_out.float() - e_out.float()).abs().max().item()), 0.0)
+            finally:
+                mixed_mdl._portia_lazy_shard_pool.close()
 
 
 if __name__ == "__main__":

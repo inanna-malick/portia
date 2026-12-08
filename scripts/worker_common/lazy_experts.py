@@ -1,13 +1,16 @@
-"""Memory-mapped lazy `NVFP4` / `MXFP8` routed-expert execution (`MmapLazyCompressedExperts`)
-for running `26.4B` `Inkling-2-Mini` checkpoints on `< 48 GiB` VRAM workstations (`Seam 2.3`).
+"""Memory-mapped and GPU-pinned lazy `NVFP4` / `MXFP8` routed-expert execution
+(`MmapLazyCompressedExperts`) for running `26.4B` `Inkling-2-Mini` checkpoints on `< 48 GiB`
+VRAM workstations (`Seam 2.3`).
 
 Upstream `transformers`'s `Inkling2LoopDequantizeExperts` eagerly expands all `24 * 128` routed
 experts into `49.1 GiB` of dense `BF16` at checkpoint load time. `MmapLazyCompressedExperts`
-keeps the `14.59 GiB` compressed `.safetensors` shards zero-copy memory-mapped in the OS page
-cache (`safe_open(..., device="cpu")`), skips eager expert allocation during `from_pretrained`,
-maintains a bounded GPU LRU cache (`PORTIA_EXPERT_GPU_CACHE_MB`), and dequantizes + interleaves
-only the active routed experts (`<= 8` per decode token) on GPU with `0.0` `BF16` bit-drift
-relative to `Inkling2LoopDequantizeExperts` + `Interleave(dim=1)`.
+skips eager expert allocation during `from_pretrained`, optionally pins the `~9.73 GiB`
+compressed expert slabs in VRAM when `PORTIA_PIN_COMPRESSED_GPU=1` (falling back per-layer to
+zero-copy `.safetensors` CPU `mmap` slices if free VRAM drops `<= 2.5 GiB`), maintains a
+bounded `BF16` GPU LRU cache (`PORTIA_EXPERT_GPU_CACHE_MB`, clamped on `< 32 GiB` GPUs after
+pinning to preserve `>= 4.5 GiB` free VRAM headroom), and dequantizes + interleaves only the
+active routed experts (`<= 8` per decode token) on device with `0.0` `BF16` bit-drift relative
+to `Inkling2LoopDequantizeExperts` + `Interleave(dim=1)`.
 """
 from __future__ import annotations
 
@@ -54,8 +57,13 @@ _EXPERT_SHARD_KEY_RE = re.compile(
 )
 
 _VRAM_EAGER_THRESHOLD_BYTES: int = 48 * (1024**3)
+_PIN_MIN_INITIAL_FREE_VRAM_BYTES: int = int(11.5 * (1024**3))
+_PIN_MIN_LAYER_FREE_VRAM_BYTES: int = int(2.5 * (1024**3))
+_PIN_SUB32G_TOTAL_VRAM_THRESHOLD_BYTES: int = 32 * (1024**3)
+_PIN_SUB32G_HEADROOM_RESERVE_BYTES: int = int(4.5 * (1024**3))
 _DEFAULT_GPU_CACHE_MAX_MB: int = 8192
 _DEFAULT_CPU_CACHE_MAX_MB: int = 512
+_DEQUANT_EXPERT_TILE: int = 16
 _BMM_TOKEN_CHUNK: int = 16
 
 
@@ -65,6 +73,15 @@ def _cuda_sm_major_for_dev(dev: torch.device) -> int:
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     major, _ = torch.cuda.get_device_capability(idx)
     return int(major)
+
+
+def _query_device_vram_bytes(dev: torch.device) -> tuple[int, int] | None:
+    """Return `(free_bytes, total_bytes)` for an active CUDA device, or `None` on non-CUDA devices."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    target: torch.device | int = dev if dev.index is not None else torch.cuda.current_device()
+    free_b, total_b = torch.cuda.mem_get_info(target)
+    return int(free_b), int(total_b)
 
 
 def discover_safetensors_expert_index(checkpoint_dir: Path | str) -> dict[int, dict[str, tuple[Path, str]]]:
@@ -134,27 +151,79 @@ def should_enable_lazy_experts(
     return total_mem < _VRAM_EAGER_THRESHOLD_BYTES
 
 
+def should_pin_compressed_experts_on_gpu(
+    device: str | torch.device,
+    *,
+    allow_cpu: bool = False,
+) -> bool:
+    """Decide whether to pin compressed `NVFP4` / `MXFP8` expert slabs on `device` (`PORTIA_PIN_COMPRESSED_GPU`)."""
+    env_raw = os.environ.get("PORTIA_PIN_COMPRESSED_GPU", "").strip().lower()
+    if env_raw in ("", "0", "false", "no", "off"):
+        return False
+
+    dev = torch.device(device)
+    if env_raw in ("force", "always", "cpu"):
+        return bool(torch.cuda.is_available()) if dev.type == "cuda" else True
+
+    cpu_override = allow_cpu or os.environ.get("PORTIA_PIN_COMPRESSED_ALLOW_CPU", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if env_raw in ("1", "true", "yes", "on", "auto"):
+        vram = _query_device_vram_bytes(dev)
+        if vram is not None:
+            return vram[0] >= _PIN_MIN_INITIAL_FREE_VRAM_BYTES
+        if cpu_override and dev.type == "cpu":
+            return True
+    return False
+
+
+def clamp_pinned_lazy_expert_cache_bytes(
+    requested_bytes: int,
+    device: str | torch.device,
+) -> int:
+    """Cap BF16 LRU budget on `< 32 GiB` GPUs after pinning compressed slabs so `>= 4.5 GiB` free VRAM remains."""
+    req = max(0, int(requested_bytes))
+    vram = _query_device_vram_bytes(torch.device(device))
+    if vram is None:
+        return req
+    free_vram_after_pin, total_vram = vram
+    if total_vram >= _PIN_SUB32G_TOTAL_VRAM_THRESHOLD_BYTES:
+        return req
+    return min(req, max(0, free_vram_after_pin - _PIN_SUB32G_HEADROOM_RESERVE_BYTES))
+
+
 def resolve_lazy_expert_cache_bytes(
     device: str | torch.device,
     *,
     cache_mb_override: float | None = None,
+    pinned_on_gpu: bool = False,
 ) -> int:
     """Resolve bounded LRU byte budget (`PORTIA_EXPERT_GPU_CACHE_MB` or VRAM-aware default)."""
     if cache_mb_override is not None:
-        return max(0, int(float(cache_mb_override) * 1024 * 1024))
-    env_mb = os.environ.get("PORTIA_EXPERT_GPU_CACHE_MB", "").strip()
-    if env_mb:
-        return max(0, int(float(env_mb) * 1024 * 1024))
-
-    dev = torch.device(device)
-    if dev.type == "cuda" and torch.cuda.is_available():
-        idx = dev.index if dev.index is not None else torch.cuda.current_device()
-        total_vram = int(torch.cuda.get_device_properties(idx).total_memory)
-        headroom = total_vram - int(4.2 * (1024**3))
-        if headroom <= 0:
-            return 0
-        return min(_DEFAULT_GPU_CACHE_MAX_MB * 1024 * 1024, int(headroom * 0.75))
-    return _DEFAULT_CPU_CACHE_MAX_MB * 1024 * 1024
+        requested = max(0, int(float(cache_mb_override) * 1024 * 1024))
+    else:
+        env_mb = os.environ.get("PORTIA_EXPERT_GPU_CACHE_MB", "").strip()
+        if env_mb:
+            requested = max(0, int(float(env_mb) * 1024 * 1024))
+        else:
+            dev = torch.device(device)
+            if dev.type == "cuda" and torch.cuda.is_available():
+                idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                total_vram = int(torch.cuda.get_device_properties(idx).total_memory)
+                headroom = total_vram - int(4.2 * (1024**3))
+                requested = (
+                    0
+                    if headroom <= 0
+                    else min(_DEFAULT_GPU_CACHE_MAX_MB * 1024 * 1024, int(headroom * 0.75))
+                )
+            else:
+                requested = _DEFAULT_CPU_CACHE_MAX_MB * 1024 * 1024
+    if pinned_on_gpu:
+        return clamp_pinned_lazy_expert_cache_bytes(requested, device)
+    return requested
 
 
 class LazyExpertLruCache:
@@ -232,6 +301,13 @@ class LazyExpertLruCache:
         self._entries.clear()
         self.used_bytes = 0
 
+    def set_max_bytes(self, max_bytes: int) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        while self._entries and self.used_bytes > self.max_bytes:
+            _, (_, _, evicted_bytes) = self._entries.popitem(last=False)
+            self.used_bytes -= evicted_bytes
+            self.evictions += 1
+
 
 class MmapShardHandlePool:
     """Holds zero-copy CPU `safe_open` mmap handles and cached slice views across layers."""
@@ -288,8 +364,15 @@ def _deinterleave_w13_dim1(tensor_3d: torch.Tensor) -> torch.Tensor:
     return tensor_3d.reshape(m, two_i // 2, 2, d).transpose(1, 2).reshape(m, two_i, d).contiguous()
 
 
+def _index_select_dim0(slab: torch.Tensor, idx_t: torch.Tensor) -> torch.Tensor:
+    """Bit-preserving `dim=0` `index_select` supporting `float8_e4m3fn` across CPU and CUDA."""
+    if slab.dtype == torch.float8_e4m3fn:
+        return slab.view(torch.uint8).index_select(0, idx_t).view(torch.float8_e4m3fn)
+    return slab.index_select(0, idx_t)
+
+
 class MmapLazyCompressedExperts(nn.Module):
-    """On-demand GPU dequantizing expert bank backed by zero-copy `.safetensors` mmap slices."""
+    """On-demand GPU dequantizing expert bank backed by pinned compressed slabs or zero-copy `.safetensors` mmap slices."""
 
     _is_portia_lazy_experts: bool = True
 
@@ -303,6 +386,7 @@ class MmapLazyCompressedExperts(nn.Module):
         lru_cache: LazyExpertLruCache,
         target_device: str | torch.device,
         target_dtype: torch.dtype,
+        pin_compressed: bool | None = None,
     ) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
@@ -312,26 +396,38 @@ class MmapLazyCompressedExperts(nn.Module):
         self.act_fn = orig_experts.act_fn
         self._orig_apply_gate = orig_experts._apply_gate
         self._shard_pool = shard_pool
+        self._layer_fields: dict[str, tuple[Path, str]] = dict(layer_fields)
         self._cache = lru_cache
         self.target_device = torch.device(target_device)
         self.target_dtype = target_dtype
 
         self._gate_up_overlays: dict[int, torch.Tensor] = {}
         self._down_overlays: dict[int, torch.Tensor] = {}
+        self._pinned_w13: torch.Tensor | None = None
+        self._pinned_w13_scale: torch.Tensor | None = None
+        self._pinned_w2: torch.Tensor | None = None
+        self._pinned_w2_scale: torch.Tensor | None = None
 
-        if "w13_weight" in layer_fields and "w13_weight_scale" in layer_fields:
-            self._w13_slice = shard_pool.get_slice(*layer_fields["w13_weight"])
-            self._w13_scale_slice = shard_pool.get_slice(*layer_fields["w13_weight_scale"])
-            self._w2_slice = shard_pool.get_slice(*layer_fields["w2_weight"])
-            self._w2_scale_slice = shard_pool.get_slice(*layer_fields["w2_weight_scale"])
+        if "w13_weight" in self._layer_fields and "w13_weight_scale" in self._layer_fields:
+            for req_key in ("w2_weight", "w2_weight_scale"):
+                if req_key not in self._layer_fields:
+                    raise KeyError(f"Layer {layer_idx} missing {req_key} in safetensors index")
+            self._w13_field_key = "w13_weight"
+            self._w13_scale_field_key: str | None = "w13_weight_scale"
+            self._w2_field_key = "w2_weight"
+            self._w2_scale_field_key: str | None = "w2_weight_scale"
             self._w13_needs_interleave = True
 
-            if "w13_weight_amax" in layer_fields:
+            if "w13_weight_amax" in self._layer_fields:
                 self.compression_format = "nvfp4"
-                self._raw_w13_amax = shard_pool.get_tensor(*layer_fields["w13_weight_amax"]).detach().cpu()
-                self._raw_w13_denom = shard_pool.get_tensor(*layer_fields["w13_weight_outer_scale_denominator"]).detach().cpu()
-                self._raw_w2_amax = shard_pool.get_tensor(*layer_fields["w2_weight_amax"]).detach().cpu()
-                self._raw_w2_denom = shard_pool.get_tensor(*layer_fields["w2_weight_outer_scale_denominator"]).detach().cpu()
+                self._raw_w13_amax = shard_pool.get_tensor(*self._layer_fields["w13_weight_amax"]).detach().cpu()
+                self._raw_w13_denom = (
+                    shard_pool.get_tensor(*self._layer_fields["w13_weight_outer_scale_denominator"]).detach().cpu()
+                )
+                self._raw_w2_amax = shard_pool.get_tensor(*self._layer_fields["w2_weight_amax"]).detach().cpu()
+                self._raw_w2_denom = (
+                    shard_pool.get_tensor(*self._layer_fields["w2_weight_outer_scale_denominator"]).detach().cpu()
+                )
             else:
                 self.compression_format = "mxfp8"
                 self._raw_w13_amax = None
@@ -340,33 +436,103 @@ class MmapLazyCompressedExperts(nn.Module):
                 self._raw_w2_denom = None
         else:
             self.compression_format = "dense"
-            if "gate_up_proj" in layer_fields:
-                self._w13_slice = shard_pool.get_slice(*layer_fields["gate_up_proj"])
+            if "gate_up_proj" in self._layer_fields:
+                self._w13_field_key = "gate_up_proj"
                 self._w13_needs_interleave = False
-            elif "w13_weight" in layer_fields:
-                self._w13_slice = shard_pool.get_slice(*layer_fields["w13_weight"])
+            elif "w13_weight" in self._layer_fields:
+                self._w13_field_key = "w13_weight"
                 self._w13_needs_interleave = True
             else:
                 raise KeyError(f"Layer {layer_idx} missing w13_weight / gate_up_proj in safetensors index")
 
-            if "down_proj" in layer_fields:
-                self._w2_slice = shard_pool.get_slice(*layer_fields["down_proj"])
-            elif "w2_weight" in layer_fields:
-                self._w2_slice = shard_pool.get_slice(*layer_fields["w2_weight"])
+            if "down_proj" in self._layer_fields:
+                self._w2_field_key = "down_proj"
+            elif "w2_weight" in self._layer_fields:
+                self._w2_field_key = "w2_weight"
             else:
                 raise KeyError(f"Layer {layer_idx} missing w2_weight / down_proj in safetensors index")
 
-            self._w13_scale_slice = None
-            self._w2_scale_slice = None
+            self._w13_scale_field_key = None
+            self._w2_scale_field_key = None
             self._raw_w13_amax = None
             self._raw_w13_denom = None
             self._raw_w2_amax = None
             self._raw_w2_denom = None
 
+        want_pin = (
+            should_pin_compressed_experts_on_gpu(self.target_device)
+            if pin_compressed is None
+            else bool(pin_compressed)
+        )
+        if want_pin and self.compression_format in ("nvfp4", "mxfp8"):
+            self._try_pin_compressed_slabs()
+
         self._e2m1_byte_lut: torch.Tensor | None = None
         self._w13_factor: torch.Tensor | None = None
         self._w2_factor: torch.Tensor | None = None
         self._rebuild_device_tables()
+
+    @property
+    def is_pinned(self) -> bool:
+        return (
+            self._pinned_w13 is not None
+            and self._pinned_w13_scale is not None
+            and self._pinned_w2 is not None
+            and self._pinned_w2_scale is not None
+        )
+
+    @property
+    def pinned_bytes(self) -> int:
+        if not self.is_pinned:
+            return 0
+        return sum(
+            int(t.numel() * t.element_size())
+            for t in (self._pinned_w13, self._pinned_w13_scale, self._pinned_w2, self._pinned_w2_scale)
+            if t is not None
+        )
+
+    def _clear_pinned_slabs(self) -> None:
+        self._pinned_w13 = None
+        self._pinned_w13_scale = None
+        self._pinned_w2 = None
+        self._pinned_w2_scale = None
+
+    def _load_one_pinned_slab(self, field_key: str, dev: torch.device) -> torch.Tensor:
+        cpu_t = self._shard_pool.get_tensor(*self._layer_fields[field_key])
+        if dev.type == "cpu":
+            return cpu_t.detach().contiguous()
+        dev_t = cpu_t.to(device=dev, non_blocking=False).contiguous()
+        del cpu_t
+        return dev_t
+
+    def _try_pin_compressed_slabs(self) -> bool:
+        if self.compression_format not in ("nvfp4", "mxfp8"):
+            return False
+        dev = self.target_device
+        vram = _query_device_vram_bytes(dev)
+        if vram is not None and vram[0] <= _PIN_MIN_LAYER_FREE_VRAM_BYTES:
+            return False
+        if dev.type == "cuda" and not torch.cuda.is_available():
+            return False
+        assert self._w13_scale_field_key is not None and self._w2_scale_field_key is not None
+        try:
+            w13 = self._load_one_pinned_slab(self._w13_field_key, dev)
+            w13_s = self._load_one_pinned_slab(self._w13_scale_field_key, dev)
+            w2 = self._load_one_pinned_slab(self._w2_field_key, dev)
+            w2_s = self._load_one_pinned_slab(self._w2_scale_field_key, dev)
+        except torch.cuda.OutOfMemoryError:
+            self._clear_pinned_slabs()
+            if dev.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return False
+        self._pinned_w13 = w13
+        self._pinned_w13_scale = w13_s
+        self._pinned_w2 = w2
+        self._pinned_w2_scale = w2_s
+        return True
+
+    def _resolve_unpinned_slice(self, field_key: str) -> Any:
+        return self._shard_pool.get_slice(*self._layer_fields[field_key])
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._orig_apply_gate(gate_up)
@@ -400,8 +566,29 @@ class MmapLazyCompressedExperts(nn.Module):
         new_dt = dtype if dtype is not None else self.target_dtype
         if new_dev == self.target_device and new_dt == self.target_dtype:
             return
+        dev_changed = new_dev != self.target_device
+        was_pinned = self.is_pinned
         self.target_device = new_dev
         self.target_dtype = new_dt
+        if dev_changed and was_pinned:
+            vram = _query_device_vram_bytes(new_dev)
+            can_move = new_dev.type == "cpu" or (
+                vram is not None and vram[0] > _PIN_MIN_LAYER_FREE_VRAM_BYTES
+            )
+            if can_move:
+                try:
+                    assert self._pinned_w13 is not None and self._pinned_w13_scale is not None
+                    assert self._pinned_w2 is not None and self._pinned_w2_scale is not None
+                    self._pinned_w13 = self._pinned_w13.to(device=new_dev).contiguous()
+                    self._pinned_w13_scale = self._pinned_w13_scale.to(device=new_dev).contiguous()
+                    self._pinned_w2 = self._pinned_w2.to(device=new_dev).contiguous()
+                    self._pinned_w2_scale = self._pinned_w2_scale.to(device=new_dev).contiguous()
+                except torch.cuda.OutOfMemoryError:
+                    self._clear_pinned_slabs()
+                    if new_dev.type == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            else:
+                self._clear_pinned_slabs()
         self._rebuild_device_tables()
         for k, v in list(self._gate_up_overlays.items()):
             self._gate_up_overlays[k] = v.to(device=new_dev, dtype=new_dt).contiguous()
@@ -418,33 +605,53 @@ class MmapLazyCompressedExperts(nn.Module):
     ) -> torch.Tensor:
         if device != self.target_device:
             self.sync_device_and_dtype(device=device)
-        if device.type == "cuda" and len(expert_ids) > 16:
+        if len(expert_ids) > _DEQUANT_EXPERT_TILE:
             return torch.cat(
                 [
-                    self._dequantize_proj_batch(expert_ids[i : i + 16], is_down=is_down, device=device)
-                    for i in range(0, len(expert_ids), 16)
+                    self._dequantize_proj_batch(
+                        expert_ids[i : i + _DEQUANT_EXPERT_TILE],
+                        is_down=is_down,
+                        device=device,
+                    )
+                    for i in range(0, len(expert_ids), _DEQUANT_EXPERT_TILE)
                 ],
                 dim=0,
             )
         dt = self.target_dtype
         m = len(expert_ids)
-        w_slice = self._w2_slice if is_down else self._w13_slice
-        w_cpu = torch.stack([w_slice[e] for e in expert_ids], dim=0)
 
         if self.compression_format == "dense":
+            w_slice = self._resolve_unpinned_slice(self._w2_field_key if is_down else self._w13_field_key)
+            w_cpu = torch.stack([w_slice[e] for e in expert_ids], dim=0)
             out = w_cpu.to(device=device, dtype=dt, non_blocking=(device.type == "cuda"))
             if not is_down and self._w13_needs_interleave:
                 out = _deinterleave_w13_dim1(out)
             return out.contiguous()
 
-        s_slice = self._w2_scale_slice if is_down else self._w13_scale_slice
-        assert s_slice is not None
-        s_cpu = torch.stack([s_slice[e] for e in expert_ids], dim=0)
-        non_block = device.type == "cuda"
-        w_dev = w_cpu.to(device=device, non_blocking=non_block)
-        s_dev = s_cpu.to(device=device, non_blocking=non_block)
-        rows = int(w_dev.shape[1])
+        pinned_w = self._pinned_w2 if is_down else self._pinned_w13
+        pinned_s = self._pinned_w2_scale if is_down else self._pinned_w13_scale
+        idx_t: torch.Tensor | None = None
+        if (
+            pinned_w is not None
+            and pinned_s is not None
+            and pinned_w.device == device
+            and pinned_s.device == device
+        ):
+            idx_t = torch.tensor(expert_ids, dtype=torch.long, device=device)
+            w_dev = _index_select_dim0(pinned_w, idx_t)
+            s_dev = _index_select_dim0(pinned_s, idx_t)
+        else:
+            w_slice = self._resolve_unpinned_slice(self._w2_field_key if is_down else self._w13_field_key)
+            s_key = self._w2_scale_field_key if is_down else self._w13_scale_field_key
+            assert s_key is not None
+            s_slice = self._resolve_unpinned_slice(s_key)
+            w_cpu = torch.stack([w_slice[e] for e in expert_ids], dim=0)
+            s_cpu = torch.stack([s_slice[e] for e in expert_ids], dim=0)
+            non_block = device.type == "cuda"
+            w_dev = w_cpu.to(device=device, non_blocking=non_block)
+            s_dev = s_cpu.to(device=device, non_blocking=non_block)
 
+        rows = int(w_dev.shape[1])
         if self.compression_format == "mxfp8":
             cols = int(w_dev.shape[2])
             block_scale = s_dev.to(dt).float()
@@ -456,7 +663,8 @@ class MmapLazyCompressedExperts(nn.Module):
             cols = int(w_dev.shape[2]) * 2
             factor_full = self._w2_factor if is_down else self._w13_factor
             assert factor_full is not None
-            idx_t = torch.tensor(expert_ids, dtype=torch.long, device=device)
+            if idx_t is None:
+                idx_t = torch.tensor(expert_ids, dtype=torch.long, device=device)
             factor_sub = factor_full.index_select(0, idx_t)
             codes = w_dev.to(torch.uint8).long()
             block_scale = s_dev.to(dt).float()
@@ -710,6 +918,7 @@ def mount_lazy_compressed_experts(
     device: str | torch.device,
     dtype: torch.dtype | None = None,
     cache_mb_override: float | None = None,
+    pin_compressed: bool | None = None,
 ) -> tuple[MmapShardHandlePool, LazyExpertLruCache]:
     """Replace `layer.mlp.experts` across `Inkling2Loop` with `MmapLazyCompressedExperts`."""
     from .checkpoint import unwrap_inkling_text_model
@@ -734,9 +943,17 @@ def mount_lazy_compressed_experts(
         eff_dtype = dtype
 
     shard_pool = MmapShardHandlePool()
-    lru_cache = LazyExpertLruCache(
-        resolve_lazy_expert_cache_bytes(dev, cache_mb_override=cache_mb_override)
+    requested_cache_bytes = resolve_lazy_expert_cache_bytes(
+        dev, cache_mb_override=cache_mb_override, pinned_on_gpu=False
     )
+    lru_cache = LazyExpertLruCache(requested_cache_bytes)
+    pin_enabled = (
+        should_pin_compressed_experts_on_gpu(dev)
+        if pin_compressed is None
+        else bool(pin_compressed)
+    )
+    any_pinned = False
+    all_pinned = len(layers) > 0
 
     for layer_idx, layer in enumerate(layers):
         orig_exp = layer.mlp.experts
@@ -748,8 +965,20 @@ def mount_lazy_compressed_experts(
             lru_cache=lru_cache,
             target_device=dev,
             target_dtype=eff_dtype,
+            pin_compressed=pin_enabled,
         )
+        any_pinned = any_pinned or lazy_exp.is_pinned
+        all_pinned = all_pinned and lazy_exp.is_pinned
         layer.mlp.experts = lazy_exp
+
+    if any_pinned:
+        lru_cache.set_max_bytes(
+            clamp_pinned_lazy_expert_cache_bytes(requested_cache_bytes, dev)
+        )
+    if all_pinned:
+        # Release CPU `.safetensors` mmap handles once every layer is GPU/device-pinned;
+        # `MmapShardHandlePool` re-opens lazily if a future device move drops back to mmap.
+        shard_pool.close()
 
     text_model._portia_lazy_shard_pool = shard_pool  # type: ignore[attr-defined]
     text_model._portia_lazy_lru_cache = lru_cache  # type: ignore[attr-defined]
