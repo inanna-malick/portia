@@ -28,6 +28,7 @@ OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
 
 D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "mid_knew_late_overwrote", "global_gqa_span_attn", "global_gqa_span_observed",
+    "global_gqa_harness_attn", "global_gqa_harness_observed",
     "receptor_visit_48", "router_observed",
 )
 
@@ -228,6 +229,7 @@ def load_visit48_from_d1_bundle(
     top_k_coda: int = 5,
     skeleton_path: Path | str | None = None,
     require_skeleton: bool = False,
+    v_emb: Any | None = None,
 ) -> Visit48SidecarBundle:
     """Reconstruct a `Visit48SidecarBundle` from a `D1` `Parquet ⋈ states.safetensors` bundle,
     using exact `inkling_skeleton.safetensors` `model.norm.weight` + `30 * tanh(z / 30)` Coda-Lens,
@@ -373,8 +375,25 @@ def load_visit48_from_d1_bundle(
             raise ValueError(f"states.safetensors in {root} must pair d1_captured_lm_head_token_ids and d1_captured_lm_head_rows")
         cap_lm_tids = sf.get_tensor("d1_captured_lm_head_token_ids").to(torch.int32) if "d1_captured_lm_head_token_ids" in st_keys else None
         cap_lm_rows = sf.get_tensor("d1_captured_lm_head_rows").float() if "d1_captured_lm_head_rows" in st_keys else None
+        st_v_emb = None
+        for emb_k in ("v_emb", "inputs_embeds"):
+            if emb_k in st_keys:
+                raw_ve = sf.get_tensor(emb_k).float()
+                if raw_ve.ndim == 2 and int(raw_ve.shape[0]) >= max(sel_ids) + 1:
+                    st_v_emb = raw_ve.index_select(0, torch.tensor(sel_ids, dtype=torch.long))
+                elif raw_ve.ndim == 3 and int(raw_ve.shape[1]) >= max(sel_ids) + 1:
+                    st_v_emb = raw_ve[0].index_select(0, torch.tensor(sel_ids, dtype=torch.long))
+                break
+
+    from .lenses import _compute_5tower_block_mix, _parse_clause_span_index
 
     d_hidden = int(hidden_48.shape[-1])
+    v_emb_tok = None
+    if v_emb is not None:
+        ve_t = torch.as_tensor(v_emb, dtype=torch.float32)
+        v_emb_tok = ve_t.index_select(0, torch.tensor(sel_ids, dtype=torch.long)) if (ve_t.ndim == 2 and int(ve_t.shape[0]) != n_toks and int(ve_t.shape[0]) >= max(sel_ids) + 1) else ve_t.reshape(n_toks, d_hidden)
+    elif st_v_emb is not None and tuple(st_v_emb.shape) == (n_toks, d_hidden):
+        v_emb_tok = st_v_emb
     step_to_row = {s: idx for idx, s in enumerate(visit_steps)}
     anchor_to_col = {aid: col for col, aid in enumerate(sel_ids)}
 
@@ -421,7 +440,29 @@ def load_visit48_from_d1_bundle(
     unforced_positions = [i for i, v in enumerate(unforced_flags) if v == 1]
     first_unforced_locus = int(unforced_positions[0]) if unforced_positions else -1
 
-    # ── 1. Coda-Lens, Sublayer DLA, & `mid_knew_late_overwrote` ──────────────────
+    # ── 1. Exact `5`-Tower `BlockAttnRes` Softmax (`[v_emb, v05, v11/v23/v35, v41, partial/v47]`) ──
+    block_alpha = torch.zeros((n_visits, n_toks, 5), dtype=torch.float32)
+    has_skeleton_blk = False
+    final_mixed_h: torch.Tensor | None = None
+    for v_row, v_step in enumerate(visit_steps):
+        l_idx = _visit_to_layer_idx(v_step)
+        is_final_v = v_step == visit_steps[-1] and "model.final_input.query" in sk_tensors
+        q_key = "model.final_input.query" if is_final_v else f"model.layers.{l_idx}.mlp_input.query"
+        n_key = "model.final_input.norm.weight" if is_final_v else f"model.layers.{l_idx}.mlp_input.norm.weight"
+        if skeleton_dict is None or q_key not in sk_tensors:
+            continue
+        has_skeleton_blk = True
+        alpha_v, mixed_v = _compute_5tower_block_mix(
+            v_step, hidden_48[v_row], hidden_48, step_to_row,
+            sk_tensors[q_key], sk_tensors.get(n_key), v_emb=v_emb_tok,
+        )
+        block_alpha[v_row] = alpha_v
+        if is_final_v:
+            final_mixed_h = mixed_v
+
+    block_source = "skeleton_block_attn_res_queries" if has_skeleton_blk else "unavailable_no_skeleton"
+
+    # ── 2. Coda-Lens, Sublayer DLA, & `mid_knew_late_overwrote` ──────────────────
     h_prev = torch.cat([torch.zeros_like(hidden_48[:1]), hidden_48[:-1]], dim=0)
     step_delta = hidden_48 - h_prev
 
@@ -464,7 +505,10 @@ def load_visit48_from_d1_bundle(
                 spec_tids = torch.cat([spec_tids, torch.tensor(extra_ids, dtype=torch.int32)], dim=0)
                 spec_lm_w = torch.cat([spec_lm_w, torch.stack(extra_rows, dim=0)], dim=0)
         k_eff = min(k_coda, int(spec_lm_w.shape[0]))
-        h_normed_all = _apply_rmsnorm(hidden_48, final_norm_w)
+        h_for_coda = hidden_48.clone()
+        if final_mixed_h is not None:
+            h_for_coda[-1] = final_mixed_h
+        h_normed_all = _apply_rmsnorm(h_for_coda, final_norm_w)
         raw_logits_all = torch.matmul(h_normed_all, spec_lm_w.T)
         capped_logits_all = torch.tanh(raw_logits_all / INKLING_LOGIT_SOFTCAP) * INKLING_LOGIT_SOFTCAP
         top_vals, top_pos = torch.topk(capped_logits_all, k=k_eff, dim=-1)
@@ -617,94 +661,44 @@ def load_visit48_from_d1_bundle(
                 else:
                     msg_gate_norms[v_row, :, ch_i] = msg_c.norm(dim=-1)
 
-    msg_source = (
-        "skeleton_message_attn_res_and_controllers"
-        if has_skeleton_msg
-        else "unavailable_no_skeleton"
-    )
+    msg_source = "skeleton_message_attn_res_and_controllers" if has_skeleton_msg else "unavailable_no_skeleton"
 
-    # ── 3. Exact `5`-Tower `BlockAttnRes` Softmax (`mlp_input.query` / `final_input.query`) ──
-    block_alpha = torch.zeros((n_visits, n_toks, 5), dtype=torch.float32)
-    has_skeleton_blk = False
-    for v_row, v_step in enumerate(visit_steps):
-        l_idx = _visit_to_layer_idx(v_step)
-        is_final_v = v_step == visit_steps[-1] and "model.final_input.query" in sk_tensors
-        q_key = "model.final_input.query" if is_final_v else f"model.layers.{l_idx}.mlp_input.query"
-        n_key = (
-            "model.final_input.norm.weight"
-            if is_final_v
-            else f"model.layers.{l_idx}.mlp_input.norm.weight"
-        )
-        if skeleton_dict is None or q_key not in sk_tensors:
-            continue
-
-        cand_steps = [
-            5 if v_step > 5 else None,
-            (35 if v_step > 35 else (23 if v_step > 23 else (11 if v_step > 11 else None))),
-            (41 if v_step > 41 else (29 if v_step > 29 else (17 if v_step > 17 else None))),
-            42 if v_step > 42 else None,
-        ]
-        active_slots: list[int] = []
-        tower_tensors: list[torch.Tensor] = []
-        for slot_i, b_step in enumerate(cand_steps):
-            if b_step is not None and b_step in step_to_row:
-                active_slots.append(slot_i)
-                tower_tensors.append(hidden_48[step_to_row[b_step]])
-        active_slots.append(4)
-        tower_tensors.append(hidden_48[v_row])
-        stacked_towers = torch.stack(tower_tensors, dim=1)  # [T, n_active, D]
-
-        has_skeleton_blk = True
-        normed_t = _apply_rmsnorm(stacked_towers, sk_tensors.get(n_key))
-        q_vec = sk_tensors[q_key].float().reshape(-1, d_hidden)[0]
-        logits_t = torch.matmul(normed_t, q_vec) * (d_hidden**-0.5)
-        weights_t = F.softmax(logits_t, dim=-1)
-
-        for local_i, canonical_slot in enumerate(active_slots):
-            block_alpha[v_row, :, canonical_slot] = weights_t[:, local_i]
-
-    block_source = (
-        "skeleton_block_attn_res_queries"
-        if has_skeleton_blk
-        else "unavailable_no_skeleton"
-    )
-
-    # ── 4. Router top-8 indices (`255 -> -1`) & `SoftcappedSwiGLU + ShortConv` 2-hop receptor ──
+    # ── 4. Router top-8 indices (`255 -> -1`, sorted descending by weight) & 2-hop receptor ──
     router_topk_idx = torch.full((n_visits, n_toks, 8), -1, dtype=torch.int32)
     router_tau8_48 = torch.zeros((n_visits, n_toks, 8), dtype=torch.float32)
     router_observed = torch.zeros((n_visits, n_toks), dtype=torch.bool)
     if expert_path.is_file():
         ef_tbl = pq.read_table(expert_path)
         ef_cols = set(ef_tbl.column_names)
-        scalar_slot_cursor: dict[tuple[int, int], int] = {}
+        scalar_pairs: dict[tuple[int, int], list[tuple[int, float]]] = {}
         for ef_row in ef_tbl.to_pylist():
-            aid = int(ef_row["anchor_id"])
-            v_step = int(ef_row["visit_idx"])
+            aid, v_step = int(ef_row["anchor_id"]), int(ef_row["visit_idx"])
             if aid not in anchor_to_col or v_step not in step_to_row:
                 continue
-            r_i = step_to_row[v_step]
-            c_i = anchor_to_col[aid]
+            r_i, c_i = step_to_row[v_step], anchor_to_col[aid]
             if "top8_ids" in ef_cols and "top8_weights" in ef_cols:
                 router_observed[r_i, c_i] = True
-                raw_ids = list(ef_row["top8_ids"])[:8]
-                raw_w = list(ef_row["top8_weights"])[:8]
-                for k_i, (eid, ew) in enumerate(zip(raw_ids, raw_w)):
-                    eid_int = int(eid)
-                    router_topk_idx[r_i, c_i, k_i] = -1 if eid_int == D1_PAD_EXPERT_ID_U8 else eid_int
-                    router_tau8_48[r_i, c_i, k_i] = 0.0 if eid_int == D1_PAD_EXPERT_ID_U8 else float(ew)
+                pairs = sorted(
+                    (
+                        (int(eid), float(ew))
+                        for eid, ew in zip(list(ef_row["top8_ids"])[:8], list(ef_row["top8_weights"])[:8])
+                        if int(eid) != D1_PAD_EXPERT_ID_U8 and int(eid) >= 0
+                    ),
+                    key=lambda kv: (-kv[1], kv[0]),
+                )
+                for k_i, (eid_int, ew_f) in enumerate(pairs):
+                    router_topk_idx[r_i, c_i, k_i] = eid_int
+                    router_tau8_48[r_i, c_i, k_i] = ew_f
             elif "expert_id" in ef_cols and "gate_weight" in ef_cols:
                 router_observed[r_i, c_i] = True
-                cur_k = scalar_slot_cursor.get((r_i, c_i), 0)
-                if cur_k < 8:
-                    eid_int = int(ef_row["expert_id"])
-                    router_topk_idx[r_i, c_i, cur_k] = -1 if eid_int == D1_PAD_EXPERT_ID_U8 else eid_int
-                    router_tau8_48[r_i, c_i, cur_k] = float(ef_row["gate_weight"])
-                    scalar_slot_cursor[(r_i, c_i)] = cur_k + 1
-        router_source = (
-            "expert_fires.parquet"
-            if bool(router_observed.any().item())
-            else "expert_fires.parquet(empty)"
-        )
+                eid_int = int(ef_row["expert_id"])
+                if eid_int != D1_PAD_EXPERT_ID_U8 and eid_int >= 0:
+                    scalar_pairs.setdefault((r_i, c_i), []).append((eid_int, float(ef_row["gate_weight"])))
+        for (r_i, c_i), sp in scalar_pairs.items():
+            for k_i, (eid_int, ew_f) in enumerate(sorted(sp, key=lambda kv: (-kv[1], kv[0]))[:8]):
+                router_topk_idx[r_i, c_i, k_i] = eid_int
+                router_tau8_48[r_i, c_i, k_i] = ew_f
+        router_source = "expert_fires.parquet" if bool(router_observed.any().item()) else "expert_fires.parquet(empty)"
     elif skeleton_dict is not None:
         # Reconstruct router top-8 directly from `mlp.gate.weight` when `expert_fires.parquet` is absent:
         for v_row, v_step in enumerate(visit_steps):
@@ -757,26 +751,28 @@ def load_visit48_from_d1_bundle(
         for up_row in range(peak_v_row + 1):
             receptor_visit_48[up_row, col_i] = float(torch.dot(step_delta[up_row, col_i], u_rec_col).item())
 
-    # D1 records mass per span. An omitted cell is different from an observed zero.
-    global_gqa_span_attn = None
-    global_gqa_span_observed = None
+    # D1 records mass per span. Separate Task Spec (`clauses 0..1`) from Harness Boilerplate (`clauses 2+`).
+    global_gqa_span_attn = global_gqa_span_observed = None
+    global_gqa_harness_attn = global_gqa_harness_observed = None
     span_columns = {"self_prev_edits": 1, "live_traceback": 2, "sink": 3}
     if attn_path.is_file():
-        span_rows = []
+        span_rows: list[tuple[int, int, int, int, float]] = []
+        harness_rows: list[tuple[int, int, int, float]] = []
         for row in pq.read_table(attn_path).to_pylist():
-            anchor = int(row["anchor_id"])
-            visit = int(row["visit_idx"])
-            kind = str(row["span_kind"])
-            column = (
-                0
-                if (kind.startswith("goal_clause") or kind.startswith("clause_"))
-                else span_columns.get(kind)
-            )
-            if anchor in anchor_to_col and visit in GLOBAL_GQA_VISITS and column is not None:
-                span_rows.append((GLOBAL_GQA_VISITS.index(visit), int(row["head_id"]),
-                                  anchor_to_col[anchor], column, float(row["attn_mass"])))
-        if span_rows:
-            n_heads = max(head for _, head, _, _, _ in span_rows) + 1
+            anchor, visit, kind = int(row["anchor_id"]), int(row["visit_idx"]), str(row["span_kind"])
+            if anchor not in anchor_to_col or visit not in GLOBAL_GQA_VISITS:
+                continue
+            v_i, h_i, a_col, mass = GLOBAL_GQA_VISITS.index(visit), int(row["head_id"]), anchor_to_col[anchor], float(row["attn_mass"])
+            clause_idx = _parse_clause_span_index(kind)
+            if clause_idx is not None:
+                if clause_idx < 2:
+                    span_rows.append((v_i, h_i, a_col, 0, mass))
+                else:
+                    harness_rows.append((v_i, h_i, a_col, mass))
+            elif kind in span_columns:
+                span_rows.append((v_i, h_i, a_col, span_columns[kind], mass))
+        if span_rows or harness_rows:
+            n_heads = max([h for _, h, _, _, _ in span_rows] + [h for _, h, _, _ in harness_rows]) + 1
             shape = (len(GLOBAL_GQA_VISITS), n_heads, n_toks, 4)
             global_gqa_span_attn = torch.zeros(shape, dtype=torch.float32)
             global_gqa_span_observed = torch.zeros(shape, dtype=torch.bool)
@@ -784,6 +780,14 @@ def load_visit48_from_d1_bundle(
                 cell = (visit_idx, head, anchor_col, span_col)
                 global_gqa_span_attn[cell] += mass
                 global_gqa_span_observed[cell] = True
+            if harness_rows:
+                h_shape = (len(GLOBAL_GQA_VISITS), n_heads, n_toks)
+                global_gqa_harness_attn = torch.zeros(h_shape, dtype=torch.float32)
+                global_gqa_harness_observed = torch.zeros(h_shape, dtype=torch.bool)
+                for visit_idx, head, anchor_col, mass in harness_rows:
+                    h_cell = (visit_idx, head, anchor_col)
+                    global_gqa_harness_attn[h_cell] += mass
+                    global_gqa_harness_observed[h_cell] = True
     l23_source = ("attn_spans.parquet@v47" if global_gqa_span_observed is not None
                   and global_gqa_span_observed[-1].any() else "unavailable")
 
@@ -815,6 +819,9 @@ def load_visit48_from_d1_bundle(
     if global_gqa_span_attn is not None:
         tensors["global_gqa_span_attn"] = global_gqa_span_attn
         tensors["global_gqa_span_observed"] = global_gqa_span_observed
+    if global_gqa_harness_attn is not None:
+        tensors["global_gqa_harness_attn"] = global_gqa_harness_attn
+        tensors["global_gqa_harness_observed"] = global_gqa_harness_observed
     if cap_lm_tids is not None and cap_lm_rows is not None:
         tensors["d1_captured_lm_head_token_ids"] = cap_lm_tids
         tensors["d1_captured_lm_head_rows"] = cap_lm_rows.to(torch.bfloat16)

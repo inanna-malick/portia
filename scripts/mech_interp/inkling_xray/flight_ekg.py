@@ -42,6 +42,7 @@ def render_episode_flight_ekg(
     episode_id: str | None = None,
     turns_jsonl_path: Path | str | None = None,
     cartridge: str | None = None,
+    clause_token_spans: list[tuple[int, int]] | None = None,
 ) -> Path:
     """Render the `5`-panel `(48 Visits x Turns t0..t_now)` Episode-Horizon Activation EKG (`flight_ekg.png`):
     1. `Pass 1 / Pass 2 / Pass 3 / Coda` opcode margin map w/ `mid_knew_late_overwrote` markers,
@@ -94,7 +95,7 @@ def render_episode_flight_ekg(
 
     l1 = compute_patchscopes_and_dla_lens(bundle)
     l2 = compute_loop_visit_drift_and_message_gate_lens(bundle)
-    l4 = compute_block_attn_res_and_sink_lens(bundle)
+    l4 = compute_block_attn_res_and_sink_lens(bundle, clause_token_spans=clause_token_spans)
 
     v_labels = l1["visit_labels"]
     t_labels = l1["token_labels"]
@@ -109,9 +110,31 @@ def render_episode_flight_ekg(
     # Pull per-anchor scalar metadata (`v41_cos`, `orient_entropy`, `bounced`, `posture`) when D1 `anchors.parquet` exists:
     anchor_meta_rows = bundle.anchor_rows
     span_mean = l4["l23_span_mean"]
+    attn_harness = l4.get("l23_harness_mean")
     attn_spans_available = span_mean is not None
     if attn_spans_available:
-        attn_goal, attn_cw2, attn_tb, attn_sink = span_mean.T
+        attn_goal, attn_cw2, attn_tb, attn_sink = [arr.copy() for arr in span_mean.T]
+    elif turn_lookup:
+        # Reconstruct Task Spec (`clauses 0..1`) vs Harness Boilerplate (`clauses 2+`) from `turns_stream.jsonl` when `> 2` clauses:
+        goal_from_turns = np.full((n_cols,), np.nan, dtype=np.float32)
+        harness_from_turns = np.full((n_cols,), np.nan, dtype=np.float32)
+        for idx_c, a_row in enumerate(anchor_meta_rows[:n_cols]):
+            t_no = int(a_row.get("turn_id") if a_row.get("turn_id") is not None else a_row.get("turn_seq", idx_c))
+            cm = turn_lookup.get(t_no, {}).get("l23_clause_attn_mass")
+            if isinstance(cm, list) and cm:
+                goal_from_turns[idx_c] = float(sum(float(x) for x in cm[:2]))
+                if len(cm) > 2:
+                    harness_from_turns[idx_c] = float(sum(float(x) for x in cm[2:]))
+        if np.isfinite(goal_from_turns).any():
+            attn_spans_available = True
+            attn_goal = goal_from_turns
+            attn_cw2 = np.zeros((n_cols,), dtype=np.float32)
+            attn_tb = np.zeros((n_cols,), dtype=np.float32)
+            attn_sink = np.zeros((n_cols,), dtype=np.float32)
+            if np.isfinite(harness_from_turns).any():
+                attn_harness = harness_from_turns
+
+    has_harness_split = attn_harness is not None and bool(np.isfinite(attn_harness).any())
 
     # Relative `clause_attn_drop` flare detection (`prev - cur >= 0.15 OR cur <= 0.45 * prev`):
     drop_indices: list[int] = []
@@ -159,11 +182,16 @@ def render_episode_flight_ekg(
             posture_codes[idx_c] = 4
 
     if v41_row is not None:
-        raw_top1 = bundle.tensors["router_tau8_48"][v41_row, :, 0].float().cpu().numpy()
+        tau_v41 = bundle.tensors["router_tau8_48"][v41_row].float().cpu().numpy()
+        idx_v41 = bundle.tensors["router_topk_idx"][v41_row].cpu().numpy()
+        valid_mask = idx_v41 >= 0
+        has_valid = valid_mask.any(axis=-1)
+        masked_tau = np.where(valid_mask, tau_v41, -np.inf)
+        raw_top1 = np.where(has_valid, masked_tau.max(axis=-1), np.nan)
         if "router_observed" in bundle.tensors:
-            v41_router_obs = bundle.tensors["router_observed"][v41_row].cpu().numpy().astype(bool)
+            v41_router_obs = bundle.tensors["router_observed"][v41_row].cpu().numpy().astype(bool) & has_valid
         else:
-            v41_router_obs = bundle.tensors["router_topk_idx"][v41_row, :, 0].cpu().numpy() >= 0
+            v41_router_obs = has_valid
         top1_gate_w = np.where(v41_router_obs, raw_top1, np.nan).astype(np.float32)
         sidecar_gate = (
             bundle.tensors["sidecar_norm_48"][v41_row].float().cpu().numpy()
@@ -277,7 +305,7 @@ def render_episode_flight_ekg(
     ax3 = fig.add_subplot(gs[1, :])
     blk_final = bundle.tensors["block_alpha"][-1].float().cpu().numpy()  # [T, 5]
     tower_colors = ("#93c5fd", "#60a5fa", "#3b82f6", "#1d4ed8", "#312e81")
-    tower_names = ("Blk0(v05)", "Blk1(L11)", "Blk2(L17)", "Blk3(v42)", "Partial")
+    tower_names = ("T0(v_emb)", "T1(v05)", "T2(v35)", "T3(v41)", "T4(v47)")
     bottom = np.zeros((n_cols,), dtype=np.float32)
     for tw_i in range(5):
         vals = blk_final[:, tw_i]
@@ -300,10 +328,13 @@ def render_episode_flight_ekg(
     ax3.legend(h_l + h_r, lbl_l + lbl_r, loc="upper right", ncol=5, fontsize=7.2, framealpha=0.90)
     ax3.grid(axis="y", alpha=0.22)
 
-    # Panel 4 (Row 3, Full Width): Copy-Head (`self_prev_edits` CW-2) vs Goal-Clause (`L23` v47) Attention
+    # Panel 4 (Row 3, Full Width): Copy-Head (`self_prev_edits` CW-2) vs Task-Spec / Harness-Boilerplate (`L23` v47) Attention
     ax4 = fig.add_subplot(gs[2, :])
     if attn_spans_available:
-        ax4.plot(tx, attn_goal, marker="o", linewidth=2.0, color="#0284c7", label="Goal-Clause Mass (L23 v47)")
+        goal_lbl = "Task Spec Mass (clauses 0..1)" if has_harness_split else "Goal-Clause Mass (L23 v47)"
+        ax4.plot(tx, attn_goal, marker="o", linewidth=2.0, color="#0284c7", label=goal_lbl)
+        if has_harness_split and attn_harness is not None:
+            ax4.plot(tx, attn_harness, marker="D", linestyle="--", linewidth=1.6, color="#7c3aed", label="Harness Boilerplate (clauses 2+)")
         ax4.plot(tx, attn_cw2, marker="s", linewidth=1.8, color="#dc2626", label="Copy-Head PrevEdits (CW-2)")
         ax4.plot(tx, attn_tb, marker="^", linewidth=1.4, color="#d97706", label="Live Traceback")
         ax4.plot(tx, attn_sink, linestyle=":", linewidth=1.3, color="#6b7280", label="SinkProj Mass")
@@ -325,9 +356,11 @@ def render_episode_flight_ekg(
         ax4.set_ylabel("Post-Sink Attention Mass", fontsize=8.2)
         finite_g = attn_goal[np.isfinite(attn_goal)]
         finite_cw = attn_cw2[np.isfinite(attn_cw2)]
+        finite_hb = attn_harness[np.isfinite(attn_harness)] if (has_harness_split and attn_harness is not None) else np.array([], dtype=np.float32)
         peak_a4 = max(
             float(finite_g.max()) if finite_g.size > 0 else 0.1,
             float(finite_cw.max()) if finite_cw.size > 0 else 0.1,
+            float(finite_hb.max()) if finite_hb.size > 0 else 0.1,
         )
         ax4.set_ylim(-0.02, max(1.02, peak_a4 + 0.1))
         ax4.set_title("4. L23 (v47) Goal-Clause Grounding vs Copy-Head Overwrite (CW-2) & Relative Drop Flares", fontsize=9.5, fontweight="bold")

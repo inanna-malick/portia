@@ -43,4 +43,13 @@ from .coda import (
 
 from .capture import capture_visit48_safetensors
 
-from .patchscopes import run_patchscopes_three_passes
+from .patchscopes import (
+    CLOCK4_COORDS,
+    DEFAULT_CHOIR_PROMPTS,
+    PASS2_EXIT_CLOCK4_POLARITY,
+    PASS2_EXIT_REFERENCE_RMS,
+    make_coda_patchscope_layer_executor,
+    normalize_clock_tensor_for_coda_entry,
+    run_bicameral_coda_interview,
+    run_patchscopes_three_passes,
+)

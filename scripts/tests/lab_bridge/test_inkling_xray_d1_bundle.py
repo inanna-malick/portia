@@ -748,5 +748,299 @@ class CartridgeProvenanceTests(unittest.TestCase):
             )
 
 
+class Visit42Patchscopes5TowerAndEditHingeTests(unittest.TestCase):
+    def test_5tower_block_attn_res_unshifted_fallback_descending_router_and_clause_split(self) -> None:
+        from inkling_lab.skeleton import PORTIA_INKLING_SKELETON_SCHEMA_V1
+        from mech_interp.inkling_xray import (
+            compute_block_attn_res_and_sink_lens,
+            render_episode_flight_ekg,
+            replay_offline_final_input_5tower,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            d_hidden = 16
+            skel_path = tmp / "inkling_skeleton.safetensors"
+
+            # Orthogonal tower directions on dims 0..4 so each canonical tower's weight is uniquely identifiable:
+            q_final = torch.zeros((1, d_hidden), dtype=torch.float32)
+            q_final[0, 0] = 2.0  # Slot 0: v_emb
+            q_final[0, 1] = 1.5  # Slot 1: v05
+            q_final[0, 2] = 1.0  # Slot 2: v35
+            q_final[0, 3] = 2.5  # Slot 3: v41
+            q_final[0, 4] = 3.0  # Slot 4: v47
+            q_l08 = torch.zeros((1, d_hidden), dtype=torch.float32)
+            q_l08[0, 1] = 2.0
+
+            spec_ids = torch.tensor([200_004, 200_040], dtype=torch.int32)
+            spec_w = torch.zeros((2, d_hidden), dtype=torch.float32)
+            spec_w[0, 4] = -1.0
+            spec_w[1, 4] = 2.0
+            sk_tensors = {
+                "model.norm.weight": torch.ones((d_hidden,), dtype=torch.float32),
+                "model.final_input.query": q_final,
+                "model.final_input.norm.weight": torch.ones((d_hidden,), dtype=torch.float32),
+                "model.layers.8.mlp_input.query": q_l08,
+                "model.layers.8.mlp_input.norm.weight": torch.ones((d_hidden,), dtype=torch.float32),
+                "vocab.special_token_ids": spec_ids,
+                "vocab.special_lm_head_rows": spec_w,
+            }
+            save_file(
+                sk_tensors,
+                str(skel_path),
+                metadata={
+                    "schema_version": PORTIA_INKLING_SKELETON_SCHEMA_V1,
+                    "config_json": '{"hidden_size": 16}',
+                },
+            )
+
+            h = torch.zeros((1, 48, d_hidden), dtype=torch.float32)
+            h[0, 5, 1] = 4.0   # v05 -> dim 1
+            h[0, 11, 2] = 4.0  # v11 -> dim 2 (must NOT leak into Pass-1 Block-2 v20!)
+            h[0, 35, 2] = 4.0  # v35 -> dim 2
+            h[0, 41, 3] = 4.0  # v41 -> dim 3
+            h[0, 47, 4] = 4.0  # v47 -> dim 4
+            v_emb = torch.zeros((1, d_hidden), dtype=torch.float32)
+            v_emb[0, 0] = 4.0  # v_emb -> dim 0
+
+            # Ascending-by-ID `expert_fires` at v41 where low-ID `e4` has small weight `0.24` and `e98` has `1.61`:
+            ef_records = [
+                ExpertFireRecord(
+                    anchor_id=0,
+                    visit_idx=41,
+                    layer=17,
+                    top8_ids=[4, 15, 35, 98, 255, 255, 255, 255],
+                    top8_weights=[0.24, 0.31, 0.42, 1.61, 0.0, 0.0, 0.0, 0.0],
+                )
+            ]
+            # 4 prompt clauses (`clauses 0..1` = 0.07 Task Spec vs `clauses 2..3` = 0.81 Harness Boilerplate):
+            attn_records = [
+                AttnSpanRecord(0, 47, 0, "goal_clause_0", 0.04),
+                AttnSpanRecord(0, 47, 0, "goal_clause_1", 0.03),
+                AttnSpanRecord(0, 47, 0, "goal_clause_2", 0.45),
+                AttnSpanRecord(0, 47, 0, "goal_clause_3", 0.36),
+                AttnSpanRecord(0, 47, 0, "self_prev_edits", 0.05),
+                AttnSpanRecord(0, 47, 0, "live_traceback", 0.04),
+                AttnSpanRecord(0, 47, 0, "sink", 0.03),
+            ]
+            bdir = tmp / "b_5tower"
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="r1",
+                        task_id="t1",
+                        arm="stock",
+                        habitat="swe",
+                        turn_seq=0,
+                        anchor_kind="cot_end_handoff",
+                        tok_idx=9,
+                        channel="bash",
+                        emitted_token_id=200_040,
+                        h0_pass=True,
+                    )
+                ],
+                mlp_in=h.clone(),
+                resid_post=h.clone(),
+                site_visits=list(range(48)),
+                expert_fires=ef_records,
+                attn_spans=attn_records,
+            )
+
+            # (a) Legacy 4-tower fallback (`v_emb=None`): Slot 0 is 0.0, Slots 1..4 stay un-shifted!
+            b_4t = load_visit48_from_d1_bundle(bdir, skeleton_path=skel_path)
+            alpha_4t = b_4t.tensors["block_alpha"][-1, 0]
+            self.assertEqual(float(alpha_4t[0].item()), 0.0)
+            self.assertAlmostEqual(float(alpha_4t.sum().item()), 1.0, places=5)
+            self.assertTrue(float(alpha_4t[4]) > float(alpha_4t[3]) > float(alpha_4t[1]) > float(alpha_4t[2]) > 0.0)
+            # At `v20` (`L08` Pass-1 Block 2), Slot 2 & Slot 3 must be exact `0.0` (Pass-1 reset `block_states` to `[v_emb, v05]`):
+            self.assertEqual(float(b_4t.tensors["block_alpha"][20, 0, 2].item()), 0.0)
+            self.assertEqual(float(b_4t.tensors["block_alpha"][20, 0, 3].item()), 0.0)
+
+            # (b) Full 5-tower (`v_emb` supplied): Slot 0 (`v_emb`) active without shifting Slots 1..4:
+            b_5t = load_visit48_from_d1_bundle(bdir, skeleton_path=skel_path, v_emb=v_emb)
+            alpha_5t = b_5t.tensors["block_alpha"][-1, 0]
+            self.assertAlmostEqual(float(alpha_5t.sum().item()), 1.0, places=5)
+            self.assertTrue(float(alpha_5t[4]) > float(alpha_5t[3]) > float(alpha_5t[0]) > float(alpha_5t[1]) > float(alpha_5t[2]) > 0.0)
+
+            rep5 = replay_offline_final_input_5tower(
+                h.transpose(0, 1), sk_tensors, v_emb=v_emb, lm_head_weight=spec_w
+            )
+            self.assertTrue(torch.allclose(rep5["alpha_5"][0], alpha_5t, atol=1e-5))
+            self.assertGreater(float(rep5["logits"][0, 1] - rep5["logits"][0, 0]), 0.0)
+
+            # (c) Descending `top8_weights` router sort (`e98 @ 1.61` first, NOT `e4 @ 0.24`):
+            self.assertEqual(b_5t.tensors["router_topk_idx"][41, 0, :4].tolist(), [98, 35, 15, 4])
+            self.assertEqual(b_5t.tensors["router_topk_idx"][41, 0, 4:].tolist(), [-1, -1, -1, -1])
+            self.assertAlmostEqual(float(b_5t.tensors["router_tau8_48"][41, 0, 0].item()), 1.61, places=5)
+
+            # (d) Task Spec (`clauses 0..1` = 0.07) separated from Harness Boilerplate (`clauses 2+` = 0.81):
+            l4 = compute_block_attn_res_and_sink_lens(b_5t)
+            self.assertAlmostEqual(float(l4["l23_span_mean"][0, 0]), 0.07, places=5)
+            self.assertAlmostEqual(float(l4["l23_harness_mean"][0]), 0.81, places=5)
+            ekg_png = render_episode_flight_ekg(b_5t, tmp / "ekg_5tower.png")
+            _assert_valid_png(self, ekg_png)
+
+    def test_visit42_patchscopes_clock4_flip_tower23_bundle_4tok_collar_and_choir_batch(self) -> None:
+        from inkling_worker.self_test import build_miniature_inkling_components
+        from inkling_worker.visit48_capture import (
+            CLOCK4_COORDS,
+            DEFAULT_CHOIR_PROMPTS,
+            PASS2_EXIT_CLOCK4_POLARITY,
+            PASS2_EXIT_REFERENCE_RMS,
+            make_coda_patchscope_layer_executor,
+            normalize_clock_tensor_for_coda_entry,
+            run_bicameral_coda_interview,
+        )
+        from worker_common.inkling_loop_pass import RecurrentLoopTopology, run_48_visit_pass
+
+        # 1. `CLOCK4` Pass-2 exit polarity normalization (`2304`-D): exact polarity, 1-homogeneity, idempotence, & ballast drop:
+        g = torch.Generator(device="cpu").manual_seed(42)
+        v_beat1 = torch.randn((2304,), generator=g)
+        nonclock_mask = torch.ones((2304,), dtype=torch.bool)
+        for c in CLOCK4_COORDS:
+            nonclock_mask[c] = False
+        target_nc_rms = ((2304.0 * (PASS2_EXIT_REFERENCE_RMS**2) - sum(p * p for p in PASS2_EXIT_CLOCK4_POLARITY)) / 2300.0) ** 0.5
+        v_beat1[nonclock_mask] *= target_nc_rms / float(v_beat1[nonclock_mask].pow(2).mean().sqrt().item())
+        v_beat1[2027], v_beat1[2230], v_beat1[378], v_beat1[924] = 178.0, -110.0, 90.0, 45.0
+
+        rms_before = float(v_beat1.pow(2).mean().sqrt().item())
+        v_flipped = normalize_clock_tensor_for_coda_entry(v_beat1)
+        rms_after = float(v_flipped.pow(2).mean().sqrt().item())
+        self.assertLess(rms_after, rms_before)
+        self.assertAlmostEqual(rms_after, PASS2_EXIT_REFERENCE_RMS, places=3)
+        for coord, expected_val in zip(CLOCK4_COORDS, PASS2_EXIT_CLOCK4_POLARITY):
+            self.assertAlmostEqual(float(v_flipped[coord].item()), expected_val, places=3)
+        # Idempotence (`put_put`) and 1-homogeneity:
+        self.assertTrue(torch.allclose(normalize_clock_tensor_for_coda_entry(v_flipped), v_flipped, atol=1e-5))
+        self.assertTrue(
+            torch.allclose(normalize_clock_tensor_for_coda_entry(2.5 * v_beat1), 2.5 * v_flipped, atol=1e-4)
+        )
+
+        # 2. Pre-`L18` (`v42`) `Tower 2` + `Tower 3` `block_states` patching across a `4`-token `ShortConv` collar:
+        model, tok, _ = build_miniature_inkling_components()
+        topo = RecurrentLoopTopology.from_text_config(model.config)
+        d_m = int(model.config.hidden_size)
+        coda_v = topo.prelude_layers + topo.loop_passes * topo.loop_layers
+        self.assertEqual(coda_v, 42)
+
+        t3_probe = torch.full((2, d_m), 3.25, dtype=torch.float32)
+        t2_probe = torch.full((2, d_m), -1.75, dtype=torch.float32)
+        collar_span = [2, 3, 4, 5]
+        exec_fn = make_coda_patchscope_layer_executor(
+            target_visits=42,
+            tower3_vectors=t3_probe,
+            tower2_vectors=t2_probe,
+            span_positions=collar_span,
+            coda_entry_visit=42,
+        )
+        observed_b42: dict[str, torch.Tensor] = {}
+
+        def _obs(v_idx: int, _resid: torch.Tensor, trace: object) -> None:
+            if v_idx == 42:
+                observed_b42["after"] = getattr(trace, "block_states_after").detach().clone()
+
+        inp = torch.tensor([[11, 12, 13, 13, 13, 13, 14, 15]] * 2, dtype=torch.long)
+        _ = run_48_visit_pass(
+            model,
+            inp,
+            use_cache=False,
+            return_logits=True,
+            layer_executor=exec_fn,
+            visit_observer=_obs,
+            build_hf_masks=True,
+            topology=topo,
+        )
+        b_after = observed_b42["after"].float()  # [B=2, S=8, 4, D] = [v_emb, v05, Tower2(v35), Tower3(v41)]
+        self.assertEqual(int(b_after.shape[-2]), 4)
+        self.assertTrue(torch.allclose(b_after[:, collar_span, 3, :], t3_probe.unsqueeze(1).expand(2, 4, d_m), atol=1e-5))
+        self.assertTrue(torch.allclose(b_after[:, collar_span, 2, :], t2_probe.unsqueeze(1).expand(2, 4, d_m), atol=1e-5))
+        # Non-collar tokens remain unperturbed:
+        self.assertFalse(torch.allclose(b_after[:, 0, 3, :], t3_probe[:, :]))
+
+        # 3. Batched `[B = len(prompts)]` `run_bicameral_coda_interview` across `(11, 17, 23, 29, 35, 41)`:
+        fake_hidden = torch.randn((48, 5, d_m), generator=g)
+        choir = run_bicameral_coda_interview(
+            model,
+            tok,
+            fake_hidden,
+            visits=(11, 17, 23, 29, 35, 41),
+            prompts=DEFAULT_CHOIR_PROMPTS[:3],
+            max_new_tokens=3,
+        )
+        self.assertEqual(choir["target_patch_visit"], 42)
+        self.assertEqual(choir["collar_width"], 4)
+        self.assertEqual(choir["batch_size_per_visit"], 3)
+        for v_id in (11, 17, 23, 29, 35, 41):
+            rows_v = choir["interviews_by_visit"][v_id]
+            self.assertEqual(len(rows_v), 3)
+            for row_p in rows_v:
+                self.assertEqual(len(row_p["collar_positions"]), 4)
+                self.assertEqual(len(row_p["token_ids"]), 3)
+                self.assertEqual(row_p["clock_normalized"], v_id < 41)
+                self.assertTrue(row_p["tower2_patched"])
+
+    def test_coordinate_free_wt_and_intra_edit_echopraxia_hinge_extractor(self) -> None:
+        from mech_interp.inkling_xray import extract_intra_edit_echopraxia_hinge
+
+        # Include a thinking mention of "old_string"/"new_string" + escaped quotes inside JSON `old_string` -> `new_string`:
+        pieces = [
+            "<|content_thinking|>",
+            'Check "old_string" and "new_string" carefully.',
+            "<|end_thinking|>",
+            "<|invoke_edit|>",
+            '{"file_path":"a.py","old_string":"',
+            'msg = \\"v1\\"',
+            "\\nreturn ",
+            "x + 1",
+            '", "new_string',
+            '": "',
+            'msg = \\"v1\\"',
+            "\\nreturn ",
+            "x * 2",
+            '"}',
+        ]
+        tids = [200_008, 101, 200_009, 200_052, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
+        n_t, d_m = len(tids), 2304
+        states = torch.ones((48, n_t, d_m), dtype=torch.float32) * 0.2
+
+        # Inject huge CLOCK4 outlier flips on framing token 4 (`{"file_path":...`) with 0 semantic loop rotation:
+        for c_clk in (2027, 2230, 378, 924):
+            states[17, :, c_clk] = 175.0
+            states[41, :, c_clk] = -78.0
+
+        # Give `old_string` token 7 (`"x + 1"`) moderate loop work + entropy, and `new_string` token 12 (`"x * 2"`) peak synthesis work:
+        states[17, 7, :512] = 1.0
+        states[41, 7, :256] = 1.0
+        states[41, 7, 256:512] = -0.5
+
+        states[17, 12, :512] = 1.0
+        states[41, 12, :512] = -1.0  # orthogonal/anti-aligned semantic synthesis rotation
+
+        entropies = torch.tensor(
+            [0.0, 0.4, 0.0, 0.0, 0.0, 0.2, 0.1, 1.1, 0.0, 0.0, 0.15, 0.1, 2.4, 0.0],
+            dtype=torch.float32,
+        )
+        hinge = extract_intra_edit_echopraxia_hinge(
+            tids, pieces, states, v47_entropies=entropies, top_k_new_string=3
+        )
+        old_peak, delim_hinge, new_top = hinge
+
+        self.assertTrue(hinge.is_edit_payload)
+        # Framing token 4 has `w_t == 0.0`, and scrubbed loop_work ignores the `+175 -> -78` CLOCK4 flip:
+        self.assertEqual(float(hinge.w_t[4].item()), 0.0)
+        self.assertAlmostEqual(float(hinge.loop_work_v17_v41[4].item()), 0.0, places=5)
+        # Exact hinge coordinates across `old_string` (`5..7`), delimiter `", "new_string": "` (`8..9` -> hinge `9`), and `new_string` (`10..12` -> peak `12`):
+        self.assertEqual(hinge.old_string_token_indices, (5, 6, 7))
+        self.assertEqual(hinge.delimiter_token_indices, (8, 9))
+        self.assertEqual(hinge.new_string_token_indices, (10, 11, 12))
+        self.assertEqual(old_peak, 7)
+        self.assertEqual(delim_hinge, 9)
+        self.assertEqual(new_top[0], 12)
+        self.assertGreater(float(hinge.w_t[12].item()), float(hinge.w_t[7].item()))
+
+
 if __name__ == "__main__":
     unittest.main()
