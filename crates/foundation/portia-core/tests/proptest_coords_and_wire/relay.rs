@@ -871,3 +871,717 @@ fn finalize_span_output_preserves_edit_to_read_pivot_and_accepts_truncated_paylo
     .expect("flagged payload_truncated must pass finalize_span_output");
     assert!(done_trunc.action.payload_truncated);
 }
+
+#[test]
+fn finalize_span_output_tml_native_tools_resolves_all_4_tools_plain_text_and_rejects_exo_opcodes() {
+    use portia_core::exo::{
+        classify_tml_native_tools_spans, ClassifiedTmlNativeToolsTurn, ExoWireProfile,
+        ParsedTmlNativeToolCall, LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS, TOK_CONTENT_TEXT,
+        TOK_INVOKE_TOOL_JSON,
+    };
+    use portia_core::{KvSlotId, ThinkingBudgetPolicy};
+
+    let branches: Vec<ExoIsaBranchSpec> = LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS
+        .into_iter()
+        .map(|channel| ExoIsaBranchSpec {
+            channel,
+            plan_gear_shift: None,
+            payload_bank: CartridgeBank::ExoPayload(channel),
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            max_payload_tokens: 64,
+            prefill_hud_text: None,
+        })
+        .collect();
+    let spec = ExoIsaTurnRequestSpec {
+        kv_slot: Some(KvSlotId::default_slot()),
+        wire_profile: ExoWireProfile::TmlNativeTools,
+        effort: TmlReasoningEffort::XHigh099,
+        role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+        orient_bank: CartridgeBank::OrientTrunk,
+        max_orient_thinking_tokens: 64,
+        thinking_budget_policy: ThinkingBudgetPolicy::ForceCloseAtBudget,
+        branches,
+        sampling: ExoWireProfile::TmlNativeTools.default_sampling_params(),
+        visit41_deflator: None,
+        turn_actuation: None,
+        capture_sites: Vec::new(),
+        capture_residual: false,
+        capture_anchor_kinds: Vec::new(),
+        clause_token_spans: Vec::new(),
+        save_pre_turn_snapshot: None,
+        save_post_turn_snapshot: None,
+        states_safetensors_out: None,
+        emit_states_blob: false,
+    };
+
+    // 1. Multi-block preamble `<|content_text|>` + `grep<|content_invoke_tool_json|>` -> `ExoChannel::Rg`
+    let grep_json = r#"{"name":"grep","args":{"pattern":"ExoWireProfile","path":"crates"}}"#;
+    let spans_grep = InklingExoIsaProtocol::build_tml_native_tools_spans(
+        true,
+        spec.role_stance_bank,
+        spec.orient_bank,
+        "search first",
+        &[10, 11],
+        &[
+            (
+                "<|content_text|>",
+                &[TOK_CONTENT_TEXT],
+                CartridgeBank::ExoPayload(ExoChannel::Respond),
+                "Searching crates.",
+                &[12, 13],
+            ),
+            (
+                "grep<|content_invoke_tool_json|>",
+                &[14, TOK_INVOKE_TOOL_JSON],
+                CartridgeBank::ExoPayload(ExoChannel::Rg),
+                grep_json,
+                &[15, 16, 17],
+            ),
+        ],
+        OptionCSpanEndings::default(),
+    )
+    .expect("valid TmlNativeTools multi-block spans");
+
+    let completed_grep = InklingExoIsaProtocol::finalize_span_output(
+        &BankResolutionPolicy::AllRequestedMounted,
+        &spec,
+        ExoIsaTurnOutput {
+            channel: ExoChannel::Rg,
+            orient_thinking_md: "search first".to_string(),
+            raw_payload: grep_json.to_string(),
+            spans: spans_grep,
+            seq_len_after: 18,
+            ..ExoIsaTurnOutput::default()
+        },
+    )
+    .expect("TmlNativeTools multi-block grep -> Rg must pass finalize_span_output");
+    assert_eq!(completed_grep.mode, ExoChannel::Rg);
+    assert_eq!(
+        classify_tml_native_tools_spans(&completed_grep.spans, false),
+        ClassifiedTmlNativeToolsTurn::ToolCall {
+            thinking_md: Some("search first".to_string()),
+            preamble_text: Some("Searching crates.".to_string()),
+            call: ParsedTmlNativeToolCall::Grep {
+                pattern: "ExoWireProfile".to_string(),
+                path: Some("crates".to_string()),
+                glob: None,
+                case_insensitive: false,
+                context_lines: None,
+                max_hits: None,
+            },
+        }
+    );
+
+    // 2. Natural text completion (`0` tool calls) -> `ExoChannel::Respond`
+    let spans_resp = InklingExoIsaProtocol::build_tml_native_tools_spans(
+        true,
+        spec.role_stance_bank,
+        spec.orient_bank,
+        "verified green",
+        &[20, 21],
+        &[(
+            "<|content_text|>",
+            &[TOK_CONTENT_TEXT],
+            CartridgeBank::ExoPayload(ExoChannel::Respond),
+            "Implemented and tested the fix.",
+            &[22, 23, 24],
+        )],
+        OptionCSpanEndings::default(),
+    )
+    .expect("valid TmlNativeTools final text spans");
+    let completed_resp = InklingExoIsaProtocol::finalize_span_output(
+        &BankResolutionPolicy::AllRequestedMounted,
+        &spec,
+        ExoIsaTurnOutput {
+            channel: ExoChannel::Respond,
+            orient_thinking_md: "verified green".to_string(),
+            raw_payload: "Implemented and tested the fix.".to_string(),
+            spans: spans_resp,
+            seq_len_after: 12,
+            ..ExoIsaTurnOutput::default()
+        },
+    )
+    .expect("TmlNativeTools plain text -> Respond must pass finalize_span_output");
+    assert_eq!(completed_resp.mode, ExoChannel::Respond);
+
+    // 3. 15-opcode `ExoChannel` token on wire must be rejected under `TmlNativeTools`
+    let forbidden_spans = InklingExoIsaProtocol::build_option_c_spans(
+        spec.role_stance_bank,
+        spec.orient_bank,
+        ExoChannel::Read,
+        CartridgeBank::ExoPayload(ExoChannel::Read),
+        "think",
+        &[30],
+        None,
+        None,
+        r#"{"path":"a.rs"}"#,
+        &[31, 32],
+        OptionCSpanEndings::default(),
+    )
+    .expect("Option-C spans");
+    assert!(
+        InklingExoIsaProtocol::finalize_span_output(
+            &BankResolutionPolicy::AllRequestedMounted,
+            &spec,
+            ExoIsaTurnOutput {
+                channel: ExoChannel::Read,
+                orient_thinking_md: "think".to_string(),
+                raw_payload: r#"{"path":"a.rs"}"#.to_string(),
+                spans: forbidden_spans,
+                seq_len_after: 10,
+                ..ExoIsaTurnOutput::default()
+            },
+        )
+        .is_err(),
+        "TmlNativeTools must reject 15-opcode ExoChannel tokens on wire"
+    );
+}
+
+mod tml_native_tools_blinded {
+    use super::*;
+    use portia_core::exo::{
+        classify_tml_native_tools_wire_turn, encode_tml_native_tool_invoke_payload,
+        parse_tml_native_tool_call_with_header, render_tml_native_tools_declarations_json,
+        render_tml_native_tools_system_prompt, ClassifiedTmlNativeToolsTurn, ExoChannel,
+        ExoWireProfile, ParsedTmlNativeToolCall, TmlNativeToolKind,
+    };
+
+    #[test]
+    fn profile_contract_tool_declarations_system_prompt_and_channel_bijection() {
+        assert_eq!(
+            "tml-native-tools".parse::<ExoWireProfile>(),
+            Ok(ExoWireProfile::TmlNativeTools)
+        );
+        assert_eq!(
+            "tml_native_tools".parse::<ExoWireProfile>(),
+            Ok(ExoWireProfile::TmlNativeTools)
+        );
+        for raw_json in [
+            r#""tml-native-tools""#,
+            r#""tml_native_tools""#,
+            r#""TmlNativeTools""#,
+        ] {
+            let parsed: ExoWireProfile = serde_json::from_str(raw_json).unwrap();
+            assert_eq!(parsed, ExoWireProfile::TmlNativeTools);
+        }
+
+        let profile = ExoWireProfile::TmlNativeTools;
+        assert_eq!(profile.as_cli_str(), "tml-native-tools");
+        assert!(!profile.uses_exo_15_opcode_isa());
+        assert!(!profile.constrains_thinking_markdown());
+
+        let sampling = profile.default_sampling_params();
+        assert_eq!(sampling.temperature, 1.0);
+        assert_eq!(sampling.min_p, 0.0);
+
+        // `render_tml_native_tools_declarations_json()` -> JSON array of 4 tools ["bash", "read", "edit", "grep"].
+        let decl_str = render_tml_native_tools_declarations_json();
+        let decl_val: serde_json::Value =
+            serde_json::from_str(&decl_str).expect("declarations must be valid JSON");
+        let arr = decl_val
+            .as_array()
+            .expect("declarations must parse as a JSON array");
+        assert_eq!(arr.len(), 4, "expected 4 tool objects, got {arr:?}");
+        let names: Vec<&str> = arr
+            .iter()
+            .map(|obj| {
+                assert!(obj.is_object(), "each tool declaration must be a JSON object");
+                obj.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("tool object must carry string `name`")
+            })
+            .collect();
+        assert_eq!(names, vec!["bash", "read", "edit", "grep"]);
+
+        // `render_tml_native_tools_system_prompt()` -> zero legacy non-thinking or bash sentinel strings.
+        let sys_prompt = render_tml_native_tools_system_prompt();
+        assert!(!sys_prompt.trim().is_empty());
+        assert!(
+            !sys_prompt.contains("SHOULD include reasoning text"),
+            "system prompt must not contain legacy non-thinking instructions: {sys_prompt}"
+        );
+        assert!(
+            !sys_prompt.contains("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"),
+            "system prompt must not contain legacy bash sentinel: {sys_prompt}"
+        );
+
+        // Bijection: TmlNativeToolKind::{Bash, Read, Edit, Grep} <-> ("bash", "read", "edit", "grep") <-> ExoChannel.
+        let expected_pairs = [
+            (TmlNativeToolKind::Bash, "bash", ExoChannel::Bash),
+            (TmlNativeToolKind::Read, "read", ExoChannel::Read),
+            (TmlNativeToolKind::Edit, "edit", ExoChannel::Edit),
+            (TmlNativeToolKind::Grep, "grep", ExoChannel::Rg),
+        ];
+        assert_eq!(
+            TmlNativeToolKind::ALL,
+            [
+                TmlNativeToolKind::Bash,
+                TmlNativeToolKind::Read,
+                TmlNativeToolKind::Edit,
+                TmlNativeToolKind::Grep,
+            ]
+        );
+        for (kind, name, channel) in expected_pairs {
+            assert_eq!(kind.as_tool_name(), name);
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(TmlNativeToolKind::from_tool_name(name), Some(kind));
+            assert_eq!(name.parse::<TmlNativeToolKind>().ok(), Some(kind));
+            assert_eq!(kind.exo_channel(), channel);
+            assert_eq!(TmlNativeToolKind::from_exo_channel(channel), Some(kind));
+        }
+
+        for unknown_name in ["rm", "rg", "respond", "python", "commit", ""] {
+            assert_eq!(TmlNativeToolKind::from_tool_name(unknown_name), None);
+            assert!(unknown_name.parse::<TmlNativeToolKind>().is_err());
+        }
+
+        let mapped_channels = [
+            ExoChannel::Bash,
+            ExoChannel::Read,
+            ExoChannel::Edit,
+            ExoChannel::Rg,
+        ];
+        for ch in ExoChannel::ALL {
+            if !mapped_channels.contains(&ch) {
+                assert_eq!(
+                    TmlNativeToolKind::from_exo_channel(ch),
+                    None,
+                    "non-4-tool ExoChannel {ch:?} must not map to TmlNativeToolKind"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_and_sympathetic_tool_parsing_multiblock_wire_and_format_errors() {
+        // 1. Canonical read + sympathetic `lo`/`hi` aliases on read.
+        let canonical_read = parse_tml_native_tool_call_with_header(
+            "read",
+            r#"{"name":"read","args":{"path":"a.py","start_line":10,"end_line":20}}"#,
+        )
+        .expect("canonical read must parse");
+        assert_eq!(
+            canonical_read,
+            ParsedTmlNativeToolCall::Read {
+                path: "a.py".to_string(),
+                start_line: Some(10),
+                end_line: Some(20),
+            }
+        );
+
+        let alias_read = parse_tml_native_tool_call_with_header(
+            "read",
+            r#"{"name":"read","args":{"path":"a.py","lo":10,"hi":20}}"#,
+        )
+        .expect("sympathetic lo/hi read alias must parse");
+        assert_eq!(alias_read, canonical_read);
+
+        // 2. Sympathetic `old`/`new` and `old_str`/`new_str` aliases on edit.
+        let expected_edit = ParsedTmlNativeToolCall::Edit {
+            path: "x.py".to_string(),
+            old_string: "a".to_string(),
+            new_string: "b".to_string(),
+            replace_all: false,
+        };
+        let edit_old_new = parse_tml_native_tool_call_with_header(
+            "edit",
+            r#"{"name":"edit","args":{"path":"x.py","old":"a","new":"b"}}"#,
+        )
+        .expect("sympathetic old/new edit alias must parse");
+        assert_eq!(edit_old_new, expected_edit);
+
+        let edit_old_str = parse_tml_native_tool_call_with_header(
+            "edit",
+            r#"{"name":"edit","args":{"path":"x.py","old_str":"a","new_str":"b","replace_all":true}}"#,
+        )
+        .expect("sympathetic old_str/new_str edit alias must parse");
+        assert_eq!(
+            edit_old_str,
+            ParsedTmlNativeToolCall::Edit {
+                path: "x.py".to_string(),
+                old_string: "a".to_string(),
+                new_string: "b".to_string(),
+                replace_all: true,
+            }
+        );
+
+        // 3. Sympathetic `pat` alias on grep.
+        let grep_pat = parse_tml_native_tool_call_with_header(
+            "grep",
+            r#"{"name":"grep","args":{"pat":"ExoWireProfile","path":"crates","glob":"*.rs","case_insensitive":true,"context_lines":2,"max_hits":40}}"#,
+        )
+        .expect("sympathetic pat grep alias must parse");
+        assert_eq!(
+            grep_pat,
+            ParsedTmlNativeToolCall::Grep {
+                pattern: "ExoWireProfile".to_string(),
+                path: Some("crates".to_string()),
+                glob: Some("*.rs".to_string()),
+                case_insensitive: true,
+                context_lines: Some(2),
+                max_hits: Some(40),
+            }
+        );
+
+        // 4. Unwrapped `{"command":"pytest"}` without outer `"args"`.
+        let unwrapped_bash =
+            parse_tml_native_tool_call_with_header("bash", r#"{"command":"pytest"}"#)
+                .expect("unwrapped bash command without outer args must parse");
+        assert_eq!(
+            unwrapped_bash,
+            ParsedTmlNativeToolCall::Bash {
+                command: "pytest".to_string(),
+            }
+        );
+
+        // 5. Multi-block thinking + preamble text + tool invoke -> ToolCall.
+        let multiblock_wire = concat!(
+            "<|message_model|><|content_thinking|>plan<|end_message|>",
+            "<|message_model|><|content_text|>status<|end_message|>",
+            "<|message_model|>edit<|content_invoke_tool_json|>",
+            r#"{"name":"edit","args":{"path":"x.py","old_string":"a","new_string":"b"}}"#,
+            "<|end_message|><|content_model_end_sampling|>"
+        );
+        let classified_tool = classify_tml_native_tools_wire_turn(multiblock_wire, false);
+        assert_eq!(classified_tool.exo_channel(), Some(ExoChannel::Edit));
+        assert_eq!(classified_tool.render_user_retry_prompt(), None);
+        assert_eq!(
+            classified_tool,
+            ClassifiedTmlNativeToolsTurn::ToolCall {
+                thinking_md: Some("plan".to_string()),
+                preamble_text: Some("status".to_string()),
+                call: expected_edit,
+            }
+        );
+
+        // 6. Thinking + final `<|content_text|>` (`0` tool calls) -> FinalTextResponse.
+        let final_text_wire = concat!(
+            "<|message_model|><|content_thinking|>verified<|end_message|>",
+            "<|message_model|><|content_text|>All tests pass.<|end_message|><|content_model_end_sampling|>"
+        );
+        let classified_final = classify_tml_native_tools_wire_turn(final_text_wire, false);
+        assert_eq!(classified_final.exo_channel(), Some(ExoChannel::Respond));
+        assert_eq!(classified_final.render_user_retry_prompt(), None);
+        assert_eq!(
+            classified_final,
+            ClassifiedTmlNativeToolsTurn::FinalTextResponse {
+                thinking_md: Some("verified".to_string()),
+                response_text: "All tests pass.".to_string(),
+            }
+        );
+
+        // 7. Required FormatError failure modes (each must yield Some(_) retry prompt and exo_channel() == None):
+        // (a) Direct parser rejections for mismatched header, unknown tool, and malformed JSON.
+        assert!(
+            parse_tml_native_tool_call_with_header(
+                "read",
+                r#"{"name":"bash","args":{"command":"pytest"}}"#,
+            )
+            .is_err(),
+            "header 'read' mismatched against inner name 'bash' must error"
+        );
+        assert!(
+            parse_tml_native_tool_call_with_header(
+                "rm",
+                r#"{"name":"rm","args":{"path":"a.py"}}"#,
+            )
+            .is_err(),
+            "unknown tool 'rm' must error"
+        );
+        assert!(
+            parse_tml_native_tool_call_with_header("bash", r#"{"name":"bash","args":{"command":"#)
+                .is_err(),
+            "malformed JSON must error"
+        );
+
+        // (b) Wire-turn FormatError matrix.
+        let failure_cases: [(&str, &str, bool); 8] = [
+            (
+                "payload_truncated_true_on_otherwise_complete_wire",
+                multiblock_wire,
+                true,
+            ),
+            (
+                "payload_truncated_true_on_partial_json",
+                "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"py",
+                true,
+            ),
+            (
+                "empty_content_text_zero_tool_calls",
+                "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>",
+                false,
+            ),
+            (
+                "whitespace_only_content_text_zero_tool_calls",
+                "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|>   \n\t  <|end_message|><|content_model_end_sampling|>",
+                false,
+            ),
+            (
+                "two_tool_calls_in_single_turn",
+                concat!(
+                    "<|message_model|><|content_thinking|>plan<|end_message|>",
+                    "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}<|end_message|>",
+                    "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"pytest\"}}<|end_message|>",
+                    "<|content_model_end_sampling|>"
+                ),
+                false,
+            ),
+            (
+                "mismatched_header_read_vs_inner_name_bash",
+                concat!(
+                    "<|message_model|>read<|content_invoke_tool_json|>",
+                    r#"{"name":"bash","args":{"command":"pytest"}}"#,
+                    "<|end_message|><|content_model_end_sampling|>"
+                ),
+                false,
+            ),
+            (
+                "unknown_tool_rm",
+                concat!(
+                    "<|message_model|>rm<|content_invoke_tool_json|>",
+                    r#"{"name":"rm","args":{"path":"a.py"}}"#,
+                    "<|end_message|><|content_model_end_sampling|>"
+                ),
+                false,
+            ),
+            (
+                "malformed_json_payload",
+                "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":<|end_message|><|content_model_end_sampling|>",
+                false,
+            ),
+        ];
+
+        for (label, raw_wire, truncated) in failure_cases {
+            let outcome = classify_tml_native_tools_wire_turn(raw_wire, truncated);
+            assert!(
+                matches!(outcome, ClassifiedTmlNativeToolsTurn::FormatError { .. }),
+                "case `{label}` must classify as FormatError, got {outcome:?}"
+            );
+            assert_eq!(
+                outcome.exo_channel(),
+                None,
+                "FormatError `{label}` must have exo_channel() == None"
+            );
+            let retry = outcome
+                .render_user_retry_prompt()
+                .unwrap_or_else(|| panic!("FormatError `{label}` must emit Some(_) retry prompt"));
+            assert!(
+                !retry.trim().is_empty(),
+                "FormatError `{label}` retry prompt must be non-empty"
+            );
+        }
+    }
+
+    fn scrub_tml_control_tags(raw: String) -> String {
+        raw.replace("<|", "< |").replace("|>", "| >").replace('\0', "")
+    }
+
+    fn arb_nonempty_trimmed_wire_prose() -> impl Strategy<Value = String> {
+        (
+            "[A-Za-z0-9#_*`/]",
+            r#"[A-Za-z0-9 _./:\\"'`{}\[\]()=+\-*,;?!@\n\tλ🦀]{0,48}"#,
+            "[A-Za-z0-9.?!`}]",
+        )
+            .prop_map(|(head, mid, tail)| scrub_tml_control_tags(format!("{head}{mid}{tail}")))
+    }
+
+    fn arb_nonempty_arg_string() -> impl Strategy<Value = String> {
+        (
+            "[A-Za-z0-9_./-]",
+            r#"[A-Za-z0-9 _./:\\"'`{}\[\]()=+\-*,;?!@\n\tλ🦀]{0,48}"#,
+        )
+            .prop_map(|(head, rest)| scrub_tml_control_tags(format!("{head}{rest}")))
+    }
+
+    fn arb_edit_code_snippet() -> impl Strategy<Value = String> {
+        r#"[A-Za-z0-9 _./:\\"'`{}\[\]()=+\-*,;?!@\n\tλ🦀]{0,64}"#
+            .prop_map(scrub_tml_control_tags)
+    }
+
+    fn arb_line_span() -> impl Strategy<Value = (Option<usize>, Option<usize>)> {
+        prop_oneof![
+            Just((None, None)),
+            (1usize..=20_000).prop_map(|lo| (Some(lo), None)),
+            (1usize..=20_000).prop_map(|hi| (None, Some(hi))),
+            (1usize..=20_000, 0usize..=5_000).prop_map(|(lo, span)| (Some(lo), Some(lo + span))),
+        ]
+    }
+
+    fn arb_parsed_tml_native_tool_call() -> impl Strategy<Value = ParsedTmlNativeToolCall> {
+        prop_oneof![
+            arb_nonempty_arg_string()
+                .prop_map(|command| ParsedTmlNativeToolCall::Bash { command }),
+            (arb_nonempty_arg_string(), arb_line_span()).prop_map(
+                |(path, (start_line, end_line))| ParsedTmlNativeToolCall::Read {
+                    path,
+                    start_line,
+                    end_line,
+                }
+            ),
+            (
+                arb_nonempty_arg_string(),
+                arb_nonempty_arg_string(),
+                arb_edit_code_snippet(),
+                any::<bool>(),
+            )
+                .prop_map(|(path, old_base, new_raw, replace_all)| {
+                    let old_string = if old_base == new_raw {
+                        format!("{old_base}_orig")
+                    } else {
+                        old_base
+                    };
+                    ParsedTmlNativeToolCall::Edit {
+                        path,
+                        old_string,
+                        new_string: new_raw,
+                        replace_all,
+                    }
+                }),
+            (
+                arb_nonempty_arg_string(),
+                proptest::option::of(arb_nonempty_arg_string()),
+                proptest::option::of(arb_nonempty_arg_string()),
+                any::<bool>(),
+                proptest::option::of(0usize..=25),
+                proptest::option::of(1usize..=2_000),
+            )
+                .prop_map(
+                    |(pattern, path, glob, case_insensitive, context_lines, max_hits)| {
+                        ParsedTmlNativeToolCall::Grep {
+                            pattern,
+                            path,
+                            glob,
+                            case_insensitive,
+                            context_lines,
+                            max_hits,
+                        }
+                    }
+                ),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn prop_parsed_tml_native_tool_call_roundtrips_through_json_and_multiblock_wire(
+            call in arb_parsed_tml_native_tool_call(),
+            thinking_md in proptest::option::of(arb_nonempty_trimmed_wire_prose()),
+            preamble_text in proptest::option::of(arb_nonempty_trimmed_wire_prose()),
+            other_idx_offset in 1usize..=3usize,
+        ) {
+            let header = call.tool_kind().as_tool_name();
+            let encoded = encode_tml_native_tool_invoke_payload(&call);
+            let encoded_method = call.encode_invoke_json();
+
+            // 1. Direct JSON encode -> parse_tml_native_tool_call_with_header lossless round-trip.
+            let reparsed = parse_tml_native_tool_call_with_header(header, &encoded)
+                .expect("encoded ParsedTmlNativeToolCall must parse back cleanly");
+            prop_assert_eq!(&reparsed, &call);
+            let reparsed_method = parse_tml_native_tool_call_with_header(header, &encoded_method)
+                .expect("call.encode_invoke_json() must parse back cleanly");
+            prop_assert_eq!(&reparsed_method, &call);
+
+            // 2. Full `<|message_model|>...` wire framing -> classify_tml_native_tools_wire_turn(..., false).
+            let mut wire = String::new();
+            if let Some(ref think) = thinking_md {
+                wire.push_str("<|message_model|><|content_thinking|>");
+                wire.push_str(think);
+                wire.push_str("<|end_message|>");
+            }
+            if let Some(ref pre) = preamble_text {
+                wire.push_str("<|message_model|><|content_text|>");
+                wire.push_str(pre);
+                wire.push_str("<|end_message|>");
+            }
+            wire.push_str("<|message_model|>");
+            wire.push_str(header);
+            wire.push_str("<|content_invoke_tool_json|>");
+            wire.push_str(&encoded);
+            wire.push_str("<|end_message|><|content_model_end_sampling|>");
+
+            let classified = classify_tml_native_tools_wire_turn(&wire, false);
+            prop_assert_eq!(classified.exo_channel(), Some(call.exo_channel()));
+            prop_assert_eq!(classified.render_user_retry_prompt(), None);
+            prop_assert_eq!(
+                classified,
+                ClassifiedTmlNativeToolsTurn::ToolCall {
+                    thinking_md: thinking_md.clone(),
+                    preamble_text: preamble_text.clone(),
+                    call: call.clone(),
+                }
+            );
+
+            // 3. Decoupled fault Check A: `payload_truncated = true` always yields FormatError + retry prompt.
+            let trunc_out = classify_tml_native_tools_wire_turn(&wire, true);
+            prop_assert!(
+                matches!(trunc_out, ClassifiedTmlNativeToolsTurn::FormatError { .. }),
+                "expected FormatError on payload_truncated=true"
+            );
+            prop_assert!(trunc_out.render_user_retry_prompt().is_some());
+
+            // 4. Decoupled fault Check B: mismatched outer header vs inner `"name"` always fails closed.
+            let kind_pos = TmlNativeToolKind::ALL
+                .iter()
+                .position(|&k| k == call.tool_kind())
+                .unwrap();
+            let wrong_header = TmlNativeToolKind::ALL[(kind_pos + other_idx_offset) % 4].as_tool_name();
+            prop_assert!(parse_tml_native_tool_call_with_header(wrong_header, &encoded).is_err());
+
+            let mismatched_wire = format!(
+                "<|message_model|>{wrong_header}<|content_invoke_tool_json|>{encoded}<|end_message|><|content_model_end_sampling|>"
+            );
+            let mismatch_out = classify_tml_native_tools_wire_turn(&mismatched_wire, false);
+            prop_assert!(
+                matches!(mismatch_out, ClassifiedTmlNativeToolsTurn::FormatError { .. }),
+                "expected FormatError on mismatched tool header"
+            );
+            prop_assert!(mismatch_out.render_user_retry_prompt().is_some());
+
+            // 5. Decoupled fault Check C: `>= 2` tool calls in one turn always classify as FormatError.
+            let double_wire = format!(
+                "<|message_model|>{header}<|content_invoke_tool_json|>{encoded}<|end_message|><|message_model|>{header}<|content_invoke_tool_json|>{encoded}<|end_message|><|content_model_end_sampling|>"
+            );
+            let double_out = classify_tml_native_tools_wire_turn(&double_wire, false);
+            prop_assert!(
+                matches!(double_out, ClassifiedTmlNativeToolsTurn::FormatError { .. }),
+                "expected FormatError on >=2 tool calls"
+            );
+            prop_assert!(double_out.render_user_retry_prompt().is_some());
+        }
+
+        #[test]
+        fn prop_final_text_response_wire_roundtrips_and_rejects_truncation(
+            thinking_md in proptest::option::of(arb_nonempty_trimmed_wire_prose()),
+            response_text in arb_nonempty_trimmed_wire_prose(),
+        ) {
+            let mut wire = String::new();
+            if let Some(ref think) = thinking_md {
+                wire.push_str("<|message_model|><|content_thinking|>");
+                wire.push_str(think);
+                wire.push_str("<|end_message|>");
+            }
+            wire.push_str("<|message_model|><|content_text|>");
+            wire.push_str(&response_text);
+            wire.push_str("<|end_message|><|content_model_end_sampling|>");
+
+            let classified = classify_tml_native_tools_wire_turn(&wire, false);
+            prop_assert_eq!(classified.exo_channel(), Some(ExoChannel::Respond));
+            prop_assert_eq!(classified.render_user_retry_prompt(), None);
+            prop_assert_eq!(
+                classified,
+                ClassifiedTmlNativeToolsTurn::FinalTextResponse {
+                    thinking_md,
+                    response_text,
+                }
+            );
+
+            let trunc = classify_tml_native_tools_wire_turn(&wire, true);
+            prop_assert!(
+                matches!(trunc, ClassifiedTmlNativeToolsTurn::FormatError { .. }),
+                "expected FormatError on truncated final text"
+            );
+            prop_assert!(trunc.render_user_retry_prompt().is_some());
+        }
+    }
+}

@@ -291,7 +291,7 @@ impl ExoSamplingParams {
                 min_p: 0.02,
                 seed: None,
             },
-            super::ExoWireProfile::TmlNativeBash => Self {
+            super::ExoWireProfile::TmlNativeBash | super::ExoWireProfile::TmlNativeTools => Self {
                 temperature: 1.0,
                 min_p: 0.0,
                 seed: None,

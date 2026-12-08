@@ -1645,6 +1645,291 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
         finally:
             daemon.close()
 
+    def test_tml_native_tools_multiblock_five_outcome_bank_routing_and_guided_replay_parity(self) -> None:
+        """Blinded Brick C: Verify `wire_profile = "tml-native-tools"` across all 5 outcomes
+        (`'bash' -> 'bash'`, `'read' -> 'read'`, `'edit' -> 'edit'`, `'grep' -> 'rg'`, and
+        `<|content_text|>`-only `0`-tool `-> 'respond'`), multi-block `<|content_text|>` preamble +
+        tool invoke bank routing across distinct physical sidecar banks, and `GuidedReplay` parity."""
+        from inkling_worker.engine import (
+            TOK_CONTENT_THINKING,
+            TOK_INVOKE_TOOL_JSON,
+            TOK_MESSAGE_MODEL,
+            TOK_MODEL_END_SAMPLING,
+            tokenize_tml_v0_wire_text,
+        )
+
+        # Mount distinct non-zero sidecar overlays for role, orient, and all 5 payload banks so
+        # bank misrouting shows up both in span metadata AND in physical KV / `last_logits` parity.
+        bank_names = (
+            "ExoRole:implementer",
+            "OrientTrunk",
+            "ExoPayload:bash",
+            "ExoPayload:read",
+            "ExoPayload:edit",
+            "ExoPayload:rg",
+            "ExoPayload:respond",
+        )
+        cart_banks: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for idx, b_name in enumerate(bank_names):
+            sign = 1.0 if (idx % 2 == 0) else -1.0
+            scale = 0.14 + 0.03 * idx
+            gate_row = [sign * scale if (j + idx) % 3 != 0 else -sign * scale for j in range(64)]
+            site_key = "12@1" if b_name == "OrientTrunk" else "17@2"
+            cart_banks[b_name] = {
+                site_key: [
+                    {
+                        "slot_lo": 32 + idx,
+                        "slot_hi": 33 + idx,
+                        "w_gate": [gate_row],
+                        "w_up": [[0.20 + 0.02 * idx] * 64],
+                        "w_down": [[0.11 + 0.01 * idx] for _ in range(64)],
+                    }
+                ]
+            }
+        cart = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": len(bank_names),
+            "banks": cart_banks,
+        }
+        _, _, engine = fresh_mini_engine(cartridge_bundle=cart)
+        engine.allow_unpatched_exo_isa = False
+        encode = engine.plain_codec.encode_plain
+
+        prefix = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *encode("inspect and fix repo"), TOK_END_MESSAGE]
+        branches = [
+            {
+                "channel": ch,
+                "payload_bank": f"ExoPayload:{ch}",
+                "payload_grammar": "Unconstrained",
+                "max_payload_tokens": 96,
+                "plan_gear_shift": None,
+            }
+            for ch in ("bash", "read", "edit", "rg", "respond")
+        ]
+        expected_coda_channels = {"bash", "read", "edit", "rg", "respond"}
+
+        outcomes: list[tuple[str | None, str, str]] = [
+            ("bash", "bash", '{"name":"bash","args":{"command":"cd /repo && pytest -q"}}'),
+            ("read", "read", '{"name":"read","args":{"path":"src/lib.rs","start_line":1,"end_line":40}}'),
+            ("edit", "edit", '{"name":"edit","args":{"path":"src/lib.rs","old_string":"a","new_string":"b"}}'),
+            ("grep", "rg", '{"name":"grep","args":{"pattern":"ExoWireProfile","path":"crates"}}'),
+            (None, "respond", "All tests pass cleanly."),
+        ]
+
+        # 1. Multi-block generation (`<|content_thinking|>` + `<|content_text|>` preamble + tool invoke)
+        #    for all 4 tools (`bash`, `read`, `edit`, `grep -> rg`), verifying stock unpatched Exo ISA bypass,
+        #    default `min_p == 0.0`, preamble `ExoPayload:respond` -> tool `ExoPayload:<ch>` bank routing,
+        #    and full wire tokenization parity.
+        for hdr_name, expected_channel, payload_text in outcomes:
+            if hdr_name is None:
+                continue
+            slot_multi = f"multi_{expected_channel}"
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": slot_multi, "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+            )
+            cot_text = f"```python\n# unclosed fence allowed before {hdr_name}\n"
+            preamble_text = f"Status before {hdr_name}."
+            cot_ids = encode(cot_text)
+            preamble_ids = encode(preamble_text)
+            hdr_ids = encode(hdr_name)
+            payload_ids = encode(payload_text)
+
+            multi_draws = [
+                *cot_ids,
+                TOK_END_MESSAGE,
+                TOK_CONTENT_TEXT,
+                *preamble_ids,
+                TOK_END_MESSAGE,
+                TOK_MESSAGE_MODEL,
+                *hdr_ids,
+                TOK_INVOKE_TOOL_JSON,
+                *payload_ids,
+                TOK_END_MESSAGE,
+                TOK_MODEL_END_SAMPLING,
+            ]
+            observed_min_ps: list[float | None] = []
+
+            def _choose_multi(
+                logits: torch.Tensor,
+                *,
+                _draws: list[int] = multi_draws,
+                _mps: list[float | None] = observed_min_ps,
+                min_p: float | None = None,
+                **_: Any,
+            ) -> int:
+                _mps.append(min_p)
+                picked = _draws.pop(0)
+                self.assertTrue(bool(torch.isfinite(logits[picked]).item()), f"token {picked} was masked out")
+                return picked
+
+            with (
+                mock.patch("inkling_worker.engine._tokenizer_has_unpatched_exo_isa", return_value=True),
+                mock.patch.object(engine, "_sample_from_logits", side_effect=_choose_multi),
+            ):
+                out_multi = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": slot_multi,
+                        "wire_profile": "tml-native-tools",
+                        "role_stance_bank": "ExoRole:implementer",
+                        "orient_bank": "OrientTrunk",
+                        "effort": "0.99",
+                        "branches": branches,
+                        "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                    },
+                )
+
+            self.assertEqual(multi_draws, [])
+            self.assertTrue(all(mp == 0.0 for mp in observed_min_ps))
+            self.assertEqual(out_multi["status"], "generated_span")
+            self.assertEqual(out_multi["channel"], expected_channel)
+            self.assertEqual(out_multi["orient_thinking_md"], cot_text)
+            self.assertEqual(out_multi["raw_payload"], payload_text)
+            self.assertFalse(out_multi["payload_truncated"])
+            self.assertEqual(set(out_multi["opcode_logits_13"].keys()), expected_coda_channels)
+            self.assertEqual(out_multi["anchor_emitted_token_ids"]["cot_end_handoff"], TOK_CONTENT_TEXT)
+            if expected_channel == "bash":
+                self.assertIn("command_head", out_multi["captured_anchor_kinds"])
+                self.assertIn("subcommand_head", out_multi["captured_anchor_kinds"])
+
+            mode_spans = [sp for sp in out_multi["spans"] if sp["phase"] == "ModeLabel"]
+            self.assertEqual(len(mode_spans), 2)
+            self.assertEqual(mode_spans[0]["token_ids"], [TOK_CONTENT_TEXT])
+            self.assertEqual(mode_spans[0]["consumer_bank"], "OrientTrunk")
+            self.assertEqual(mode_spans[1]["token_ids"], [TOK_MESSAGE_MODEL, *hdr_ids, TOK_INVOKE_TOOL_JSON])
+            self.assertEqual(mode_spans[1]["consumer_bank"], "OrientTrunk")
+
+            payload_spans = [sp for sp in out_multi["spans"] if sp["phase"] == "PayloadBody"]
+            producer_banks = [sp["producer_bank"] for sp in payload_spans]
+            self.assertIn("ExoPayload:respond", producer_banks)
+            self.assertIn(f"ExoPayload:{expected_channel}", producer_banks)
+            self.assertEqual(payload_spans[-1]["producer_bank"], f"ExoPayload:{expected_channel}")
+            self.assertEqual(payload_spans[-1]["consumer_bank"], "Base")
+
+            flat_tids = [t for sp in out_multi["spans"] for t in sp["token_ids"]]
+            flat_banks = [sp["consumer_bank"] for sp in out_multi["spans"] for _ in sp["token_ids"]]
+            slot_st = engine._kv_slots[slot_multi]
+            self.assertEqual(slot_st.session_token_ids[len(prefix) :], flat_tids)
+            self.assertEqual(slot_st.session_token_banks[len(prefix) :], flat_banks)
+            full_wire = "".join(sp["text"] for sp in out_multi["spans"])
+            self.assertEqual(tokenize_tml_v0_wire_text(full_wire, engine.plain_codec), flat_tids)
+
+        # 2. Single-block generation vs `GuidedReplay` parity across ALL 5 outcomes
+        #    (`bash -> bash`, `read -> read`, `edit -> edit`, `grep -> rg`, `<|content_text|> -> respond`).
+        for hdr_name, expected_channel, payload_text in outcomes:
+            slot_live = f"live_{expected_channel}"
+            slot_guided = f"guided_{expected_channel}"
+            for sid in (slot_live, slot_guided):
+                handle_inkling_worker_request(
+                    engine,
+                    {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [prefix], "reset_kv": True},
+                )
+
+            cot_text = f"Deliberating for {expected_channel} outcome."
+            cot_ids = encode(cot_text)
+            payload_ids = encode(payload_text)
+            if hdr_name is None:
+                coda_open_ids = [TOK_CONTENT_TEXT]
+            else:
+                coda_open_ids = [*encode(hdr_name), TOK_INVOKE_TOOL_JSON]
+
+            live_draws = [
+                *cot_ids,
+                TOK_END_MESSAGE,
+                *coda_open_ids,
+                *payload_ids,
+                TOK_END_MESSAGE,
+                TOK_MODEL_END_SAMPLING,
+            ]
+
+            with mock.patch.object(
+                engine,
+                "_sample_from_logits",
+                side_effect=lambda logits, _d=live_draws, **kw: _d.pop(0),
+            ):
+                out_live = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": slot_live,
+                        "wire_profile": "tml-native-tools",
+                        "role_stance_bank": "ExoRole:implementer",
+                        "orient_bank": "OrientTrunk",
+                        "effort": "0.99",
+                        "branches": branches,
+                        "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                    },
+                )
+            self.assertEqual(live_draws, [])
+            self.assertEqual(out_live["channel"], expected_channel)
+            self.assertEqual(out_live["raw_payload"], payload_text)
+            self.assertEqual(out_live["orient_thinking_md"], cot_text)
+            self.assertEqual(set(out_live["opcode_logits_13"].keys()), expected_coda_channels)
+
+            # Verify live bank routing for this outcome:
+            live_spans = out_live["spans"]
+            self.assertEqual(live_spans[0]["phase"], "TurnOpenPrefill")
+            self.assertEqual(live_spans[0]["consumer_bank"], "ExoRole:implementer")
+            think_spans = [sp for sp in live_spans if sp["phase"] == "ThinkingBody"]
+            self.assertTrue(all(sp["consumer_bank"] == "ExoRole:implementer" for sp in think_spans))
+            mode_spans_1 = [sp for sp in live_spans if sp["phase"] == "ModeLabel"]
+            self.assertEqual(len(mode_spans_1), 1)
+            self.assertEqual(mode_spans_1[0]["token_ids"], coda_open_ids)
+            self.assertEqual(mode_spans_1[0]["consumer_bank"], "OrientTrunk")
+            p_spans_1 = [sp for sp in live_spans if sp["phase"] == "PayloadBody"]
+            self.assertTrue(all(sp["producer_bank"] == f"ExoPayload:{expected_channel}" for sp in p_spans_1))
+            self.assertEqual(p_spans_1[0]["consumer_bank"], f"ExoPayload:{expected_channel}")
+            self.assertEqual(p_spans_1[-1]["consumer_bank"], "Base")
+
+            # Now run `GuidedReplay` on `slot_guided` with identical turn spec and verify parity!
+            out_guided = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": slot_guided,
+                    "wire_profile": "tml-native-tools",
+                    "role_stance_bank": "ExoRole:implementer",
+                    "orient_bank": "OrientTrunk",
+                    "effort": "0.99",
+                    "branches": branches,
+                    "capture_anchor_kinds": ["cot_end_handoff", "command_head", "subcommand_head"],
+                    "turn_actuation": {
+                        "mode": "guided_replay",
+                        "channel": expected_channel,
+                        "orient_thinking_md": cot_text,
+                        "raw_payload": payload_text,
+                    },
+                },
+            )
+            self.assertEqual(out_guided["status"], "generated_span")
+            self.assertEqual(out_guided["turn_origin"], "guided_replay")
+            self.assertEqual(out_guided["channel"], expected_channel)
+            self.assertEqual(out_guided["orient_thinking_md"], cot_text)
+            self.assertEqual(out_guided["raw_payload"], payload_text)
+            self.assertEqual(out_guided["seq_len_after"], out_live["seq_len_after"])
+            self.assertEqual(out_guided["captured_anchor_kinds"], out_live["captured_anchor_kinds"])
+            self.assertEqual(out_guided["anchor_emitted_token_ids"], out_live["anchor_emitted_token_ids"])
+            self.assertEqual(out_guided["anchor_token_indices"], out_live["anchor_token_indices"])
+            self.assertEqual(set(out_guided["opcode_logits_13"].keys()), expected_coda_channels)
+
+            guided_modes = [sp for sp in out_guided["spans"] if sp["phase"] == "ModeLabel"]
+            self.assertEqual(len(guided_modes), 1)
+            self.assertEqual(guided_modes[0]["token_ids"], coda_open_ids)
+            self.assertEqual(guided_modes[0]["consumer_bank"], "OrientTrunk")
+
+            st_live = engine._kv_slots[slot_live]
+            st_guided = engine._kv_slots[slot_guided]
+            self.assertEqual(st_guided.session_token_ids, st_live.session_token_ids)
+            self.assertEqual(st_guided.session_token_banks, st_live.session_token_banks)
+            kv_diff, conv_diff = max_cache_and_conv_diff(st_live.cache, st_guided.cache)
+            logit_diff = float((st_live.last_logits - st_guided.last_logits).abs().max().item())
+            self.assertLess(kv_diff, 1e-5, f"KV mismatch on {expected_channel}: {kv_diff}")
+            self.assertLess(conv_diff, 1e-5, f"ShortConv mismatch on {expected_channel}: {conv_diff}")
+            self.assertLess(logit_diff, 1e-5, f"Logit mismatch on {expected_channel}: {logit_diff}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,13 +24,20 @@ impl<P: GuestExecPort> FlightSession<P> {
         wire_profile: portia_core::exo::ExoWireProfile,
         sampling: portia_core::ExoSamplingParams,
         seed: Option<u64>,
-        resource_profile: RunResourceProfile,
+        mut resource_profile: RunResourceProfile,
         keep_warm: bool,
         explicit_arm: Option<D1ExperimentArm>,
         worker: &mut W,
         mut sandbox: JjSandbox<P>,
         bpe_encoder: Arc<dyn PlainBpeEncoder>,
     ) -> Result<Self, GymError> {
+        if wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools
+            && resource_profile.max_orient_thinking_tokens
+                == portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS
+        {
+            resource_profile.max_orient_thinking_tokens =
+                portia_core::exo::DEFAULT_EXO_MAX_TURN_TOKENS;
+        }
         resource_profile.validate().map_err(|e| {
             GymError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

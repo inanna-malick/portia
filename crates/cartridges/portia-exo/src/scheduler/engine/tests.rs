@@ -924,6 +924,7 @@ fn byte0_frames_profile_matched_declaration_and_kernel_card_then_validates_resum
         ExoWireProfile::LegacyJson,
         ExoWireProfile::NativeSympathetic,
         ExoWireProfile::TmlNativeBash,
+        ExoWireProfile::TmlNativeTools,
     ] {
         let legend = crate::render_byte0_legend_for_profile(profile);
         let kernel_card = render_kernel_card_for_profile(profile);
@@ -1002,7 +1003,8 @@ fn byte0_frames_profile_matched_declaration_and_kernel_card_then_validates_resum
             wire_profile: match profile {
                 ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
                 ExoWireProfile::NativeSympathetic => ExoWireProfile::TmlNativeBash,
-                ExoWireProfile::TmlNativeBash => ExoWireProfile::LegacyJson,
+                ExoWireProfile::TmlNativeBash => ExoWireProfile::TmlNativeTools,
+                ExoWireProfile::TmlNativeTools => ExoWireProfile::LegacyJson,
             },
             ..Default::default()
         };
@@ -1046,7 +1048,9 @@ async fn thinking_closure_and_profile_bind_live_dom_stream_and_replay() {
             ExoWireProfile::NativeSympathetic => {
                 NativeCodingToolset::encode_exo_call(&call).unwrap()
             }
-            ExoWireProfile::TmlNativeBash => unreachable!("15-op Read channel loop"),
+            ExoWireProfile::TmlNativeBash | ExoWireProfile::TmlNativeTools => {
+                unreachable!("15-op Read channel loop")
+            }
         };
         for forced in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1108,7 +1112,9 @@ async fn thinking_closure_and_profile_bind_live_dom_stream_and_replay() {
             crossed.wire_profile = match profile {
                 ExoWireProfile::LegacyJson => ExoWireProfile::NativeSympathetic,
                 ExoWireProfile::NativeSympathetic => ExoWireProfile::LegacyJson,
-                ExoWireProfile::TmlNativeBash => ExoWireProfile::LegacyJson,
+                ExoWireProfile::TmlNativeBash | ExoWireProfile::TmlNativeTools => {
+                    ExoWireProfile::LegacyJson
+                }
             };
             assert!(replay(&crossed).is_err());
         }
@@ -1162,4 +1168,626 @@ async fn budget_abort_records_a_channelless_attempt_before_tool_dispatch() {
         before
     );
     assert!(scheduler.turn_records().is_empty());
+}
+
+#[cfg(test)]
+fn build_tml_native_tools_turn_output(
+    encoder: &dyn PlainBpeEncoder,
+    thinking_md: &str,
+    blocks: &[(&str, ExoChannel, &str)],
+) -> ExoIsaTurnOutput {
+    use portia_core::exo::{TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON};
+    use portia_core::relay::protocol::inkling_exo_isa::OptionCSpanEndings;
+
+    let role_bank = CartridgeBank::ExoRole(ExoRoleStance::Coordinator);
+    let orient_bank = CartridgeBank::OrientTrunk;
+    let think_toks = encoder.encode_plain(thinking_md).unwrap();
+
+    let mut owned_mode_toks: Vec<Vec<u32>> = Vec::with_capacity(blocks.len());
+    let mut owned_body_toks: Vec<Vec<u32>> = Vec::with_capacity(blocks.len());
+    let mut owned_mode_strs: Vec<String> = Vec::with_capacity(blocks.len());
+    for &(hdr_or_text, _ch, body) in blocks {
+        if hdr_or_text == "<|content_text|>" {
+            owned_mode_toks.push(vec![TOK_CONTENT_TEXT]);
+            owned_mode_strs.push("<|content_text|>".to_string());
+        } else {
+            let mut m_toks = encoder.encode_plain(hdr_or_text).unwrap().as_slice().to_vec();
+            m_toks.push(TOK_INVOKE_TOOL_JSON);
+            owned_mode_toks.push(m_toks);
+            owned_mode_strs.push(format!("{hdr_or_text}<|content_invoke_tool_json|>"));
+        }
+        owned_body_toks.push(encoder.encode_plain(body).unwrap().as_slice().to_vec());
+    }
+
+    let span_blocks: Vec<(&str, &[u32], CartridgeBank, &str, &[u32])> = blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, &(_hdr, ch, body))| {
+            (
+                owned_mode_strs[idx].as_str(),
+                owned_mode_toks[idx].as_slice(),
+                CartridgeBank::ExoPayload(ch),
+                body,
+                owned_body_toks[idx].as_slice(),
+            )
+        })
+        .collect();
+
+    let spans = InklingExoIsaProtocol::build_tml_native_tools_spans(
+        true,
+        role_bank,
+        orient_bank,
+        thinking_md,
+        think_toks.as_slice(),
+        &span_blocks,
+        OptionCSpanEndings::default(),
+    )
+    .expect("valid TmlNativeTools spans");
+
+    let primary_channel = blocks
+        .iter()
+        .find(|&&(hdr, _, _)| hdr != "<|content_text|>")
+        .map(|&(_, ch, _)| ch)
+        .unwrap_or(blocks[0].1);
+    let raw_payload = if blocks.len() == 1 {
+        blocks[0].2.to_string()
+    } else {
+        blocks
+            .iter()
+            .filter(|&&(hdr, _, _)| hdr != "<|content_text|>")
+            .map(|&(_, _, b)| b)
+            .next()
+            .unwrap_or(blocks[0].2)
+            .to_string()
+    };
+    let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
+
+    let mut out = build_span_output(encoder, ExoChannel::Read, "{}");
+    out.thinking_budget_forced = false;
+    out.channel = primary_channel;
+    out.pre_plan_channel = None;
+    out.orient_thinking_md = thinking_md.to_string();
+    out.plan_section_md = None;
+    out.raw_payload = raw_payload;
+    out.injected_hud = None;
+    out.thinking_truncated = false;
+    out.payload_truncated = false;
+    out.spans = spans;
+    out.seq_len_after = seq_len_after;
+    out
+}
+
+#[tokio::test]
+async fn tml_native_tools_multi_turn_grep_read_edit_bash_respond_and_format_error_retry_e2e() {
+    use portia_core::exo::{
+        ExoTurnTerminationKind, ExoWireProfile, ParsedTmlNativeToolCall,
+        DEFAULT_EXO_MAX_TURN_TOKENS, TOK_CONTENT_TEXT, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    };
+    use portia_core::PrefillSegmentKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    std::fs::write(tmp.path().join("app.py"), "def calc():\n    return 0\n").unwrap();
+    std::fs::write(
+        tmp.path().join("test_app.py"),
+        "import unittest\nimport app\nclass TestApp(unittest.TestCase):\n    def test_calc(self):\n        self.assertEqual(app.calc(), 42)\n",
+    )
+    .unwrap();
+
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+
+    // Turn 0: `grep` with 0 matches -> MUST stay `ExoToolOutcome::Ok` (`Prefill:ToolObs`), not `ToolObsError`!
+    let grep_zero = ParsedTmlNativeToolCall::Grep {
+        pattern: "nonexistent_symbol_xyz".to_string(),
+        path: None,
+        glob: None,
+        case_insensitive: false,
+        context_lines: None,
+        max_hits: None,
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "```python\n# unclosed markdown fence allowed in unconstrained TmlNativeTools thinking\n",
+        &[("grep", ExoChannel::Rg, &grep_zero.encode_invoke_json())],
+    ));
+
+    // Turn 1: `grep` locating `def calc` in `app.py`:
+    let grep_hit = ParsedTmlNativeToolCall::Grep {
+        pattern: "def calc".to_string(),
+        path: Some("app.py".to_string()),
+        glob: None,
+        case_insensitive: false,
+        context_lines: Some(1),
+        max_hits: Some(10),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Search for calc definition.\n",
+        &[("grep", ExoChannel::Rg, &grep_hit.encode_invoke_json())],
+    ));
+
+    // Turn 2: `read` inspecting `/app/app.py` (sympathetic `/app/` stripping):
+    let read_call = ParsedTmlNativeToolCall::Read {
+        path: "/app/app.py".to_string(),
+        start_line: Some(1),
+        end_line: Some(10),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Read app.py.\n",
+        &[("read", ExoChannel::Read, &read_call.encode_invoke_json())],
+    ));
+
+    // Turn 3: Format error (2 tool calls in one assistant turn) -> `<|message_user|>` retry prompt!
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Try calling two tools at once.\n",
+        &[
+            ("read", ExoChannel::Read, &read_call.encode_invoke_json()),
+            ("grep", ExoChannel::Rg, &grep_hit.encode_invoke_json()),
+        ],
+    ));
+
+    // Turn 4: `edit` updating `return 0` -> `return 42` in `app.py`:
+    let edit_call = ParsedTmlNativeToolCall::Edit {
+        path: "app.py".to_string(),
+        old_string: "    return 0".to_string(),
+        new_string: "    return 42".to_string(),
+        replace_all: false,
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Apply exact edit.\n",
+        &[("edit", ExoChannel::Edit, &edit_call.encode_invoke_json())],
+    ));
+
+    // Turn 5: `bash` running unittest (even echoing `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` first must NOT hijack completion!):
+    let bash_call = ParsedTmlNativeToolCall::Bash {
+        command: "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\n' && python3 -m unittest test_app.py"
+            .to_string(),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Run test suite.\n",
+        &[("bash", ExoChannel::Bash, &bash_call.encode_invoke_json())],
+    ));
+
+    // Turn 6: `<|content_text|>` final text summary (`0` tool calls) -> `ActorTurnOutcome::Responded`!
+    let final_summary = "Updated `calc()` in `app.py` to return 42 and verified `test_app.py` passes.";
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Tests are green; summarize fix.\n",
+        &[("<|content_text|>", ExoChannel::Respond, final_summary)],
+    ));
+
+    let config = ActorSchedulerConfig {
+        wire_profile: ExoWireProfile::TmlNativeTools,
+        ..Default::default()
+    };
+    let goal = "Fix `calc()` in `app.py` so it returns 42.";
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        goal,
+        TmlReasoningEffort::XHigh099,
+        config,
+        42,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+
+    // Check Byte-0 legend, system prompt, upgraded 16,384 orient budget, min_p = 0.0, and clean bare goal:
+    let root_boot = scheduler.node(scheduler.root_id()).unwrap();
+    assert_eq!(
+        root_boot.episode.max_orient_thinking_tokens,
+        DEFAULT_EXO_MAX_TURN_TOKENS
+    );
+    assert_eq!(root_boot.episode.sampling.min_p, 0.0);
+    let ContextNode::Byte0System { wire_text: b0, .. } =
+        &root_boot.episode.context_tree.children[0].label
+    else {
+        panic!("expected Byte0System");
+    };
+    assert!(b0.contains(portia_core::exo::TML_NATIVE_TOOLS_TOOL_DECLARE_JSON));
+    assert!(b0.contains(portia_core::exo::TML_NATIVE_TOOLS_SYSTEM_PROMPT));
+    assert!(b0.contains("<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|>"));
+    let ContextNode::UserGoal { wire_text: u0, .. } =
+        &root_boot.episode.context_tree.children[1].label
+    else {
+        panic!("expected UserGoal");
+    };
+    assert_eq!(u0, goal, "TmlNativeTools must pass bare user goal without mini.yaml boilerplate");
+    assert!(!u0.contains("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"));
+
+    // Step Turns 0..=5 (`Continued`) and Turn 6 (`Responded`):
+    for step_idx in 0..6 {
+        let out = scheduler
+            .step_next_turn(&mut worker)
+            .await
+            .unwrap()
+            .expect("runnable turn");
+        assert!(
+            matches!(out, ActorTurnOutcome::Continued { .. }),
+            "step {step_idx} should continue, got {out:?}"
+        );
+        if step_idx == 3 {
+            assert_eq!(
+                scheduler
+                    .node(scheduler.root_id())
+                    .unwrap()
+                    .episode
+                    .consecutive_format_errors,
+                1
+            );
+        } else {
+            assert_eq!(
+                scheduler
+                    .node(scheduler.root_id())
+                    .unwrap()
+                    .episode
+                    .consecutive_format_errors,
+                0
+            );
+        }
+    }
+
+    let final_out = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .unwrap()
+        .expect("final respond turn");
+    let ActorTurnOutcome::Responded { response, .. } = final_out else {
+        panic!("expected ActorTurnOutcome::Responded, got {final_out:?}");
+    };
+    assert_eq!(response.summary, final_summary);
+    assert_eq!(
+        response
+            .changed_paths
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["app.py"]
+    );
+    assert!(scheduler.is_root_terminal());
+
+    let records = scheduler.turn_records();
+    assert_eq!(records.len(), 7);
+    assert_eq!(records[0].channel, ExoChannel::Rg);
+    assert_eq!(records[1].channel, ExoChannel::Rg);
+    assert_eq!(records[2].channel, ExoChannel::Read);
+    assert_eq!(
+        records[3].termination,
+        ExoTurnTerminationKind::MalformedPayload
+    );
+    assert_eq!(records[4].channel, ExoChannel::Edit);
+    assert_eq!(records[4].posture_after, WorktreePosture::DirtyUnverified);
+    assert_eq!(records[5].channel, ExoChannel::Bash);
+    assert_eq!(records[6].channel, ExoChannel::Respond);
+    assert!(records[6]
+        .bank_spans
+        .iter()
+        .any(|s| s.producer_bank == Some(CartridgeBank::ExoPayload(ExoChannel::Respond))));
+
+    // Verify tool observation framing (`"grep"`, `"read"`, `"edit"`, `"bash"`) & prefill banks:
+    let root_final = scheduler.node(scheduler.root_id()).unwrap();
+    let dom_children = &root_final.episode.context_tree.children;
+    // child[2] = Turn 0 (grep 0 matches -> Prefill:ToolObs, framed with "grep"):
+    let ContextNode::TurnRecord(t0_rec) = &dom_children[2].label else {
+        panic!("expected Turn 0 record");
+    };
+    assert_eq!(
+        t0_rec.obs_bank,
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+        "0-match grep must route to Prefill:ToolObs, not ToolObsError"
+    );
+    let grep_bpe = enc.encode_plain("grep").unwrap();
+    let expected_grep_open: Vec<u32> = [TOK_MESSAGE_TOOL]
+        .into_iter()
+        .chain(grep_bpe.as_slice().iter().copied())
+        .chain([TOK_CONTENT_TEXT])
+        .collect();
+    assert!(t0_rec.obs_tokens.as_slice().starts_with(&expected_grep_open));
+
+    // child[5] = Turn 3 (format error -> `<|message_user|><|content_text|>` retry):
+    let ContextNode::TurnRecord(t3_rec) = &dom_children[5].label else {
+        panic!("expected Turn 3 format error record");
+    };
+    assert_eq!(t3_rec.obs_tokens.as_slice()[0], TOK_MESSAGE_USER);
+    assert_eq!(t3_rec.obs_tokens.as_slice()[1], TOK_CONTENT_TEXT);
+    assert!(t3_rec.obs_wire_text.contains("Tool format error:"));
+
+    // Verify pure-CPU `EpisodeReplayTape` reproduces the complete 7-turn trajectory:
+    let (replayed, _, _) = replay_episode_tape_on_cpu(
+        &scheduler.initial_root_episode_state,
+        &root_final.replay_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("clean CPU replay of 7-turn TmlNativeTools trajectory");
+    assert_eq!(replayed.context_tree, root_final.episode.context_tree);
+    assert!(replayed.tml_bash_terminal);
+}
+
+#[tokio::test]
+async fn tml_native_tools_empty_workspace_one_bounce_and_three_format_errors_escalation_e2e() {
+    use portia_core::exo::ExoWireProfile;
+
+    // 1. In `ReadWrite` with `mutation_epoch == 0`, first `FinalTextResponse` bounces once with a
+    //    neutral continuation prompt; second confirmation completes cleanly as `Responded`:
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Plan first.\n",
+        &[(
+            "<|content_text|>",
+            ExoChannel::Respond,
+            "I will inspect the files next.",
+        )],
+    ));
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Confirm no changes required.\n",
+        &[(
+            "<|content_text|>",
+            ExoChannel::Respond,
+            "Confirmed: no code changes are needed.",
+        )],
+    ));
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Check if changes are needed.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        7,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+
+    let first = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, ActorTurnOutcome::Continued { .. }));
+    let second = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(second, ActorTurnOutcome::Responded { ref response, .. } if response.summary == "Confirmed: no code changes are needed.")
+    );
+    let root_node = scheduler.node(scheduler.root_id()).unwrap();
+    let (replayed, _, _) = replay_episode_tape_on_cpu(
+        &scheduler.initial_root_episode_state,
+        &root_node.replay_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("CPU replay of 1-bounce empty-workspace trajectory");
+    assert_eq!(replayed.context_tree, root_node.episode.context_tree);
+
+    // 2. Three consecutive format errors terminate with `RepeatedFormatError`:
+    let tmp_err = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp_err.path());
+    let mut err_worker = ResumeProbeWorker::default();
+    for _ in 0..3 {
+        err_worker
+            .scripted_turns
+            .push(build_tml_native_tools_turn_output(
+                &enc,
+                "Malformed JSON.\n",
+                &[("bash", ExoChannel::Bash, "{not valid json")],
+            ));
+    }
+    let mut err_sched = ActorScheduler::boot_root(
+        &mut err_worker,
+        attach_test_sandbox(&tmp_err).await,
+        "Run checks.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        9,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        err_sched.step_next_turn(&mut err_worker).await.unwrap().unwrap(),
+        ActorTurnOutcome::Continued { .. }
+    ));
+    assert!(matches!(
+        err_sched.step_next_turn(&mut err_worker).await.unwrap().unwrap(),
+        ActorTurnOutcome::Continued { .. }
+    ));
+    let third = err_sched
+        .step_next_turn(&mut err_worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(third, ActorTurnOutcome::Escalated { ref escalation, .. } if escalation.blocker == "RepeatedFormatError")
+    );
+}
+
+#[tokio::test]
+async fn tml_native_tools_bash_new_untracked_file_responds_with_zero_bounce_and_replays_on_cpu() {
+    use portia_core::exo::{ExoWireProfile, ParsedTmlNativeToolCall};
+
+    // 1. Turn 0: `bash` creates a new untracked source file (`new_module.py`) without modifying any
+    //    existing tracked file -> advances `mutation_epoch` and records `uncommitted_dirty_paths`, so
+    //    Turn 1 `<|content_text|>` `FinalTextResponse` completes immediately with `0` bounce and
+    //    replays deterministically on CPU via `replay_episode_tape_on_cpu`:
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+
+    let create_bash = ParsedTmlNativeToolCall::Bash {
+        command: "cat > new_module.py <<'EOF'\ndef answer() -> int:\n    return 42\nEOF\n"
+            .to_string(),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Create new_module.py via bash since edit modifies existing files.\n",
+        &[("bash", ExoChannel::Bash, &create_bash.encode_invoke_json())],
+    ));
+    let summary = "Created `new_module.py` implementing `answer()`.";
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Summarize the newly created module.\n",
+        &[("<|content_text|>", ExoChannel::Respond, summary)],
+    ));
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Create `new_module.py` defining `answer() -> int`.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        17,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+
+    let t0 = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .unwrap()
+        .expect("Turn 0 bash create file");
+    assert!(matches!(t0, ActorTurnOutcome::Continued { .. }));
+    let root_after_t0 = scheduler.node(scheduler.root_id()).unwrap();
+    assert_eq!(root_after_t0.episode.epistemic.mutation_epoch, 1);
+    assert_eq!(
+        root_after_t0.episode.epistemic.posture,
+        WorktreePosture::DirtyUnverified
+    );
+    assert_eq!(
+        root_after_t0
+            .episode
+            .uncommitted_dirty_paths
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["new_module.py"]
+    );
+    assert!(!root_after_t0.episode.tml_tools_empty_ws_bounced);
+
+    let t1 = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .unwrap()
+        .expect("Turn 1 final text response without bounce");
+    let ActorTurnOutcome::Responded { response, .. } = t1 else {
+        panic!("expected immediate ActorTurnOutcome::Responded with 0 bounce, got {t1:?}");
+    };
+    assert_eq!(response.summary, summary);
+    assert_eq!(
+        response
+            .changed_paths
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["new_module.py"]
+    );
+    assert!(scheduler.is_root_terminal());
+    assert_eq!(scheduler.turn_records().len(), 2);
+
+    let root_final = scheduler.node(scheduler.root_id()).unwrap();
+    assert!(!root_final.episode.tml_tools_empty_ws_bounced);
+    assert_eq!(root_final.episode.epistemic.mutation_epoch, 1);
+    let (replayed, _, _) = replay_episode_tape_on_cpu(
+        &scheduler.initial_root_episode_state,
+        &root_final.replay_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("clean CPU replay of bash-created untracked file + 0-bounce respond");
+    assert_eq!(replayed, root_final.episode);
+    assert!(replayed.tml_bash_terminal);
+    assert!(!replayed.tml_tools_empty_ws_bounced);
+
+    // 2. Control: cache-only untracked artifacts (`__pycache__` / `.pytest_cache`) leave
+    //    `mutation_epoch == 0` so the first text-only turn still bounces once:
+    let tmp_cache = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp_cache.path());
+    let mut cache_worker = ResumeProbeWorker::default();
+    let cache_bash = ParsedTmlNativeToolCall::Bash {
+        command: "mkdir -p __pycache__ .pytest_cache && printf 'x' > __pycache__/m.pyc && printf 'y' > .pytest_cache/README.md".to_string(),
+    };
+    cache_worker
+        .scripted_turns
+        .push(build_tml_native_tools_turn_output(
+            &enc,
+            "Run exploratory command creating only cache dirs.\n",
+            &[("bash", ExoChannel::Bash, &cache_bash.encode_invoke_json())],
+        ));
+    cache_worker
+        .scripted_turns
+        .push(build_tml_native_tools_turn_output(
+            &enc,
+            "Premature text turn.\n",
+            &[("<|content_text|>", ExoChannel::Respond, "Done?")],
+        ));
+    cache_worker
+        .scripted_turns
+        .push(build_tml_native_tools_turn_output(
+            &enc,
+            "Confirm no changes.\n",
+            &[("<|content_text|>", ExoChannel::Respond, "Confirmed clean.")],
+        ));
+    let mut cache_sched = ActorScheduler::boot_root(
+        &mut cache_worker,
+        attach_test_sandbox(&tmp_cache).await,
+        "Inspect workspace.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        19,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        cache_sched.step_next_turn(&mut cache_worker).await.unwrap().unwrap(),
+        ActorTurnOutcome::Continued { .. }
+    ));
+    assert_eq!(
+        cache_sched.node(cache_sched.root_id()).unwrap().episode.epistemic.mutation_epoch,
+        0
+    );
+    assert!(matches!(
+        cache_sched.step_next_turn(&mut cache_worker).await.unwrap().unwrap(),
+        ActorTurnOutcome::Continued { .. }
+    ));
+    assert!(
+        cache_sched.node(cache_sched.root_id()).unwrap().episode.tml_tools_empty_ws_bounced
+    );
+    assert!(matches!(
+        cache_sched.step_next_turn(&mut cache_worker).await.unwrap().unwrap(),
+        ActorTurnOutcome::Responded { .. }
+    ));
+    let cache_root = cache_sched.node(cache_sched.root_id()).unwrap();
+    let (cache_replayed, _, _) = replay_episode_tape_on_cpu(
+        &cache_sched.initial_root_episode_state,
+        &cache_root.replay_tape,
+        cache_worker.bank_resolution_policy(),
+    )
+    .expect("clean CPU replay of cache-only 1-bounce trajectory");
+    assert_eq!(cache_replayed, cache_root.episode);
 }

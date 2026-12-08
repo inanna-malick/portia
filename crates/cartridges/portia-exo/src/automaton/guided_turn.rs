@@ -430,7 +430,7 @@ impl VerifiedGuidedExoTurn {
                     return Err(GuidedTurnValidationError::WireProfileMismatch {
                         profile: wire_profile,
                         channel: spec.channel,
-                        detail: "structured JSON object payloads are admissible only on `LegacyJson` or `TmlNativeBash`".to_string(),
+                        detail: "structured JSON object payloads are admissible only on `LegacyJson`, `TmlNativeBash`, or `TmlNativeTools`".to_string(),
                     });
                 }
                 ExoWireProfile::TmlNativeBash => {
@@ -460,6 +460,62 @@ impl VerifiedGuidedExoTurn {
                             source,
                         })?;
                     (candidate_wire, call)
+                }
+                ExoWireProfile::TmlNativeTools => {
+                    if spec.channel == ExoChannel::Respond {
+                        let summary_str = obj
+                            .get("summary")
+                            .or_else(|| obj.get("response"))
+                            .or_else(|| obj.get("text"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|_| obj.len() == 1)
+                            .ok_or_else(|| GuidedTurnValidationError::WireProfileMismatch {
+                                profile: wire_profile,
+                                channel: spec.channel,
+                                detail: "`TmlNativeTools` `respond` expects a plain-text payload string or `{\"summary\": \"...\"}`".to_string(),
+                            })?;
+                        let norm = normalize_lf(summary_str);
+                        let call = parse_channel_payload(wire_profile, spec.channel, &norm)
+                            .map_err(|source| GuidedTurnValidationError::PayloadDecodeError {
+                                profile: wire_profile,
+                                channel: spec.channel,
+                                source,
+                            })?;
+                        (norm, call)
+                    } else if let Some(tool_kind) =
+                        portia_core::exo::TmlNativeToolKind::from_exo_channel(spec.channel)
+                    {
+                        let raw_obj_json = serde_json::Value::Object(obj.clone()).to_string();
+                        let parsed_tml = portia_core::exo::parse_tml_native_tool_call_with_header(
+                            tool_kind.as_tool_name(),
+                            &raw_obj_json,
+                        )
+                        .map_err(|detail| GuidedTurnValidationError::PayloadDecodeError {
+                            profile: wire_profile,
+                            channel: spec.channel,
+                            source: ModelVisibleToolError::InvalidToolJson { detail },
+                        })?;
+                        let call =
+                            super::exo_isa_wire::parsed_tml_native_tool_call_to_exo_call(&parsed_tml)
+                                .map_err(|source| GuidedTurnValidationError::PayloadDecodeError {
+                                    profile: wire_profile,
+                                    channel: spec.channel,
+                                    source,
+                                })?;
+                        let candidate_wire = if obj.contains_key("name") && obj.contains_key("args")
+                        {
+                            raw_obj_json
+                        } else {
+                            parsed_tml.encode_invoke_json()
+                        };
+                        (candidate_wire, call)
+                    } else {
+                        return Err(GuidedTurnValidationError::WireProfileMismatch {
+                            profile: wire_profile,
+                            channel: spec.channel,
+                            detail: "`TmlNativeTools` permits only `bash`, `read`, `edit`, `rg`, or `respond`".to_string(),
+                        });
+                    }
                 }
                 ExoWireProfile::LegacyJson => {
                     if spec.channel == ExoChannel::Python {

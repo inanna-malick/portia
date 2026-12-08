@@ -459,6 +459,150 @@ impl InklingExoIsaProtocol {
         Ok(spans)
     }
 
+    /// Construct canonical first-party `tml_v0` [`PenSpanRecord`]s for [`ExoWireProfile::TmlNativeTools`]
+    /// where each post-thinking assistant block carries its own resolved `payload_bank`
+    /// (e.g. `<|content_text|>` preamble on `ExoPayload(Respond)` followed by `read<|content_invoke_tool_json|>`
+    /// on `ExoPayload(Read)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tml_native_tools_spans(
+        open_thinking_envelope: bool,
+        role_bank: CartridgeBank,
+        orient_bank: CartridgeBank,
+        orient_thinking_md: &str,
+        orient_thinking_tokens: &[u32],
+        blocks: &[(&str, &[u32], CartridgeBank, &str, &[u32])],
+        endings: OptionCSpanEndings,
+    ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
+        if blocks.is_empty() {
+            return Err(span_violation(
+                0,
+                "build_tml_native_tools_spans requires at least one post-thinking assistant block",
+            ));
+        }
+        let mut spans = Vec::with_capacity(4 + blocks.len() * 2);
+        if open_thinking_envelope {
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: role_bank,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            });
+            if !orient_thinking_tokens.is_empty() {
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::ThinkingBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(role_bank),
+                    consumer_bank: role_bank,
+                    text: orient_thinking_md.to_string(),
+                    token_ids: orient_thinking_tokens.to_vec(),
+                });
+            }
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: endings.thinking_budget_forced,
+                step_index: spans.len(),
+                phase: RelayPhase::PostThinkingPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: orient_bank,
+                text: "<|end_message|><|message_model|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            });
+        } else {
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: orient_bank,
+                text: "<|message_model|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL],
+            });
+        }
+
+        for (b_idx, &(mode_text, mode_tokens, blk_payload_bank, body_text, body_plain_tokens)) in
+            blocks.iter().enumerate()
+        {
+            let is_last = b_idx + 1 == blocks.len();
+            let (eff_mode_text, eff_mode_tokens) = if b_idx == 0 {
+                (mode_text.to_string(), mode_tokens.to_vec())
+            } else {
+                let mut prefixed = Vec::with_capacity(1 + mode_tokens.len());
+                prefixed.push(TOK_MESSAGE_MODEL);
+                prefixed.extend_from_slice(mode_tokens);
+                (format!("<|message_model|>{mode_text}"), prefixed)
+            };
+            spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
+                step_index: spans.len(),
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(orient_bank),
+                consumer_bank: orient_bank,
+                text: eff_mode_text,
+                token_ids: eff_mode_tokens,
+            });
+            if is_last && endings.harness_detach_end_message {
+                if !body_plain_tokens.is_empty() {
+                    spans.push(PenSpanRecord {
+                        thinking_budget_forced: false,
+                        step_index: spans.len(),
+                        phase: RelayPhase::PayloadBody,
+                        pen: PenOwner::PayloadPen,
+                        producer_bank: Some(blk_payload_bank),
+                        consumer_bank: blk_payload_bank,
+                        text: body_text.to_string(),
+                        token_ids: body_plain_tokens.to_vec(),
+                    });
+                }
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::TurnComplete,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: CartridgeBank::Base,
+                    text: "<|end_message|><|content_model_end_sampling|>".to_string(),
+                    token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+                });
+            } else {
+                let mut combined_ids = Vec::with_capacity(body_plain_tokens.len() + 1);
+                combined_ids.extend_from_slice(body_plain_tokens);
+                combined_ids.push(TOK_END_MESSAGE);
+                spans.push(PenSpanRecord {
+                    thinking_budget_forced: false,
+                    step_index: spans.len(),
+                    phase: RelayPhase::PayloadBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(blk_payload_bank),
+                    consumer_bank: CartridgeBank::Base,
+                    text: format!("{body_text}<|end_message|>"),
+                    token_ids: combined_ids,
+                });
+                if is_last {
+                    spans.push(PenSpanRecord {
+                        thinking_budget_forced: false,
+                        step_index: spans.len(),
+                        phase: RelayPhase::TurnComplete,
+                        pen: PenOwner::HarnessPen,
+                        producer_bank: None,
+                        consumer_bank: CartridgeBank::Base,
+                        text: "<|content_model_end_sampling|>".to_string(),
+                        token_ids: vec![TOK_MODEL_END_SAMPLING],
+                    });
+                }
+            }
+        }
+        Self::verify_pen_schedule(&spans)?;
+        Ok(spans)
+    }
+
     /// Extract structured post-thinking [`TmlBashAssistantBlock`]s directly from verified [`PenSpanRecord`]s.
     #[must_use]
     pub fn extract_tml_native_bash_blocks(spans: &[PenSpanRecord]) -> Vec<TmlBashAssistantBlock> {
@@ -576,8 +720,11 @@ impl InklingExoIsaProtocol {
         let mut orient_cot_tokens = 0usize;
         let mut plan_cot_tokens = 0usize;
         let mut payload_plain_tokens = 0usize;
+        let mut active_block_branch: &ExoIsaBranchSpec = branch;
+        let mut active_block_payload_tokens = 0usize;
         let mut observed_channel: Option<ExoChannel> = None;
         let mut observed_tml_blocks = 0usize;
+        let mut saw_tml_tool_json_block = false;
 
         for (idx, span) in output.spans.iter().enumerate() {
             match span.phase {
@@ -716,18 +863,65 @@ impl InklingExoIsaProtocol {
                                 ),
                             ));
                         }
+                        (ExoWireProfile::TmlNativeTools, ModeLabelForm::TmlPlainText) => {
+                            observed_tml_blocks += 1;
+                            let blk_branch = spec
+                                .branches
+                                .iter()
+                                .find(|b| b.channel == ExoChannel::Respond)
+                                .unwrap_or(&spec.branches[0]);
+                            active_block_branch = blk_branch;
+                            active_block_payload_tokens = 0;
+                            if !saw_tml_tool_json_block {
+                                observed_channel = Some(blk_branch.channel);
+                            }
+                        }
+                        (ExoWireProfile::TmlNativeTools, ModeLabelForm::TmlToolJson) => {
+                            observed_tml_blocks += 1;
+                            let hdr_name = span
+                                .text
+                                .strip_prefix("<|message_model|>")
+                                .unwrap_or(&span.text)
+                                .strip_suffix("<|content_invoke_tool_json|>")
+                                .unwrap_or(&span.text);
+                            let mapped_ch = crate::exo::TmlNativeToolKind::from_tool_name(hdr_name)
+                                .map(crate::exo::TmlNativeToolKind::exo_channel);
+                            let blk_branch = mapped_ch
+                                .and_then(|ch| spec.branches.iter().find(|b| b.channel == ch))
+                                .unwrap_or(&spec.branches[0]);
+                            active_block_branch = blk_branch;
+                            active_block_payload_tokens = 0;
+                            if !saw_tml_tool_json_block {
+                                saw_tml_tool_json_block = true;
+                                observed_channel = Some(blk_branch.channel);
+                            }
+                        }
+                        (ExoWireProfile::TmlNativeTools, ModeLabelForm::ExoOpcode(ch)) => {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "TmlNativeTools forbids 15-op ExoChannel opcode {ch:?} ({}) on wire",
+                                    ch.token_id()
+                                ),
+                            ));
+                        }
                     }
                 }
                 RelayPhase::PayloadBody => {
                     let Some(prod) = span.producer_bank else {
                         return Err(span_violation(idx, "PayloadBody missing producer_bank"));
                     };
-                    if !bank_matches_resolution(prod, branch.payload_bank, bank_resolution) {
+                    let expected_payload_bank = if spec.wire_profile == ExoWireProfile::TmlNativeTools {
+                        active_block_branch.payload_bank
+                    } else {
+                        branch.payload_bank
+                    };
+                    if !bank_matches_resolution(prod, expected_payload_bank, bank_resolution) {
                         return Err(span_violation(
                             idx,
                             format!(
                                 "PayloadBody producer_bank {:?} incompatible with branch {:?}",
-                                prod, branch.payload_bank
+                                prod, expected_payload_bank
                             ),
                         ));
                     }
@@ -736,6 +930,18 @@ impl InklingExoIsaProtocol {
                         _ => span.token_ids.len(),
                     };
                     payload_plain_tokens += plain_n;
+                    active_block_payload_tokens += plain_n;
+                    if spec.wire_profile == ExoWireProfile::TmlNativeTools
+                        && active_block_branch.max_payload_tokens > 0
+                        && active_block_payload_tokens > active_block_branch.max_payload_tokens
+                    {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "PayloadBody token count {} exceeds max_payload_tokens {} for {:?}",
+                            active_block_payload_tokens,
+                            active_block_branch.max_payload_tokens,
+                            active_block_branch.channel
+                        )));
+                    }
                 }
                 RelayPhase::TurnOpenPrefill | RelayPhase::TurnComplete => {}
             }
@@ -764,7 +970,10 @@ impl InklingExoIsaProtocol {
                 )));
             }
         }
-        if branch.max_payload_tokens > 0 && payload_plain_tokens > branch.max_payload_tokens {
+        if spec.wire_profile != ExoWireProfile::TmlNativeTools
+            && branch.max_payload_tokens > 0
+            && payload_plain_tokens > branch.max_payload_tokens
+        {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "PayloadBody token count {payload_plain_tokens} exceeds max_payload_tokens {}",
                 branch.max_payload_tokens

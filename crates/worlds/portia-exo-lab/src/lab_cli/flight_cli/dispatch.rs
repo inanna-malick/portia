@@ -51,6 +51,13 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             let preset =
                 parse_hardware_profile_preset(&profile).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut resource_profile = RunResourceProfile::from_preset(preset);
+            if wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools
+                && resource_profile.max_orient_thinking_tokens
+                    == portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS
+            {
+                resource_profile.max_orient_thinking_tokens =
+                    portia_core::exo::DEFAULT_EXO_MAX_TURN_TOKENS;
+            }
             resource_profile.thinking_budget_policy = thinking_budget_policy;
             resource_profile.breakpoints.pause_every_turns = pause_every;
             resource_profile.breakpoints.catastrophe_max_turns = max_turns.max(1);

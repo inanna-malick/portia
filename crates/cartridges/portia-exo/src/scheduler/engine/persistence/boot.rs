@@ -23,8 +23,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         sandbox.select_actor(&root_actor)?;
         let initial_scaffold = sandbox.actor_effective_commit(&root_actor).await?;
-        let rendered_tml_goal =
-            if config.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+        let rendered_tml_goal = match config.wire_profile {
+            portia_core::exo::ExoWireProfile::TmlNativeBash => {
                 let uname =
                     crate::scheduler::engine::turns::tml_bash::probe_sandbox_uname_for_tml_bash(
                         &sandbox,
@@ -34,9 +34,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     goal_markdown,
                     &uname,
                 ))
-            } else {
-                None
-            };
+            }
+            portia_core::exo::ExoWireProfile::LegacyJson
+            | portia_core::exo::ExoWireProfile::NativeSympathetic
+            | portia_core::exo::ExoWireProfile::TmlNativeTools => None,
+        };
         let effective_goal = rendered_tml_goal.as_deref().unwrap_or(goal_markdown);
         let mut root_episode = boot_root_actor_slot(
             worker,

@@ -164,6 +164,13 @@ impl GymRunConfig {
     pub(crate) fn scheduler_config(&self) -> ActorSchedulerConfig {
         let mut cfg = ActorSchedulerConfig::default();
         cfg.resource_profile.thinking_budget_policy = self.thinking_budget_policy;
+        if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools
+            && cfg.resource_profile.max_orient_thinking_tokens
+                == portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS
+        {
+            cfg.resource_profile.max_orient_thinking_tokens =
+                portia_core::exo::DEFAULT_EXO_MAX_TURN_TOKENS;
+        }
         let prelim = ActorSchedulerConfig {
             wire_profile: self.wire_profile,
             sampling: self.sampling.clone(),

@@ -220,14 +220,18 @@ impl ActorSchedulerConfig {
             .unwrap_or_else(|| crate::render_byte0_legend_for_profile(self.wire_profile))
     }
 
-    /// Resolve profile-effective sampling parameters, defaulting `TmlNativeBash` to `min_p = 0.0`
-    /// (`generation_config.json` stock default) whenever `self.sampling` still holds the stock
-    /// `ExoSamplingParams::default()` (`temperature = 1.0, min_p = 0.02`).
+    /// Resolve profile-effective sampling parameters, defaulting `TmlNativeBash` and
+    /// `TmlNativeTools` to `min_p = 0.0` (`generation_config.json` stock default) whenever
+    /// `self.sampling` still holds the stock `ExoSamplingParams::default()`
+    /// (`temperature = 1.0, min_p = 0.02`).
     #[must_use]
     pub fn effective_sampling(&self) -> portia_core::exo::ExoSamplingParams {
         let legacy_default = portia_core::exo::ExoSamplingParams::default();
-        if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash
-            && (self.sampling.temperature - legacy_default.temperature).abs() < f64::EPSILON
+        if matches!(
+            self.wire_profile,
+            portia_core::exo::ExoWireProfile::TmlNativeBash
+                | portia_core::exo::ExoWireProfile::TmlNativeTools
+        ) && (self.sampling.temperature - legacy_default.temperature).abs() < f64::EPSILON
             && (self.sampling.min_p - legacy_default.min_p).abs() < f64::EPSILON
         {
             portia_core::exo::ExoSamplingParams {
@@ -236,6 +240,24 @@ impl ActorSchedulerConfig {
             }
         } else {
             self.sampling.clone()
+        }
+    }
+
+    /// Resolve the profile-effective orient thinking budget, upgrading uncustomized
+    /// [`portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS`] (`1_536`) to
+    /// [`portia_core::exo::DEFAULT_EXO_MAX_TURN_TOKENS`] (`16_384`) on
+    /// [`portia_core::exo::ExoWireProfile::TmlNativeTools`].
+    #[must_use]
+    pub const fn effective_max_orient_thinking_tokens(&self) -> usize {
+        if matches!(
+            self.wire_profile,
+            portia_core::exo::ExoWireProfile::TmlNativeTools
+        ) && self.resource_profile.max_orient_thinking_tokens
+            == portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS
+        {
+            portia_core::exo::DEFAULT_EXO_MAX_TURN_TOKENS
+        } else {
+            self.resource_profile.max_orient_thinking_tokens
         }
     }
 
@@ -298,8 +320,9 @@ impl ActorSchedulerConfig {
         seed: u64,
     ) {
         let eff_sampling = self.effective_sampling();
-        state.apply_resource_profile(&self.resource_profile);
         state.wire_profile = self.wire_profile;
+        state.apply_resource_profile(&self.resource_profile);
+        state.max_orient_thinking_tokens = self.effective_max_orient_thinking_tokens().max(1);
         state.sampling = eff_sampling.clone();
         state.sampling_seed_source = Some((actor.clone(), eff_sampling.seed.unwrap_or(seed)));
     }

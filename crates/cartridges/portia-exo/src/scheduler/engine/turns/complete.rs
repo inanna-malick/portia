@@ -161,6 +161,33 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 tml_disp.termination,
                 tml_disp.obs_tokens_for_tape,
             )
+        } else if turn_spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools {
+            let tml_disp = self
+                .dispatch_and_record_tml_native_tools_turn(
+                    worker,
+                    &actor_id,
+                    &kv_slot,
+                    turn_id,
+                    pre_snap,
+                    post_snap,
+                    &completed,
+                    &legal_now,
+                    raw_deflated_intervention,
+                    payload_truncated,
+                    thinking_budget_forced,
+                )
+                .await?;
+            (
+                tml_disp.scheduler_turn_outcome,
+                None,
+                None,
+                None,
+                None,
+                tml_disp.parsed_call_opt,
+                tml_disp.tool_outcome,
+                tml_disp.termination,
+                tml_disp.obs_tokens_for_tape,
+            )
         } else {
             let branch_max_payload = turn_spec
                 .branches
@@ -348,7 +375,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 sealed_checkpoints,
                 collapsible,
             );
-            node.episode.epistemic = advance(node.episode.epistemic.clone(), &event)?;
+            node.episode.epistemic = crate::automaton::advance_for_profile(
+                node.episode.epistemic.clone(),
+                turn_spec.wire_profile,
+                &event,
+            )?;
             let next_posture = node.episode.epistemic.posture;
             node.episode.update_uncommitted_dirty_state(
                 parsed_call_opt.as_ref(),
@@ -396,13 +427,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     env_state: env_for_tape,
                     observation: tool_outcome.clone(),
             })?;
-            let coalgebra_terminal =
-                if turn_spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
-                    node.episode.tml_bash_terminal
-                } else {
-                    matches!(channel, ExoChannel::Respond | ExoChannel::Escalate)
-                        && legal_now.contains(channel)
-                };
+            let coalgebra_terminal = if matches!(
+                turn_spec.wire_profile,
+                portia_core::exo::ExoWireProfile::TmlNativeBash
+                    | portia_core::exo::ExoWireProfile::TmlNativeTools
+            ) {
+                node.episode.tml_bash_terminal
+            } else {
+                matches!(channel, ExoChannel::Respond | ExoChannel::Escalate)
+                    && legal_now.contains(channel)
+            };
             if !coalgebra_terminal {
                 if let Some((_, sp_rep)) = splice_for_tape {
                     node.replay_tape

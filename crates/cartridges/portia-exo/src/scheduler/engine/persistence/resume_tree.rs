@@ -107,14 +107,22 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
                 let tape = flatten_token_tape(&pn.episode.context_tree);
                 let coalesced_spans = coalesce_replay_spans(&tape.spans);
-                pn.episode.epistemic.context_pressure = classify_context_pressure(
-                    tape.total_tokens,
-                    pn.episode.epistemic.turns_elapsed,
-                    pn.episode.epistemic.collapsible_turns,
-                    pn.episode.epistemic.consecutive_folds,
-                    config.soft_fold_context_tokens,
-                    config.hard_fold_context_tokens,
-                );
+                pn.episode.epistemic.context_pressure = if matches!(
+                    pn.episode.wire_profile,
+                    portia_core::exo::ExoWireProfile::TmlNativeBash
+                        | portia_core::exo::ExoWireProfile::TmlNativeTools
+                ) {
+                    crate::automaton::ContextPressure::Normal
+                } else {
+                    classify_context_pressure(
+                        tape.total_tokens,
+                        pn.episode.epistemic.turns_elapsed,
+                        pn.episode.epistemic.collapsible_turns,
+                        pn.episode.epistemic.consecutive_folds,
+                        config.soft_fold_context_tokens,
+                        config.hard_fold_context_tokens,
+                    )
+                };
 
                 if let Some(probe) = probe_opt.filter(|_| use_warm_kv) {
                     if probe.seq_len < tape.total_tokens {

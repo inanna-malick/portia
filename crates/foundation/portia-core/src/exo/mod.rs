@@ -8,6 +8,7 @@ pub mod inject;
 pub mod lab_bridge;
 pub mod resource_profile;
 pub mod tml_native_bash;
+pub mod tml_native_tools;
 pub mod tml_v0;
 
 pub use tml_native_bash::{
@@ -21,6 +22,15 @@ pub use tml_native_bash::{
     TML_NATIVE_BASH_MAX_CONSECUTIVE_FORMAT_ERRORS, TML_NATIVE_BASH_OBS_HEAD_TAIL_CHARS,
     TML_NATIVE_BASH_OBS_TRUNCATE_CHARS, TML_NATIVE_BASH_SUBMIT_SENTINEL,
     TML_NATIVE_BASH_SYSTEM_PROMPT, TML_NATIVE_BASH_TOOL_DECLARE_JSON, TOK_H200K_BASH_NAME,
+};
+pub use tml_native_tools::{
+    classify_tml_native_tools_blocks, classify_tml_native_tools_spans,
+    classify_tml_native_tools_wire_turn, encode_tml_native_tool_invoke_payload,
+    parse_tml_native_tool_call_with_header, render_tml_native_tools_declarations_json,
+    render_tml_native_tools_retry_prompt, render_tml_native_tools_system_prompt,
+    ClassifiedTmlNativeToolsTurn, ParsedTmlNativeToolCall, TmlNativeToolKind,
+    LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS, TML_NATIVE_TOOLS_MAX_CONSECUTIVE_FORMAT_ERRORS,
+    TML_NATIVE_TOOLS_SYSTEM_PROMPT, TML_NATIVE_TOOLS_TOOL_DECLARE_JSON,
 };
 
 pub use flight_types::{
@@ -75,28 +85,30 @@ pub enum ExoWireProfile {
     NativeSympathetic,
     #[serde(alias = "tml_native_bash", alias = "tml-native-bash")]
     TmlNativeBash,
+    #[serde(alias = "tml_native_tools", alias = "tml-native-tools")]
+    TmlNativeTools,
 }
 
 impl ExoWireProfile {
     /// True for the `15`-token `ExoChannel` Special-Token ISA profiles (`LegacyJson` and `NativeSympathetic`);
-    /// `false` for stock first-party `tml_v0` [`Self::TmlNativeBash`] (`[200010, 200001, 33131, 200049]`).
+    /// `false` for stock first-party `tml_v0` [`Self::TmlNativeBash`] and [`Self::TmlNativeTools`].
     #[inline]
     #[must_use]
     pub const fn uses_exo_15_opcode_isa(self) -> bool {
         match self {
             Self::LegacyJson | Self::NativeSympathetic => true,
-            Self::TmlNativeBash => false,
+            Self::TmlNativeBash | Self::TmlNativeTools => false,
         }
     }
 
     /// True when `<|content_thinking|>` applies `MarkdownDoc::GENERATION_LARK` masking;
-    /// `false` on [`Self::TmlNativeBash`], which samples unconstrained natural BPE (`< 199_998`).
+    /// `false` on [`Self::TmlNativeBash`] and [`Self::TmlNativeTools`], which sample unconstrained natural BPE (`< 199_998`).
     #[inline]
     #[must_use]
     pub const fn constrains_thinking_markdown(self) -> bool {
         match self {
             Self::LegacyJson | Self::NativeSympathetic => true,
-            Self::TmlNativeBash => false,
+            Self::TmlNativeBash | Self::TmlNativeTools => false,
         }
     }
 
@@ -108,11 +120,12 @@ impl ExoWireProfile {
             Self::LegacyJson => "legacy-json",
             Self::NativeSympathetic => "native-sympathetic",
             Self::TmlNativeBash => "tml-native-bash",
+            Self::TmlNativeTools => "tml-native-tools",
         }
     }
 
     /// Profile-default sampling parameters (`temperature = 1.0, min_p = 0.0` on [`Self::TmlNativeBash`]
-    /// matching `Inkling-2-Mini` `generation_config.json`; `min_p = 0.02` on `Exo` ISA profiles).
+    /// and [`Self::TmlNativeTools`] matching `Inkling-2-Mini` `generation_config.json`; `min_p = 0.02` on `Exo` ISA profiles).
     #[inline]
     #[must_use]
     pub const fn default_sampling_params(self) -> ExoSamplingParams {
@@ -125,7 +138,7 @@ impl ExoWireProfile {
     pub const fn default_capture_anchor_kinds(self) -> &'static [ExoAnchorKind] {
         match self {
             Self::LegacyJson | Self::NativeSympathetic => &[ExoAnchorKind::CotEndHandoff],
-            Self::TmlNativeBash => &[
+            Self::TmlNativeBash | Self::TmlNativeTools => &[
                 ExoAnchorKind::CotEndHandoff,
                 ExoAnchorKind::CommandHead,
                 ExoAnchorKind::SubcommandHead,
@@ -142,7 +155,10 @@ impl std::str::FromStr for ExoWireProfile {
             "legacy-json" | "legacy_json" => Ok(Self::LegacyJson),
             "native-sympathetic" | "native_sympathetic" => Ok(Self::NativeSympathetic),
             "tml-native-bash" | "tml_native_bash" => Ok(Self::TmlNativeBash),
-            _ => Err("expected legacy-json, native-sympathetic, or tml-native-bash"),
+            "tml-native-tools" | "tml_native_tools" => Ok(Self::TmlNativeTools),
+            _ => Err(
+                "expected legacy-json, native-sympathetic, tml-native-bash, or tml-native-tools",
+            ),
         }
     }
 }
@@ -392,9 +408,9 @@ impl ExoChannel {
     #[must_use]
     pub const fn embed_donor_token_id_for_profile(self, profile: ExoWireProfile) -> u32 {
         match profile {
-            ExoWireProfile::LegacyJson | ExoWireProfile::TmlNativeBash => {
-                self.embed_donor_token_id()
-            }
+            ExoWireProfile::LegacyJson
+            | ExoWireProfile::TmlNativeBash
+            | ExoWireProfile::TmlNativeTools => self.embed_donor_token_id(),
             ExoWireProfile::NativeSympathetic => TOK_INVOKE_TOOL_TEXT,
         }
     }

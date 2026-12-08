@@ -64,7 +64,10 @@ from ..radix_siblings import SharedPrefixRadixBranchCache
 from ..tml_native_bash import (
     build_tml_native_bash_span_records,
     compute_tml_native_bash_coda_margin_and_map,
+    compute_tml_native_tools_coda_margin_and_map,
     is_tml_native_bash_profile,
+    is_tml_native_tools_profile,
+    is_tml_native_v0_profile,
     resolve_profile_min_p,
 )
 
@@ -156,7 +159,9 @@ class _OptionCRequest:
             seen_channels.add(parsed_b.channel)
             self.branches.append(parsed_b)
 
-        self.is_tml_native_bash = is_tml_native_bash_profile(self.req.get("wire_profile"))
+        raw_wp = self.req.get("wire_profile")
+        self.is_tml_native_tools = is_tml_native_tools_profile(raw_wp)
+        self.is_tml_native_bash = is_tml_native_v0_profile(raw_wp)
         self.tml_close_tokens_forwarded = False
         self.tml_post_think_blocks = []
         self.eff_sb = self.eng.resolve_slot_sidecar_bank(self.slot, req=self.req)
@@ -264,7 +269,11 @@ class _OptionCReceipt:
         if post_snap_id is not None and str(post_snap_id).strip():
             self.slot.snapshots.save_snapshot(str(post_snap_id), self.slot)
 
-        if self.is_tml_native_bash:
+        if self.is_tml_native_tools:
+            opcode_margin_logits, opcode_logits_13 = compute_tml_native_tools_coda_margin_and_map(
+                self.handoff_logits_snapshot, engine=self.eng, branches=self.branches, tok_content_text=TOK_CONTENT_TEXT
+            )
+        elif self.is_tml_native_bash:
             opcode_margin_logits, opcode_logits_13 = compute_tml_native_bash_coda_margin_and_map(
                 self.handoff_logits_snapshot,
                 engine=self.eng,

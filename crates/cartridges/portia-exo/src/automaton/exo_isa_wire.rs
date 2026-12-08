@@ -8,17 +8,24 @@ use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::schema::wire_codec::{
     CompiledChannelWire, LegacyJsonToolset, NativeCodingToolset, ToolsetHList,
 };
-use crate::types::{ExoToolCall, TurnId, WorkspaceRelPath};
+use crate::types::{
+    BashRequest, EditRequest, ExoToolCall, LineSpanSpec, NonEmptyVec, ReadRequest, RespondRequest,
+    RgRequest, SingleFileEdit, TurnId, WorkspaceRelPath,
+};
 pub use portia_core::exo::ExoWireProfile;
-use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
+use portia_core::exo::{
+    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ParsedTmlNativeToolCall, TmlNativeToolKind,
+    LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS,
+};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// Byte-0 `tool_declare` payload for `profile`: the compact OpenAI JSON function-schema
 /// array on [`ExoWireProfile::LegacyJson`], the concise non-JSON synopsis on
-/// [`ExoWireProfile::NativeSympathetic`], or first-party `actions_toolcall.BASH_TOOL` JSON on
-/// [`ExoWireProfile::TmlNativeBash`].
+/// [`ExoWireProfile::NativeSympathetic`], first-party `actions_toolcall.BASH_TOOL` JSON on
+/// [`ExoWireProfile::TmlNativeBash`], or the canonical 4-tool `tml_v0` JSON declarations on
+/// [`ExoWireProfile::TmlNativeTools`].
 pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
     match profile {
         ExoWireProfile::LegacyJson => crate::schema::render_exo_tool_declare_json(),
@@ -29,6 +36,9 @@ pub fn render_byte0_legend_for_profile(profile: ExoWireProfile) -> String {
         }
         ExoWireProfile::TmlNativeBash => {
             portia_core::exo::TML_NATIVE_BASH_TOOL_DECLARE_JSON.to_string()
+        }
+        ExoWireProfile::TmlNativeTools => {
+            portia_core::exo::render_tml_native_tools_declarations_json()
         }
     }
 }
@@ -55,6 +65,7 @@ pub fn render_kernel_card_for_profile(profile: ExoWireProfile) -> &'static str {
         ExoWireProfile::LegacyJson => portia_core::exo::DEFAULT_EXO_KERNEL_CARD,
         ExoWireProfile::NativeSympathetic => NATIVE_SYMPATHETIC_KERNEL_CARD,
         ExoWireProfile::TmlNativeBash => portia_core::exo::TML_NATIVE_BASH_SYSTEM_PROMPT,
+        ExoWireProfile::TmlNativeTools => portia_core::exo::render_tml_native_tools_system_prompt(),
     }
 }
 
@@ -76,13 +87,25 @@ pub(crate) fn cached_exo_channel_grammar(
             detail: format!("TmlNativeBash permits only `bash`, got `{channel}`"),
         });
     }
+    if profile == ExoWireProfile::TmlNativeTools {
+        if LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS.contains(&channel) {
+            return Ok(GrammarCartridgeSpec::Unconstrained);
+        }
+        return Err(HarnessInternalError::SchemaLowering {
+            detail: format!(
+                "TmlNativeTools permits only `bash`, `read`, `edit`, `rg`, or `respond`, got `{channel}`"
+            ),
+        });
+    }
     type Cache = OnceLock<BTreeMap<ExoChannel, CompiledChannelWire>>;
     static LEGACY: Cache = OnceLock::new();
     static NATIVE: Cache = OnceLock::new();
     let cache = match profile {
         ExoWireProfile::LegacyJson => &LEGACY,
         ExoWireProfile::NativeSympathetic => &NATIVE,
-        ExoWireProfile::TmlNativeBash => unreachable!("handled above"),
+        ExoWireProfile::TmlNativeBash | ExoWireProfile::TmlNativeTools => {
+            unreachable!("handled above")
+        }
     };
     let map = if let Some(map) = cache.get() {
         map
@@ -93,7 +116,9 @@ pub(crate) fn cached_exo_channel_grammar(
             ExoWireProfile::NativeSympathetic => {
                 NativeCodingToolset::collect_compiled_wires(&mut built)?
             }
-            ExoWireProfile::TmlNativeBash => unreachable!("handled above"),
+            ExoWireProfile::TmlNativeBash | ExoWireProfile::TmlNativeTools => {
+                unreachable!("handled above")
+            }
         }
         cache.get_or_init(|| built)
     };
@@ -270,6 +295,21 @@ pub fn build_exo_isa_branches(
             prefill_hud_text: None,
         }]);
     }
+    if profile == ExoWireProfile::TmlNativeTools {
+        let mut branches = Vec::with_capacity(legal.len());
+        for channel in legal.iter() {
+            let payload_grammar = cached_exo_channel_grammar(profile, channel)?;
+            branches.push(ExoIsaBranchSpec {
+                channel,
+                plan_gear_shift: None,
+                payload_bank: CartridgeBank::ExoPayload(channel),
+                payload_grammar,
+                max_payload_tokens: eff_payload,
+                prefill_hud_text: None,
+            });
+        }
+        return Ok(branches);
+    }
 
     let mut branches = Vec::with_capacity(legal.len());
     for channel in legal.iter() {
@@ -301,6 +341,116 @@ pub fn build_exo_isa_branches(
     Ok(branches)
 }
 
+/// Normalize a `tml_v0` workspace path, sympathetically mapping `/app` -> `.` and `/app/<rel>` ->
+/// `<rel>` (matching [`portia_core::exo::TML_NATIVE_TOOLS_SYSTEM_PROMPT`]) while rejecting
+/// out-of-workspace absolute paths and `..` traversal via [`WorkspaceRelPath::new`].
+pub(crate) fn normalize_tml_native_tools_rel_path(
+    raw: &str,
+) -> Result<WorkspaceRelPath, ModelVisibleToolError> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed == "/app" || trimmed == "/app/" {
+        "."
+    } else if let Some(rel) = trimmed.strip_prefix("/app/") {
+        rel
+    } else {
+        trimmed
+    };
+    Ok(WorkspaceRelPath::new(stripped)?)
+}
+
+/// Convert a validated [`ParsedTmlNativeToolCall`] from `portia_core::exo::tml_native_tools`
+/// into the canonical [`ExoToolCall`] domain request (`0` duplicate JSON schema logic).
+pub(crate) fn parsed_tml_native_tool_call_to_exo_call(
+    parsed: &ParsedTmlNativeToolCall,
+) -> Result<ExoToolCall, ModelVisibleToolError> {
+    match parsed {
+        ParsedTmlNativeToolCall::Bash { command } => {
+            if command.contains('\0') {
+                return Err(ModelVisibleToolError::InvalidToolJson {
+                    detail: "bash `command` must not contain NUL bytes".to_string(),
+                });
+            }
+            Ok(ExoToolCall::Bash(BashRequest {
+                cmd: command.clone(),
+                timeout_ms: None,
+            }))
+        }
+        ParsedTmlNativeToolCall::Read {
+            path,
+            start_line,
+            end_line,
+        } => {
+            let rel_path = normalize_tml_native_tools_rel_path(path)?;
+            Ok(ExoToolCall::Read(ReadRequest {
+                spans: NonEmptyVec::singleton(LineSpanSpec {
+                    path: rel_path,
+                    lo: *start_line,
+                    hi: *end_line,
+                }),
+            }))
+        }
+        ParsedTmlNativeToolCall::Edit {
+            path,
+            old_string,
+            new_string,
+            replace_all,
+        } => {
+            let rel_path = normalize_tml_native_tools_rel_path(path)?;
+            if old_string == new_string {
+                return Err(ModelVisibleToolError::NoOpEdit {
+                    path: rel_path.as_str().to_string(),
+                });
+            }
+            Ok(ExoToolCall::Edit(EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: rel_path,
+                    old: old_string.clone(),
+                    new: new_string.clone(),
+                    replace_all: *replace_all,
+                }),
+            }))
+        }
+        ParsedTmlNativeToolCall::Grep {
+            pattern,
+            path,
+            glob,
+            case_insensitive,
+            context_lines,
+            max_hits,
+        } => {
+            if pattern.is_empty() || pattern.contains('\0') {
+                return Err(ModelVisibleToolError::InvalidToolJson {
+                    detail: "grep `pattern` must be non-empty and NUL-free".to_string(),
+                });
+            }
+            let rel_path = match path.as_deref().map(str::trim) {
+                None | Some("") => WorkspaceRelPath::root_dot(),
+                Some(p) => normalize_tml_native_tools_rel_path(p)?,
+            };
+            let clean_glob = match glob.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(g) => {
+                    if g.contains('\0') {
+                        return Err(ModelVisibleToolError::InvalidToolJson {
+                            detail: "grep `glob` must not contain NUL bytes".to_string(),
+                        });
+                    }
+                    Some(g.to_owned())
+                }
+            };
+            Ok(ExoToolCall::Rg(RgRequest {
+                pat: pattern.clone(),
+                path: rel_path,
+                max_hits: max_hits.unwrap_or(crate::schema::defs::DEFAULT_RG_MAX_HITS),
+                offset: 0,
+                glob: clean_glob,
+                case_insensitive: *case_insensitive,
+                context_lines: context_lines.unwrap_or(0),
+            }))
+        }
+    }
+}
+
 pub fn parse_channel_payload(
     profile: ExoWireProfile,
     channel: ExoChannel,
@@ -327,6 +477,33 @@ pub fn parse_channel_payload(
                 cmd,
                 timeout_ms: None,
             }))
+        }
+        ExoWireProfile::TmlNativeTools => {
+            if channel == ExoChannel::Respond {
+                if raw_payload.trim().is_empty() || raw_payload.contains('\0') {
+                    return Err(ModelVisibleToolError::InvalidToolJson {
+                        detail: "Empty assistant response with 0 tool calls.".to_string(),
+                    });
+                }
+                return Ok(ExoToolCall::Respond(RespondRequest {
+                    summary: raw_payload.to_owned(),
+                    changed_paths: Vec::new(),
+                }));
+            }
+            let Some(tool_kind) = TmlNativeToolKind::from_exo_channel(channel) else {
+                return Err(ModelVisibleToolError::IllegalToolCall {
+                    tool: channel.as_str().to_string(),
+                    detail:
+                        "TmlNativeTools permits only `bash`, `read`, `edit`, `grep`, or `respond`"
+                            .to_string(),
+                });
+            };
+            let parsed = portia_core::exo::parse_tml_native_tool_call_with_header(
+                tool_kind.as_tool_name(),
+                raw_payload,
+            )
+            .map_err(|detail| ModelVisibleToolError::InvalidToolJson { detail })?;
+            parsed_tml_native_tool_call_to_exo_call(&parsed)
         }
     }
 }
@@ -356,6 +533,81 @@ pub fn encode_channel_payload(
             | ExoToolCall::Respond(_) => Err(ModelVisibleToolError::IllegalToolCall {
                 tool: call.channel().as_str().to_string(),
                 detail: "TmlNativeBash supports only `bash`".to_string(),
+            }),
+        },
+        ExoWireProfile::TmlNativeTools => match call {
+            ExoToolCall::Bash(req) => Ok(portia_core::exo::encode_tml_native_tool_invoke_payload(
+                &ParsedTmlNativeToolCall::Bash {
+                    command: req.cmd.clone(),
+                },
+            )),
+            ExoToolCall::Read(req) => {
+                let [span] = req.spans.as_slice() else {
+                    return Err(ModelVisibleToolError::IllegalToolCall {
+                        tool: ExoChannel::Read.as_str().to_string(),
+                        detail: "TmlNativeTools `read` supports a single span per call".to_string(),
+                    });
+                };
+                Ok(portia_core::exo::encode_tml_native_tool_invoke_payload(
+                    &ParsedTmlNativeToolCall::Read {
+                        path: span.path.as_str().to_string(),
+                        start_line: span.lo,
+                        end_line: span.hi,
+                    },
+                ))
+            }
+            ExoToolCall::Edit(req) => {
+                let [ed] = req.edits.as_slice() else {
+                    return Err(ModelVisibleToolError::IllegalToolCall {
+                        tool: ExoChannel::Edit.as_str().to_string(),
+                        detail: "TmlNativeTools `edit` supports a single file edit per call"
+                            .to_string(),
+                    });
+                };
+                Ok(portia_core::exo::encode_tml_native_tool_invoke_payload(
+                    &ParsedTmlNativeToolCall::Edit {
+                        path: ed.path.as_str().to_string(),
+                        old_string: ed.old.clone(),
+                        new_string: ed.new.clone(),
+                        replace_all: ed.replace_all,
+                    },
+                ))
+            }
+            ExoToolCall::Rg(req) => {
+                let path = (req.path.as_str() != ".").then(|| req.path.as_str().to_string());
+                let context_lines = (req.context_lines > 0).then_some(req.context_lines);
+                let max_hits = (req.max_hits != crate::schema::defs::DEFAULT_RG_MAX_HITS)
+                    .then_some(req.max_hits);
+                Ok(portia_core::exo::encode_tml_native_tool_invoke_payload(
+                    &ParsedTmlNativeToolCall::Grep {
+                        pattern: req.pat.clone(),
+                        path,
+                        glob: req.glob.clone(),
+                        case_insensitive: req.case_insensitive,
+                        context_lines,
+                        max_hits,
+                    },
+                ))
+            }
+            ExoToolCall::Respond(req) => {
+                if req.summary.trim().is_empty() || req.summary.contains('\0') {
+                    return Err(ModelVisibleToolError::InvalidToolJson {
+                        detail: "respond summary must be non-empty and NUL-free".to_string(),
+                    });
+                }
+                Ok(req.summary.clone())
+            }
+            ExoToolCall::Python(_)
+            | ExoToolCall::Fold(_)
+            | ExoToolCall::Commit(_)
+            | ExoToolCall::Rewind(_)
+            | ExoToolCall::Fork(_)
+            | ExoToolCall::MsgSubagent(_)
+            | ExoToolCall::MsgParent(_)
+            | ExoToolCall::Escalate(_) => Err(ModelVisibleToolError::IllegalToolCall {
+                tool: call.channel().as_str().to_string(),
+                detail: "TmlNativeTools supports only `bash`, `read`, `edit`, `grep`, and `respond`"
+                    .to_string(),
             }),
         },
     }

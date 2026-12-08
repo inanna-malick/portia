@@ -7,7 +7,8 @@ pub mod exo_isa_wire;
 pub mod guided_turn;
 
 pub use coalgebra::{
-    advance, legal_channels, legal_channels_for_profile, outcome_to_transition_event,
+    advance, advance_for_profile, legal_channels, legal_channels_for_profile,
+    outcome_to_transition_event,
 };
 pub use exo_isa_wire::{
     build_exo_isa_branches, encode_channel_payload, format_fold_kv_hud, parse_channel_payload,
@@ -241,8 +242,8 @@ impl ExoEpistemicState {
         )
     }
 
-    /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
-    /// verified posture or eligible subagent completion).
+    /// True when `Respond` is epistemically admissible for `self` under the default 15-opcode
+    /// profile (`active_children == 0` and verified posture or eligible subagent completion).
     #[must_use]
     pub const fn can_respond_cleanly(&self) -> bool {
         if self.active_children > 0 {
@@ -266,6 +267,23 @@ impl ExoEpistemicState {
                             && self.consecutive_check_failures == 0)
                 }
             }
+        }
+    }
+
+    /// Profile-aware `Respond` admissibility: 15-opcode profiles require [`Self::can_respond_cleanly`]
+    /// (`VerifiedDiff` on `ReadWrite` root because explicit `Commit` seals verification), whereas
+    /// [`portia_core::exo::ExoWireProfile::TmlNativeTools`] has no `Commit` tool and permits clean
+    /// plain-text `Respond` completion whenever `active_children == 0`.
+    #[must_use]
+    pub const fn can_respond_cleanly_for_profile(
+        &self,
+        profile: portia_core::exo::ExoWireProfile,
+    ) -> bool {
+        match profile {
+            portia_core::exo::ExoWireProfile::LegacyJson
+            | portia_core::exo::ExoWireProfile::NativeSympathetic => self.can_respond_cleanly(),
+            portia_core::exo::ExoWireProfile::TmlNativeBash => false,
+            portia_core::exo::ExoWireProfile::TmlNativeTools => self.active_children == 0,
         }
     }
 }
@@ -341,6 +359,8 @@ pub struct ExoEpisodeState {
     pub consecutive_format_errors: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tml_bash_terminal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tml_tools_empty_ws_bounced: bool,
 }
 
 const fn is_zero_u32(v: &u32) -> bool {
@@ -420,15 +440,30 @@ impl ExoEpisodeState {
             pending_turn_actuation: None,
             consecutive_format_errors: 0,
             tml_bash_terminal: false,
+            tml_tools_empty_ws_bounced: false,
         }
     }
 
     /// Bind hardware-scaled per-span token budgets and `Visit-41` rut threshold from
     /// [`portia_core::exo::RunResourceProfile`].
+    ///
+    /// When `self.wire_profile` is [`portia_core::exo::ExoWireProfile::TmlNativeTools`] and
+    /// `profile.max_orient_thinking_tokens` holds the stock preset default
+    /// ([`portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS`] = `1_536`), upgrade
+    /// `self.max_orient_thinking_tokens` to [`DEFAULT_EXO_MAX_TURN_TOKENS`] (`16_384`) so
+    /// `effort = 0.99` deliberation is not truncated at `1_536` tokens.
     pub fn apply_resource_profile(&mut self, profile: &portia_core::exo::RunResourceProfile) {
         self.thinking_budget_policy = profile.thinking_budget_policy;
         self.rut_v41_cos_threshold = profile.breakpoints.rut_v41_cos_threshold;
-        self.max_orient_thinking_tokens = profile.max_orient_thinking_tokens.max(1);
+        let eff_orient = if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools
+            && profile.max_orient_thinking_tokens
+                == portia_core::exo::DEFAULT_MAX_ORIENT_THINKING_TOKENS
+        {
+            DEFAULT_EXO_MAX_TURN_TOKENS
+        } else {
+            profile.max_orient_thinking_tokens
+        };
+        self.max_orient_thinking_tokens = eff_orient.max(1);
         self.max_plan_gear_tokens = profile.max_plan_gear_tokens.max(1);
         self.max_tool_payload_tokens = profile.max_tool_payload_tokens.max(1);
     }
@@ -689,14 +724,18 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
         _turn_index: usize,
     ) -> TurnStepDisposition {
-        if self.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
+        if matches!(
+            self.wire_profile,
+            portia_core::exo::ExoWireProfile::TmlNativeBash
+                | portia_core::exo::ExoWireProfile::TmlNativeTools
+        ) {
             return if self.tml_bash_terminal {
                 TurnStepDisposition::YieldToPrompt
             } else {
                 TurnStepDisposition::AutoContinueDb
             };
         }
-        let legal = legal_channels(&self.epistemic);
+        let legal = legal_channels_for_profile(&self.epistemic, self.wire_profile);
         if matches!(completed.mode, ExoChannel::Respond | ExoChannel::Escalate)
             && legal.contains(completed.mode)
         {

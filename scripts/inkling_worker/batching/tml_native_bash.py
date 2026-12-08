@@ -16,8 +16,16 @@ from typing import Any
 import torch
 
 from worker_common.banks import AnchorKind, BASE_BANK
-from worker_common.tml_bash_loci import TmlBashCommandAnchorScanner, scan_tml_bash_command_loci
+from worker_common.tml_bash_loci import TmlBashCommandAnchorScanner
 from worker_common.utf8_stream import IncrementalUtf8Decoder
+from .tml_native_tools import (
+    compute_tml_native_tools_coda_margin_and_map,
+    decode_tml_native_bash_guided_replay,
+    is_tml_native_tools_profile,
+    is_tml_native_v0_profile,
+    resolve_tml_native_tools_branch,
+    resolve_tml_native_tools_turn_branch_and_payload,
+)
 
 TOK_H200K_BASH_NAME: int = 33_131
 TML_NATIVE_BASH_MAX_BLOCKS: int = 8
@@ -127,6 +135,7 @@ class TmlPostThinkBlockRecord:
     body_token_ids: list[int]
     body_text: str
     closed_with_end_msg: bool
+    resolved_payload_bank: str | None = None
 
 
 def build_tml_native_bash_span_records(
@@ -206,6 +215,7 @@ def build_tml_native_bash_span_records(
 
     for b_idx, blk in enumerate(blocks):
         is_last = b_idx + 1 == len(blocks)
+        blk_bank = blk.resolved_payload_bank or resolved_payload_bank
         _push(
             "ModeLabel",
             "RouterPen",
@@ -219,15 +229,15 @@ def build_tml_native_bash_span_records(
                 _push(
                     "PayloadBody",
                     "PayloadPen",
-                    resolved_payload_bank,
-                    resolved_payload_bank,
+                    blk_bank,
+                    blk_bank,
                     blk.body_text,
                     blk.body_token_ids,
                 )
             _push(
                 "PayloadBody",
                 "PayloadPen",
-                resolved_payload_bank,
+                blk_bank,
                 BASE_BANK,
                 "<|end_message|>",
                 [tok_end_message],
@@ -246,8 +256,8 @@ def build_tml_native_bash_span_records(
                 _push(
                     "PayloadBody",
                     "PayloadPen",
-                    resolved_payload_bank,
-                    resolved_payload_bank,
+                    blk_bank,
+                    blk_bank,
                     blk.body_text,
                     blk.body_token_ids,
                 )
@@ -290,7 +300,12 @@ def decode_tml_native_bash_turn(turn: Any):
     recorded_handoff_tid = False
     scanned_first_bash_call = False
 
-    max_budget = max(1, int(turn.chosen_branch.max_payload_tokens))
+    is_tools = bool(getattr(turn, "is_tml_native_tools", False))
+    max_budget = (
+        max(max(1, int(b.max_payload_tokens)) for b in turn.branches)
+        if is_tools
+        else max(1, int(turn.chosen_branch.max_payload_tokens))
+    )
     plain_used = 0
     blocks: list[TmlPostThinkBlockRecord] = []
     payload_truncated = False
@@ -304,8 +319,9 @@ def decode_tml_native_bash_turn(turn: Any):
         hdr_plain_count = 0
         closed_role_opener: int | None = None
         opener_close_anchor: Any = None
+        hdr_budget_cap = max_budget if not is_tools else (plain_used + max_budget)
 
-        while plain_used < max_budget:
+        while plain_used < hdr_budget_cap:
             allowed_openers = (
                 (TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON)
                 if hdr_plain_count == 0
@@ -364,6 +380,14 @@ def decode_tml_native_bash_turn(turn: Any):
         if closed_role_opener is None:
             # Budget expired while still in RoleOpened: seal ModeLabel with `200_049` and close turn.
             hdr_pieces.append(hdr_utf8.push_token_bytes(b"", final=True))
+            hdr_str = "".join(hdr_pieces)
+            trunc_bank = (
+                turn.eff_sb.resolve_bank_key(
+                    resolve_tml_native_tools_branch(turn.branches, is_plain_text=False, hdr_name=hdr_str).payload_bank
+                )
+                if is_tools
+                else turn.resolved_payload_bank
+            )
             cur_mode_tids.append(TOK_INVOKE_TOOL_JSON)
             yield BatchStepCursor(
                 slot=turn.slot,
@@ -382,10 +406,11 @@ def decode_tml_native_bash_turn(turn: Any):
             blocks.append(
                 TmlPostThinkBlockRecord(
                     mode_token_ids=list(cur_mode_tids),
-                    mode_text=f"{prefix_str}{''.join(hdr_pieces)}<|content_invoke_tool_json|>",
+                    mode_text=f"{prefix_str}{hdr_str}<|content_invoke_tool_json|>",
                     body_token_ids=[],
                     body_text="",
                     closed_with_end_msg=False,
+                    resolved_payload_bank=trunc_bank,
                 )
             )
             payload_truncated = True
@@ -393,6 +418,21 @@ def decode_tml_native_bash_turn(turn: Any):
 
         hdr_pieces.append(hdr_utf8.push_token_bytes(b"", final=True))
         hdr_name = "".join(hdr_pieces)
+        blk_branch = (
+            resolve_tml_native_tools_branch(
+                turn.branches, is_plain_text=(closed_role_opener == TOK_CONTENT_TEXT), hdr_name=hdr_name
+            )
+            if is_tools
+            else turn.chosen_branch
+        )
+        blk_payload_bank = (
+            turn.eff_sb.resolve_bank_key(blk_branch.payload_bank) if is_tools else turn.resolved_payload_bank
+        )
+        blk_rem_budget = (
+            max(0, max(1, int(blk_branch.max_payload_tokens)) - hdr_plain_count)
+            if is_tools
+            else max(0, max_budget - plain_used)
+        )
         if closed_role_opener == TOK_CONTENT_TEXT:
             mode_text = f"{prefix_str}<|content_text|>"
             cmd_scanner: TmlBashCommandAnchorScanner | None = None
@@ -409,8 +449,9 @@ def decode_tml_native_bash_turn(turn: Any):
         body_utf8 = IncrementalUtf8Decoder()
         body_pieces: list[str] = []
         saw_end_msg = False
+        body_used = 0
 
-        while plain_used < max_budget:
+        while body_used < blk_rem_budget:
             p_tid = _sample_plain_or_preserved_tokens(
                 turn.eng,
                 turn.slot.last_logits,
@@ -425,6 +466,7 @@ def decode_tml_native_bash_turn(turn: Any):
                 saw_end_msg = True
                 break
             plain_used += 1
+            body_used += 1
             body_tids.append(p_tid)
             raw_tok_bytes = turn.eng._raw_token_bytes(p_tid)
             body_pieces.append(body_utf8.push_token_bytes(raw_tok_bytes, final=False))
@@ -453,7 +495,7 @@ def decode_tml_native_bash_turn(turn: Any):
             body_res = yield BatchStepCursor(
                 slot=turn.slot,
                 token_id=p_tid,
-                resolved_bank=turn.resolved_payload_bank,
+                resolved_bank=blk_payload_bank,
                 record_token=True,
                 sidecar_bank=turn.eff_sb,
                 clause_token_spans=turn.clause_spans,
@@ -464,11 +506,7 @@ def decode_tml_native_bash_turn(turn: Any):
             if want_body_anc and (packed_body := turn._pack_step_anchor(body_res)) is not None:
                 last_cursor_anchor = packed_body
 
-        if not saw_end_msg and plain_used >= max_budget:
-            # Allow one immediate natural `<|end_message|>` close check if model is ready to close;
-            # wait: if `plain_used` just hit `max_budget`, check if next sampled token is `TOK_END_MESSAGE`?
-            # Matching Option-C semantics (`while len(payload_token_ids) < max_payload_tokens`), hitting
-            # `max_budget` without sampling `TOK_END_MESSAGE` inside the budget truncates cleanly.
+        if not saw_end_msg and body_used >= blk_rem_budget:
             body_pieces.append(body_utf8.push_token_bytes(b"", final=True))
             yield from turn._forward_chunk_on_slot(
                 BASE_BANK,
@@ -482,6 +520,7 @@ def decode_tml_native_bash_turn(turn: Any):
                     body_token_ids=body_tids,
                     body_text="".join(body_pieces),
                     closed_with_end_msg=False,
+                    resolved_payload_bank=blk_payload_bank,
                 )
             )
             payload_truncated = True
@@ -495,6 +534,7 @@ def decode_tml_native_bash_turn(turn: Any):
                 body_token_ids=body_tids,
                 body_text="".join(body_pieces),
                 closed_with_end_msg=True,
+                resolved_payload_bank=blk_payload_bank,
             )
         )
         # Forward closing `<|end_message|>` on `BASE_BANK` before sampling at `Boundary`:
@@ -530,7 +570,7 @@ def decode_tml_native_bash_turn(turn: Any):
             )
             break
 
-        if plain_used >= max_budget or len(blocks) >= TML_NATIVE_BASH_MAX_BLOCKS:
+        if (not is_tools and plain_used >= max_budget) or len(blocks) >= TML_NATIVE_BASH_MAX_BLOCKS:
             yield BatchStepCursor(
                 slot=turn.slot,
                 token_id=TOK_MODEL_END_SAMPLING,
@@ -558,97 +598,15 @@ def decode_tml_native_bash_turn(turn: Any):
     turn.tml_post_think_blocks = blocks
     turn.tml_close_tokens_forwarded = True
     turn.payload_token_ids = [t for blk in blocks for t in blk.body_token_ids]
-    turn.raw_payload = blocks[0].body_text if len(blocks) == 1 else "\n".join(b.body_text for b in blocks)
+    if is_tools and blocks:
+        turn.chosen_branch, turn.raw_payload = resolve_tml_native_tools_turn_branch_and_payload(
+            turn.branches, blocks, TOK_INVOKE_TOOL_JSON
+        )
+        turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
+    else:
+        turn.raw_payload = blocks[0].body_text if len(blocks) == 1 else "\n".join(b.body_text for b in blocks)
     turn.closed_with_end_msg = not payload_truncated
     turn.payload_truncated = payload_truncated
-
-
-def decode_tml_native_bash_guided_replay(turn: Any):
-    """Coroutine teacher-forcing a `GuidedReplay` `bash` turn under `TmlNativeBash`."""
-    from ..engine import TOK_END_MESSAGE, TOK_INVOKE_TOOL_JSON, TOK_MODEL_END_SAMPLING
-
-    bash_ids = resolve_bash_header_token_ids(turn.eng)
-    mode_tids = [*bash_ids, TOK_INVOKE_TOOL_JSON]
-    if AnchorKind.COT_END_HANDOFF.value in turn.captured_anchors_by_kind:
-        turn.captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value].emitted_token_id = int(mode_tids[0])
-
-    turn.payload_token_ids = list(turn._guided_payload_ids)
-    want_hinge_anchor = turn.need_anchors and AnchorKind.CODE_FENCE_HINGE.value in turn.parsed_anchor_kinds
-    want_cmd_anchor = turn.need_anchors and AnchorKind.COMMAND_HEAD.value in turn.parsed_anchor_kinds
-    want_subcmd_anchor = turn.need_anchors and AnchorKind.SUBCOMMAND_HEAD.value in turn.parsed_anchor_kinds
-
-    cmd_idx: int | None = None
-    sub_idx: int | None = None
-    if (want_cmd_anchor or want_subcmd_anchor) and turn.payload_token_ids:
-        loci = scan_tml_bash_command_loci(turn.eng._raw_token_bytes(t) for t in turn.payload_token_ids)
-        if want_cmd_anchor and loci.command_head is not None:
-            cmd_idx = int(loci.command_head.token_index)
-        if want_subcmd_anchor and loci.subcommand_head is not None:
-            sub_idx = int(loci.subcommand_head.token_index)
-
-    need_mode_for_cmd = cmd_idx == 0
-    _, anc_mode = yield from turn._forward_chunk_on_slot(
-        turn.resolved_orient_bank,
-        mode_tids,
-        want_anchor=(want_hinge_anchor or need_mode_for_cmd),
-    )
-    if want_hinge_anchor and anc_mode is not None:
-        turn.captured_anchors_by_kind[AnchorKind.CODE_FENCE_HINGE.value] = anc_mode
-    if need_mode_for_cmd and anc_mode is not None:
-        turn.captured_anchors_by_kind[AnchorKind.COMMAND_HEAD.value] = _bind_emitted_anchor(
-            anc_mode, turn.payload_token_ids[0]
-        )
-
-    turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
-    turn.hud_token_ids = []
-    turn.injected_hud = None
-    if turn.payload_token_ids:
-        cursor_targets: dict[int, list[tuple[str, int]]] = {}
-        if cmd_idx is not None and cmd_idx >= 1:
-            cursor_targets.setdefault(cmd_idx - 1, []).append(
-                (AnchorKind.COMMAND_HEAD.value, int(turn.payload_token_ids[cmd_idx]))
-            )
-        if sub_idx is not None and sub_idx >= 1:
-            cursor_targets.setdefault(sub_idx - 1, []).append(
-                (AnchorKind.SUBCOMMAND_HEAD.value, int(turn.payload_token_ids[sub_idx]))
-            )
-        cur_start = 0
-        for cursor_pos in sorted(cursor_targets):
-            chunk = turn.payload_token_ids[cur_start : cursor_pos + 1]
-            _, anc_cur = yield from turn._forward_chunk_on_slot(
-                turn.resolved_payload_bank,
-                chunk,
-                want_anchor=True,
-            )
-            if anc_cur is not None:
-                for kind_key, emitted_tid in cursor_targets[cursor_pos]:
-                    turn.captured_anchors_by_kind[kind_key] = _bind_emitted_anchor(anc_cur, emitted_tid)
-            cur_start = cursor_pos + 1
-        if cur_start < len(turn.payload_token_ids):
-            yield from turn._forward_chunk_on_slot(
-                turn.resolved_payload_bank,
-                turn.payload_token_ids[cur_start:],
-                want_anchor=False,
-            )
-    yield from turn._forward_chunk_on_slot(
-        BASE_BANK,
-        [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-        want_anchor=False,
-    )
-
-    turn.tml_post_think_blocks = [
-        TmlPostThinkBlockRecord(
-            mode_token_ids=mode_tids,
-            mode_text="bash<|content_invoke_tool_json|>",
-            body_token_ids=list(turn.payload_token_ids),
-            body_text=turn._guided_raw_payload,
-            closed_with_end_msg=True,
-        )
-    ]
-    turn.tml_close_tokens_forwarded = True
-    turn.raw_payload = turn._guided_raw_payload
-    turn.closed_with_end_msg = True
-    turn.payload_truncated = False
 
 
 def decode_tml_native_bash_siblings(turn: Any) -> None:
@@ -677,6 +635,8 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
     turn.hud_tokens_per_sib = [[] for _ in range(k_sibs)]
     turn.injected_hud_per_sib = [None for _ in range(k_sibs)]
 
+    is_tools = bool(getattr(turn, "is_tml_native_tools", False))
+    init_max_b = max(max(1, int(b.max_payload_tokens)) for b in turn.branches)
     phase: list[str] = ["role_opened" for _ in range(k_sibs)]
     blocks_per_sib: list[list[TmlPostThinkBlockRecord]] = [[] for _ in range(k_sibs)]
     cur_mode_tids: list[list[int]] = [[] for _ in range(k_sibs)]
@@ -688,7 +648,9 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
     body_utf8s: list[IncrementalUtf8Decoder] = [IncrementalUtf8Decoder() for _ in range(k_sibs)]
     body_pieces: list[list[str]] = [[] for _ in range(k_sibs)]
     plain_used: list[int] = [0 for _ in range(k_sibs)]
-    max_budgets: list[int] = [max(1, int(turn.chosen_branches[k].max_payload_tokens)) for k in range(k_sibs)]
+    max_budgets: list[int] = [
+        init_max_b if is_tools else max(1, int(turn.chosen_branches[k].max_payload_tokens)) for k in range(k_sibs)
+    ]
     truncated: list[bool] = [False for _ in range(k_sibs)]
     recorded_handoff: list[bool] = [False for _ in range(k_sibs)]
     recorded_hinge: list[bool] = [False for _ in range(k_sibs)]
@@ -726,14 +688,19 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                 prefix_str = "<|message_model|>" if len(blocks_per_sib[k]) > 0 else ""
                 if plain_used[k] >= max_budgets[k]:
                     hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(b"", final=True))
+                    hdr_str_k = "".join(hdr_pieces[k])
+                    if is_tools:
+                        br_t = resolve_tml_native_tools_branch(turn.branches, is_plain_text=False, hdr_name=hdr_str_k)
+                        turn.resolved_payload_banks[k] = turn.eff_sb.resolve_bank_key(br_t.payload_bank)
                     cur_mode_tids[k].append(TOK_INVOKE_TOOL_JSON)
                     blocks_per_sib[k].append(
                         TmlPostThinkBlockRecord(
                             mode_token_ids=list(cur_mode_tids[k]),
-                            mode_text=f"{prefix_str}{''.join(hdr_pieces[k])}<|content_invoke_tool_json|>",
+                            mode_text=f"{prefix_str}{hdr_str_k}<|content_invoke_tool_json|>",
                             body_token_ids=[],
                             body_text="",
                             closed_with_end_msg=False,
+                            resolved_payload_bank=turn.resolved_payload_banks[k],
                         )
                     )
                     truncated[k] = True
@@ -777,6 +744,13 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                 else:
                     hdr_pieces[k].append(hdr_utf8s[k].push_token_bytes(b"", final=True))
                     hdr_name_k = "".join(hdr_pieces[k])
+                    if is_tools:
+                        br_k = resolve_tml_native_tools_branch(
+                            turn.branches, is_plain_text=(tid == TOK_CONTENT_TEXT), hdr_name=hdr_name_k
+                        )
+                        turn.resolved_payload_banks[k] = turn.eff_sb.resolve_bank_key(br_k.payload_bank)
+                        max_budgets[k] = max(1, int(br_k.max_payload_tokens))
+                        plain_used[k] = hdr_plain_count[k]
                     cur_mode_text[k] = (
                         f"{prefix_str}<|content_text|>"
                         if tid == TOK_CONTENT_TEXT
@@ -818,6 +792,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                             body_token_ids=list(body_tids[k]),
                             body_text="".join(body_pieces[k]),
                             closed_with_end_msg=False,
+                            resolved_payload_bank=turn.resolved_payload_banks[k],
                         )
                     )
                     truncated[k] = True
@@ -849,6 +824,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                             body_token_ids=list(body_tids[k]),
                             body_text="".join(body_pieces[k]),
                             closed_with_end_msg=True,
+                            resolved_payload_bank=turn.resolved_payload_banks[k],
                         )
                     )
                     cmd_scanners[k] = None
@@ -910,7 +886,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_banks.append(BASE_BANK)
                     step_anc.append(False)
                     step_anc_roles.append("")
-                elif plain_used[k] >= max_budgets[k] or len(blocks_per_sib[k]) >= TML_NATIVE_BASH_MAX_BLOCKS:
+                elif (not is_tools and plain_used[k] >= max_budgets[k]) or len(blocks_per_sib[k]) >= TML_NATIVE_BASH_MAX_BLOCKS:
                     truncated[k] = True
                     phase[k] = "done"
                     step_sibs.append(k)
@@ -919,6 +895,9 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     step_anc.append(False)
                     step_anc_roles.append("")
                 else:
+                    if is_tools:
+                        plain_used[k] = 0
+                        max_budgets[k] = init_max_b
                     cur_mode_tids[k] = [TOK_MESSAGE_MODEL]
                     hdr_plain_count[k] = 0
                     hdr_utf8s[k] = IncrementalUtf8Decoder()
@@ -948,11 +927,21 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
 
     turn.tml_post_think_blocks_per_sib = blocks_per_sib
     turn.payload_tokens_per_sib = [[t for blk in blocks_per_sib[k] for t in blk.body_token_ids] for k in range(k_sibs)]
-    turn.raw_payloads = [
-        blocks_per_sib[k][0].body_text
-        if len(blocks_per_sib[k]) == 1
-        else "\n".join(b.body_text for b in blocks_per_sib[k])
-        for k in range(k_sibs)
-    ]
+    if is_tools:
+        turn.raw_payloads = []
+        for k in range(k_sibs):
+            ch_b, raw_p = resolve_tml_native_tools_turn_branch_and_payload(
+                turn.branches, blocks_per_sib[k], TOK_INVOKE_TOOL_JSON
+            )
+            turn.chosen_branches[k] = ch_b
+            turn.resolved_payload_banks[k] = turn.eff_sb.resolve_bank_key(ch_b.payload_bank)
+            turn.raw_payloads.append(raw_p)
+    else:
+        turn.raw_payloads = [
+            blocks_per_sib[k][0].body_text
+            if len(blocks_per_sib[k]) == 1
+            else "\n".join(b.body_text for b in blocks_per_sib[k])
+            for k in range(k_sibs)
+        ]
     turn.closed_with_end_msg = [not truncated[k] for k in range(k_sibs)]
     turn.payload_truncated_per_sib = list(truncated)

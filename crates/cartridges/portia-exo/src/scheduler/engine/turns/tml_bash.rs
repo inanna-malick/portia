@@ -19,7 +19,7 @@ pub(super) struct TmlNativeBashDispatched {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_tml_turn_record(
+pub(super) fn build_tml_turn_record(
     turn_id: TurnId,
     pre_turn_snapshot: Option<SnapshotId>,
     post_turn_snapshot: Option<SnapshotId>,
@@ -73,12 +73,19 @@ fn build_tml_turn_record(
         .collect();
     let action_tokens = FramedWireTokens::try_from_validated(raw_span_tokens)
         .map_err(HarnessInternalError::TokenFraming)?;
+    let expected_mode_bank = CartridgeBank::ExoPayload(completed.mode);
     let action_bank = completed
         .spans
         .iter()
-        .find(|s| s.phase == RelayPhase::PayloadBody)
+        .rfind(|s| s.phase == RelayPhase::PayloadBody && s.producer_bank == Some(expected_mode_bank))
+        .or_else(|| {
+            completed
+                .spans
+                .iter()
+                .rfind(|s| s.phase == RelayPhase::PayloadBody)
+        })
         .and_then(|s| s.producer_bank)
-        .unwrap_or(CartridgeBank::ExoPayload(ExoChannel::Bash));
+        .unwrap_or(expected_mode_bank);
     let action_spans = pen_spans_to_replay_spans(&completed.spans);
 
     Ok(TurnRecordNode {

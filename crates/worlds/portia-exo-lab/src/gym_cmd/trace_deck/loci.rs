@@ -368,7 +368,75 @@ struct LocatedTurnPayload<'a> {
     payload: &'a [u32],
 }
 
-fn locate_turn_channel_and_payload(tokens: &[u32]) -> Option<LocatedTurnPayload<'_>> {
+fn decode_token_slice_bytes(
+    slice: &[u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+) -> Option<Vec<u8>> {
+    if let Some(harness) = tokenizer_harness {
+        let trie = harness.tok_env().tok_trie();
+        let vocab_sz = trie.vocab_size();
+        if slice.iter().all(|&tid| (tid as usize) < vocab_sz) {
+            let mut out = Vec::new();
+            for &tid in slice {
+                out.extend_from_slice(trie.token(tid));
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn resolve_tml_tool_channel_from_header_and_payload(
+    hdr_tokens: &[u32],
+    payload: &[u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+) -> ExoChannel {
+    if hdr_tokens == [portia_core::exo::TOK_H200K_BASH_NAME] {
+        return ExoChannel::Bash;
+    }
+    if let Some(bytes) = decode_token_slice_bytes(hdr_tokens, tokenizer_harness) {
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            if let Some(kind) = portia_core::exo::TmlNativeToolKind::from_tool_name(s.trim()) {
+                return kind.exo_channel();
+            }
+        }
+    }
+    if hdr_tokens.iter().all(|&t| (1..=256).contains(&t)) {
+        let shifted: Vec<u8> = hdr_tokens.iter().map(|&t| (t - 1) as u8).collect();
+        if let Ok(s) = std::str::from_utf8(&shifted) {
+            if let Some(kind) = portia_core::exo::TmlNativeToolKind::from_tool_name(s.trim()) {
+                return kind.exo_channel();
+            }
+        }
+    }
+    if hdr_tokens.iter().all(|&t| t <= 255) {
+        let direct: Vec<u8> = hdr_tokens.iter().map(|&t| t as u8).collect();
+        if let Ok(s) = std::str::from_utf8(&direct) {
+            if let Some(kind) = portia_core::exo::TmlNativeToolKind::from_tool_name(s.trim()) {
+                return kind.exo_channel();
+            }
+        }
+    }
+    if let Some(chunks) =
+        decode_payload_token_bytes_for_channel(ExoChannel::Read, payload, tokenizer_harness)
+    {
+        let flat: Vec<u8> = chunks.into_iter().flatten().collect();
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&flat) {
+            if let Some(name) = val.get("name").and_then(serde_json::Value::as_str) {
+                if let Some(kind) = portia_core::exo::TmlNativeToolKind::from_tool_name(name.trim())
+                {
+                    return kind.exo_channel();
+                }
+            }
+        }
+    }
+    ExoChannel::Bash
+}
+
+fn locate_turn_channel_and_payload<'a>(
+    tokens: &'a [u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+) -> Option<LocatedTurnPayload<'a>> {
     if let Some(ch_pos) = tokens
         .iter()
         .rposition(|&t| ExoChannel::from_token_id(t).is_some())
@@ -388,35 +456,63 @@ fn locate_turn_channel_and_payload(tokens: &[u32]) -> Option<LocatedTurnPayload<
         });
     }
 
-    // `ExoWireProfile::TmlNativeBash`: `[..., TOK_MESSAGE_MODEL (200_001), plain_hdr.., TOK_INVOKE_TOOL_JSON (200_049), ...payload...]`.
-    let invoke_pos = tokens
+    // `TmlNativeBash` / `TmlNativeTools` structured tool invocation:
+    // `[..., TOK_MESSAGE_MODEL (200_001), plain_hdr.., TOK_INVOKE_TOOL_JSON (200_049), ...payload...]`.
+    if let Some(invoke_pos) = tokens
         .iter()
-        .rposition(|&t| t == portia_core::exo::TOK_INVOKE_TOOL_JSON)?;
-    let mut hdr_start = invoke_pos;
-    while hdr_start > 0 && tokens[hdr_start - 1] < INKLING_NATURAL_VOCAB_LIMIT {
-        hdr_start -= 1;
+        .rposition(|&t| t == portia_core::exo::TOK_INVOKE_TOOL_JSON)
+    {
+        let mut hdr_start = invoke_pos;
+        while hdr_start > 0 && tokens[hdr_start - 1] < INKLING_NATURAL_VOCAB_LIMIT {
+            hdr_start -= 1;
+        }
+        if hdr_start == invoke_pos {
+            return None;
+        }
+        if hdr_start > 0 && tokens[hdr_start - 1] != TOK_MESSAGE_MODEL {
+            return None;
+        }
+        let after = &tokens[invoke_pos + 1..];
+        let end_rel = after
+            .iter()
+            .position(|&t| t == TOK_END_MESSAGE || t == TOK_MODEL_END_SAMPLING)
+            .unwrap_or(after.len());
+        let payload = &after[..end_rel];
+        let channel = resolve_tml_tool_channel_from_header_and_payload(
+            &tokens[hdr_start..invoke_pos],
+            payload,
+            tokenizer_harness,
+        );
+        return Some(LocatedTurnPayload {
+            mode_start_idx: hdr_start,
+            invoke_close_idx: Some(invoke_pos),
+            payload_offset: invoke_pos + 1,
+            channel,
+            payload,
+        });
     }
-    if hdr_start == invoke_pos {
-        return None;
-    }
-    if hdr_start > 0 && tokens[hdr_start - 1] != TOK_MESSAGE_MODEL {
-        return None;
-    }
-    let after = &tokens[invoke_pos + 1..];
+
+    // `TmlNativeTools` plain-text completion (`ExoChannel::Respond`):
+    // `[..., TOK_MESSAGE_MODEL (200_001), TOK_CONTENT_TEXT (200_004), ...response_text...]`.
+    let text_pos = (1..tokens.len())
+        .rev()
+        .find(|&i| tokens[i] == portia_core::exo::TOK_CONTENT_TEXT && tokens[i - 1] == TOK_MESSAGE_MODEL)?;
+    let after = &tokens[text_pos + 1..];
     let end_rel = after
         .iter()
         .position(|&t| t == TOK_END_MESSAGE || t == TOK_MODEL_END_SAMPLING)
         .unwrap_or(after.len());
     Some(LocatedTurnPayload {
-        mode_start_idx: hdr_start,
-        invoke_close_idx: Some(invoke_pos),
-        payload_offset: invoke_pos + 1,
-        channel: ExoChannel::Bash,
+        mode_start_idx: text_pos,
+        invoke_close_idx: Some(text_pos),
+        payload_offset: text_pos + 1,
+        channel: ExoChannel::Respond,
         payload: &after[..end_rel],
     })
 }
 
-fn decode_payload_token_bytes_for_loci(
+fn decode_payload_token_bytes_for_channel(
+    channel: ExoChannel,
     payload: &[u32],
     tokenizer_harness: Option<&TokenizerHarness>,
 ) -> Option<Vec<Vec<u8>>> {
@@ -433,37 +529,155 @@ fn decode_payload_token_bytes_for_loci(
         return Some(out);
     }
 
+    if channel == ExoChannel::Bash {
+        if payload.iter().all(|&t| t <= 255) {
+            let direct: Vec<Vec<u8>> = payload.iter().map(|&t| vec![t as u8]).collect();
+            let scanned =
+                portia_core::exo::scan_tml_bash_command_loci(direct.iter().map(Vec::as_slice));
+            if scanned.command_head.is_some() {
+                return Some(direct);
+            }
+        }
+        if payload.iter().all(|&t| (1..=256).contains(&t)) {
+            let shifted: Vec<Vec<u8>> = payload.iter().map(|&t| vec![(t - 1) as u8]).collect();
+            let scanned =
+                portia_core::exo::scan_tml_bash_command_loci(shifted.iter().map(Vec::as_slice));
+            if scanned.command_head.is_some() {
+                return Some(shifted);
+            }
+        }
+        return None;
+    }
+
+    if channel == ExoChannel::Respond {
+        if payload.iter().all(|&t| (1..=256).contains(&t)) {
+            return Some(payload.iter().map(|&t| vec![(t - 1) as u8]).collect());
+        }
+        if payload.iter().all(|&t| t <= 255) {
+            return Some(payload.iter().map(|&t| vec![t as u8]).collect());
+        }
+        return None;
+    }
+
     if payload.iter().all(|&t| t <= 255) {
-        let direct: Vec<Vec<u8>> = payload.iter().map(|&t| vec![t as u8]).collect();
-        let scanned =
-            portia_core::exo::scan_tml_bash_command_loci(direct.iter().map(Vec::as_slice));
-        if scanned.command_head.is_some() {
-            return Some(direct);
+        let flat: Vec<u8> = payload.iter().map(|&t| t as u8).collect();
+        if serde_json::from_slice::<serde_json::Value>(&flat).is_ok() {
+            return Some(flat.into_iter().map(|b| vec![b]).collect());
         }
     }
     if payload.iter().all(|&t| (1..=256).contains(&t)) {
-        let shifted: Vec<Vec<u8>> = payload.iter().map(|&t| vec![(t - 1) as u8]).collect();
-        let scanned =
-            portia_core::exo::scan_tml_bash_command_loci(shifted.iter().map(Vec::as_slice));
-        if scanned.command_head.is_some() {
-            return Some(shifted);
+        let flat: Vec<u8> = payload.iter().map(|&t| (t - 1) as u8).collect();
+        if serde_json::from_slice::<serde_json::Value>(&flat).is_ok() {
+            return Some(flat.into_iter().map(|b| vec![b]).collect());
         }
     }
     None
 }
 
-fn resolve_tml_bash_payload_loci(
+fn scan_tml_json_args_value_loci(
+    token_bytes: &[Vec<u8>],
+    byte_offsets: &[usize],
+) -> portia_core::exo::TmlBashCommandLoci {
+    let flat: Vec<u8> = token_bytes.iter().flatten().copied().collect();
+    let Ok(text) = std::str::from_utf8(&flat) else {
+        return portia_core::exo::TmlBashCommandLoci::default();
+    };
+    let map_byte_to_hit = |byte_pos: usize| -> Option<portia_core::exo::TmlBashCommandTokenHit> {
+        if token_bytes.is_empty() || byte_pos >= flat.len() {
+            return None;
+        }
+        let tok_idx = byte_offsets
+            .partition_point(|&off| off <= byte_pos)
+            .saturating_sub(1)
+            .min(token_bytes.len() - 1);
+        Some(portia_core::exo::TmlBashCommandTokenHit {
+            token_index: tok_idx,
+            byte_offset: byte_pos,
+        })
+    };
+
+    // Locate `"args"` (or unwrapped `{`) and scan top-level key:value pairs inside the args object
+    // so `command_head` lands on the first argument value token and `subcommand_head` on the second.
+    let args_brace = text
+        .find("\"args\"")
+        .and_then(|pos| {
+            let rest = &text[pos + "\"args\"".len()..];
+            let brace_rel = rest.find('{')?;
+            Some(pos + "\"args\"".len() + brace_rel)
+        })
+        .or_else(|| text.find('{'));
+    let Some(open_idx) = args_brace else {
+        return portia_core::exo::TmlBashCommandLoci::default();
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = open_idx + 1;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut expecting_val = false;
+    let mut value_starts: Vec<usize> = Vec::new();
+
+    while i < bytes.len() && value_starts.len() < 2 {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if expecting_val && depth == 0 {
+            let val_pos = if b == b'"' && i + 1 < bytes.len() && bytes[i + 1] != b'"' {
+                i + 1
+            } else {
+                i
+            };
+            value_starts.push(val_pos);
+            expecting_val = false;
+        }
+        match b {
+            b'"' => in_str = true,
+            b':' if depth == 0 => expecting_val = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    portia_core::exo::TmlBashCommandLoci {
+        command_head: value_starts.first().copied().and_then(map_byte_to_hit),
+        subcommand_head: value_starts.get(1).copied().and_then(map_byte_to_hit),
+    }
+}
+
+fn resolve_tml_payload_loci(
+    channel: ExoChannel,
     payload: &[u32],
     tokenizer_harness: Option<&TokenizerHarness>,
 ) -> (
     Option<portia_core::exo::TmlBashCommandLoci>,
     Option<Vec<usize>>,
 ) {
-    let Some(token_bytes) = decode_payload_token_bytes_for_loci(payload, tokenizer_harness) else {
+    let Some(token_bytes) =
+        decode_payload_token_bytes_for_channel(channel, payload, tokenizer_harness)
+    else {
         return (None, None);
     };
-    let loci =
-        portia_core::exo::scan_tml_bash_command_loci(token_bytes.iter().map(Vec::as_slice));
     let mut byte_offsets = Vec::with_capacity(token_bytes.len() + 1);
     let mut acc = 0usize;
     for chunk in &token_bytes {
@@ -471,6 +685,32 @@ fn resolve_tml_bash_payload_loci(
         acc += chunk.len();
     }
     byte_offsets.push(acc);
+
+    let loci = match channel {
+        ExoChannel::Bash => {
+            portia_core::exo::scan_tml_bash_command_loci(token_bytes.iter().map(Vec::as_slice))
+        }
+        ExoChannel::Respond => portia_core::exo::TmlBashCommandLoci {
+            command_head: (!token_bytes.is_empty()).then_some(
+                portia_core::exo::TmlBashCommandTokenHit {
+                    token_index: 0,
+                    byte_offset: 0,
+                },
+            ),
+            subcommand_head: None,
+        },
+        ExoChannel::Read
+        | ExoChannel::Edit
+        | ExoChannel::Rg
+        | ExoChannel::Fork
+        | ExoChannel::Rewind
+        | ExoChannel::MsgSubagent
+        | ExoChannel::MsgParent
+        | ExoChannel::Commit
+        | ExoChannel::Escalate
+        | ExoChannel::Fold
+        | ExoChannel::Python => scan_tml_json_args_value_loci(&token_bytes, &byte_offsets),
+    };
     (Some(loci), Some(byte_offsets))
 }
 
@@ -561,22 +801,29 @@ pub fn detect_turn_first_unforced_locus(
         return None;
     }
 
-    let pass_parts = locate_turn_channel_and_payload(turn_tokens);
+    let pass_parts = locate_turn_channel_and_payload(turn_tokens, tokenizer_harness);
 
     // Single-turn `Stock` locus resolution (`baseline_fail_tokens.is_empty()`):
-    // Under `TmlNativeBash`, skip the deterministic `{"name":"bash","args":{"command":"` JSON
-    // wrapper AND leading `cd <non-meta-arg> && ` / `cd <non-meta-arg> ; ` boilerplate to pinpoint
-    // the primary semantic action token.
+    // Under `TmlNativeBash` / `TmlNativeTools`, skip the deterministic `{"name":"...","args":{...}}`
+    // JSON wrapper (and leading `cd <non-meta-arg> && ` / `; ` on `Bash`) to pinpoint the primary
+    // semantic action token (`subcommand_head.or(command_head)` on `Bash`, `command_head` on
+    // `Read`/`Edit`/`Rg`/`Respond`).
     if baseline_fail_tokens.is_empty() {
         if let Some(ref p_parts) = pass_parts {
             if let Some(invoke_pos) = p_parts.invoke_close_idx {
                 let (loci_opt, _) =
-                    resolve_tml_bash_payload_loci(p_parts.payload, tokenizer_harness);
+                    resolve_tml_payload_loci(p_parts.channel, p_parts.payload, tokenizer_harness);
                 if let Some(loci) = loci_opt {
-                    if let Some(action_hit) = loci.subcommand_head.or(loci.command_head) {
+                    let target_hit = if p_parts.channel == ExoChannel::Bash {
+                        loci.subcommand_head.or(loci.command_head)
+                    } else {
+                        loci.command_head
+                    };
+                    if let Some(action_hit) = target_hit {
                         let locus_idx = p_parts.payload_offset + action_hit.token_index;
                         let mode_range = Some(p_parts.mode_start_idx..(invoke_pos + 1));
-                        let skip_range = Some(p_parts.payload_offset..locus_idx);
+                        let skip_range = (locus_idx > p_parts.payload_offset)
+                            .then_some(p_parts.payload_offset..locus_idx);
                         let mut prefix_choices = count_turn_prefix_choices_with_skips(
                             turn_tokens,
                             locus_idx,
@@ -604,7 +851,7 @@ pub fn detect_turn_first_unforced_locus(
     }
 
     let k_div = compute_k_div_first_diff(turn_tokens, baseline_fail_tokens)?;
-    let fail_parts = locate_turn_channel_and_payload(baseline_fail_tokens);
+    let fail_parts = locate_turn_channel_and_payload(baseline_fail_tokens, tokenizer_harness);
 
     let mut tml_mode_range: Option<std::ops::Range<usize>> = None;
     let mut tml_wrapper_skip: Option<std::ops::Range<usize>> = None;
@@ -614,10 +861,13 @@ pub fn detect_turn_first_unforced_locus(
         if let Some(invoke_pos) = p_parts.invoke_close_idx {
             tml_mode_range = Some(p_parts.mode_start_idx..(invoke_pos + 1));
             let (loci_opt, byte_offsets_opt) =
-                resolve_tml_bash_payload_loci(p_parts.payload, tokenizer_harness);
+                resolve_tml_payload_loci(p_parts.channel, p_parts.payload, tokenizer_harness);
             if let Some(cmd_hit) = loci_opt.and_then(|l| l.command_head) {
-                tml_wrapper_skip =
-                    Some(p_parts.payload_offset..(p_parts.payload_offset + cmd_hit.token_index));
+                if cmd_hit.token_index > 0 {
+                    tml_wrapper_skip = Some(
+                        p_parts.payload_offset..(p_parts.payload_offset + cmd_hit.token_index),
+                    );
+                }
             }
             if k_div >= p_parts.payload_offset {
                 let rel_idx = k_div - p_parts.payload_offset;
@@ -861,5 +1111,136 @@ mod vcs_coordinate_tests {
         assert_eq!(loc_sib.raw_divergence_index, expected_k_div);
         assert_eq!(loc_sib.pass_token_id, Some(pytest_tid));
         assert_eq!(loc_sib.fail_token_id, Some(echo_tid));
+    }
+
+    #[test]
+    fn tml_native_tools_resolves_read_edit_grep_bash_and_respond_channels_and_loci() {
+        use portia_core::exo::ParsedTmlNativeToolCall;
+
+        let merges: Vec<Vec<u8>> = vec![
+            b"bash".to_vec(),
+            b"read".to_vec(),
+            b"edit".to_vec(),
+            b"grep".to_vec(),
+            b"app.py".to_vec(),
+            b"def val".to_vec(),
+            b"Fixed".to_vec(),
+        ];
+        let harness = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap();
+
+        let branches: Vec<ExoIsaBranchSpec> =
+            portia_core::exo::LEGAL_TML_NATIVE_TOOLS_EXO_CHANNELS
+                .into_iter()
+                .map(|ch| ExoIsaBranchSpec {
+                    channel: ch,
+                    payload_bank: portia_core::CartridgeBank::ExoPayload(ch),
+                    payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                    prefill_hud_text: None,
+                    max_payload_tokens: 256,
+                    plan_gear_shift: None,
+                })
+                .collect();
+
+        let build_tool_turn = |call: ParsedTmlNativeToolCall| -> Vec<u32> {
+            let mut toks = vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING];
+            toks.extend(harness.tok_env().tokenize_bytes(b"inspect"));
+            toks.extend([TOK_END_MESSAGE, TOK_MESSAGE_MODEL]);
+            toks.extend(
+                harness
+                    .tok_env()
+                    .tokenize_bytes(call.tool_kind().as_tool_name().as_bytes()),
+            );
+            toks.push(portia_core::exo::TOK_INVOKE_TOOL_JSON);
+            toks.extend(
+                harness
+                    .tok_env()
+                    .tokenize_bytes(call.encode_invoke_json().as_bytes()),
+            );
+            toks.extend([TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]);
+            toks
+        };
+
+        let grep_toks = build_tool_turn(ParsedTmlNativeToolCall::Grep {
+            pattern: "def val".to_string(),
+            path: Some("app.py".to_string()),
+            glob: None,
+            case_insensitive: false,
+            context_lines: None,
+            max_hits: None,
+        });
+        let read_toks = build_tool_turn(ParsedTmlNativeToolCall::Read {
+            path: "app.py".to_string(),
+            start_line: Some(1),
+            end_line: Some(10),
+        });
+        let edit_toks = build_tool_turn(ParsedTmlNativeToolCall::Edit {
+            path: "app.py".to_string(),
+            old_string: "return 0".to_string(),
+            new_string: "return 1".to_string(),
+            replace_all: false,
+        });
+        let mut respond_toks = vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING];
+        respond_toks.extend(harness.tok_env().tokenize_bytes(b"inspect"));
+        respond_toks.extend([
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            portia_core::exo::TOK_CONTENT_TEXT,
+        ]);
+        respond_toks.extend(harness.tok_env().tokenize_bytes(b"Fixed bug cleanly."));
+        respond_toks.extend([TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]);
+
+        assert_eq!(
+            locate_turn_channel_and_payload(&grep_toks, Some(&harness))
+                .unwrap()
+                .channel,
+            ExoChannel::Rg
+        );
+        assert_eq!(
+            locate_turn_channel_and_payload(&read_toks, Some(&harness))
+                .unwrap()
+                .channel,
+            ExoChannel::Read
+        );
+        assert_eq!(
+            locate_turn_channel_and_payload(&edit_toks, Some(&harness))
+                .unwrap()
+                .channel,
+            ExoChannel::Edit
+        );
+        assert_eq!(
+            locate_turn_channel_and_payload(&respond_toks, Some(&harness))
+                .unwrap()
+                .channel,
+            ExoChannel::Respond
+        );
+
+        let app_tid = harness.tok_env().tokenize_bytes(b"app.py")[0];
+        let loc_read =
+            detect_turn_first_unforced_locus(&read_toks, &[], &branches, Some(&harness))
+                .expect("stock locus on read");
+        assert_eq!(loc_read.pass_token_id, Some(app_tid));
+
+        let fixed_tid = harness.tok_env().tokenize_bytes(b"Fixed")[0];
+        let loc_resp =
+            detect_turn_first_unforced_locus(&respond_toks, &[], &branches, Some(&harness))
+                .expect("stock locus on respond");
+        assert_eq!(loc_resp.pass_token_id, Some(fixed_tid));
+
+        // Cross-channel `CotEndHandoff` divergence (`read` vs `<|content_text|>`):
+        let loc_handoff = detect_turn_first_unforced_locus(
+            &read_toks,
+            &respond_toks,
+            &branches,
+            Some(&harness),
+        )
+        .expect("cot_end_handoff divergence");
+        assert_eq!(
+            loc_handoff.pass_token_id,
+            Some(harness.tok_env().tokenize_bytes(b"read")[0])
+        );
+        assert_eq!(
+            loc_handoff.fail_token_id,
+            Some(portia_core::exo::TOK_CONTENT_TEXT)
+        );
     }
 }

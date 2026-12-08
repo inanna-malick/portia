@@ -6,7 +6,11 @@ from .. import step_batcher as _pkg
 from pathlib import Path
 from typing import Any
 from ..gpu_deflator import GpuVisit41DeflationStepper
-from ..tml_native_bash import build_tml_native_bash_span_records, compute_tml_native_bash_coda_margin_and_map
+from ..tml_native_bash import (
+    build_tml_native_bash_span_records,
+    compute_tml_native_bash_coda_margin_and_map,
+    compute_tml_native_tools_coda_margin_and_map,
+)
 
 
 def _build_option_c_span_records(
@@ -468,7 +472,11 @@ class _SiblingsReceipts:
         for k in range(self.k_siblings):
             summary_k = self.steppers[k].read_turn_summary_cpu()
             op_margin_k, op_map_k = (
-                compute_tml_native_bash_coda_margin_and_map(
+                compute_tml_native_tools_coda_margin_and_map(
+                    self.handoff_logits_per_sib[k], engine=self.eng, branches=self.branches, tok_content_text=TOK_CONTENT_TEXT
+                )
+                if getattr(self, "is_tml_native_tools", False)
+                else compute_tml_native_bash_coda_margin_and_map(
                     self.handoff_logits_per_sib[k], engine=self.eng, tok_content_text=TOK_CONTENT_TEXT
                 )
                 if self.is_tml_native_bash

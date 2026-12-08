@@ -300,10 +300,15 @@ pub fn write_episode_anchors_parquet(
             .last()
             .map_or(handoff_tok_idx, |s| s.token_hi);
         let mutated = if rec.outcome_ok
-            && matches!(
+            && (matches!(
                 rec.channel,
                 ExoChannel::Edit | ExoChannel::Commit | ExoChannel::Rewind
-            ) {
+            ) || (matches!(
+                rec.wire_profile,
+                portia_core::exo::ExoWireProfile::TmlNativeBash
+                    | portia_core::exo::ExoWireProfile::TmlNativeTools
+            ) && rec.channel == ExoChannel::Bash))
+        {
             let before = RecordedVcsCoordinate::<portia_core::coords::JjOpId>::from_raw(
                 &rec.pre_turn_jj_op_id,
             );
@@ -368,18 +373,42 @@ pub fn write_episode_anchors_parquet(
                     Some(tid) => Some(d1_int32(bundle_dir, "emitted_token_id", tid)?),
                     None => matches!(kind, ExoAnchorKind::CotEndHandoff)
                         .then(|| {
-                            let fallback_tid = match rec.wire_profile {
+                            let fallback_tid_opt = match rec.wire_profile {
                                 portia_core::exo::ExoWireProfile::LegacyJson
                                 | portia_core::exo::ExoWireProfile::NativeSympathetic => {
-                                    rec.channel.token_id()
+                                    Some(rec.channel.token_id())
                                 }
                                 portia_core::exo::ExoWireProfile::TmlNativeBash => {
-                                    portia_core::exo::TOK_H200K_BASH_NAME
+                                    Some(portia_core::exo::TOK_H200K_BASH_NAME)
+                                }
+                                portia_core::exo::ExoWireProfile::TmlNativeTools => {
+                                    match rec.channel {
+                                        ExoChannel::Bash => {
+                                            Some(portia_core::exo::TOK_H200K_BASH_NAME)
+                                        }
+                                        ExoChannel::Respond => {
+                                            Some(portia_core::exo::TOK_CONTENT_TEXT)
+                                        }
+                                        ExoChannel::Read
+                                        | ExoChannel::Edit
+                                        | ExoChannel::Rg
+                                        | ExoChannel::Fork
+                                        | ExoChannel::Rewind
+                                        | ExoChannel::MsgSubagent
+                                        | ExoChannel::MsgParent
+                                        | ExoChannel::Commit
+                                        | ExoChannel::Escalate
+                                        | ExoChannel::Fold
+                                        | ExoChannel::Python => None,
+                                    }
                                 }
                             };
-                            d1_int32(bundle_dir, "emitted_token_id", fallback_tid)
+                            fallback_tid_opt
+                                .map(|tid| d1_int32(bundle_dir, "emitted_token_id", tid))
+                                .transpose()
                         })
-                        .transpose()?,
+                        .transpose()?
+                        .flatten(),
                 };
             let opcode_margin_logits = tel_opt
                 .and_then(|t| t.anchor_opcode_margins.get(kind).copied().flatten())

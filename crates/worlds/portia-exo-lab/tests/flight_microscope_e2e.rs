@@ -267,6 +267,37 @@ impl SurgicalMockWorker {
                 portia_core::relay::protocol::inkling_exo_isa::OptionCSpanEndings::default(),
             )
             .expect("valid TmlNativeBash mock spans")
+        } else if spec.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeTools {
+            let body_plain = byte_bpe(&raw_payload);
+            let plain_hdr = [portia_core::exo::TOK_CONTENT_TEXT];
+            let tool_name = portia_core::exo::TmlNativeToolKind::from_exo_channel(channel)
+                .map(portia_core::exo::TmlNativeToolKind::as_tool_name);
+            let mut invoke_hdr = tool_name.map_or_else(Vec::new, byte_bpe);
+            invoke_hdr.push(portia_core::exo::TOK_INVOKE_TOOL_JSON);
+            let mode_str =
+                tool_name.map_or_else(|| "<|content_text|>".to_string(), |n| format!("{n}<|content_invoke_tool_json|>"));
+            let mode_slice: &[u32] = if tool_name.is_some() {
+                invoke_hdr.as_slice()
+            } else {
+                &plain_hdr[..]
+            };
+            let block = (
+                mode_str.as_str(),
+                mode_slice,
+                CartridgeBank::ExoPayload(channel),
+                raw_payload.as_str(),
+                body_plain.as_slice(),
+            );
+            portia_core::relay::protocol::InklingExoIsaProtocol::build_tml_native_tools_spans(
+                true,
+                spec.role_stance_bank,
+                spec.orient_bank,
+                &thinking_md,
+                &think_toks,
+                &[block],
+                portia_core::relay::protocol::inkling_exo_isa::OptionCSpanEndings::default(),
+            )
+            .expect("valid TmlNativeTools mock spans")
         } else {
             let mut payload_toks = byte_bpe(&raw_payload);
             payload_toks.push(TOK_END_MESSAGE);

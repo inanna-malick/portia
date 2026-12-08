@@ -56,19 +56,22 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             let collapsible = count_turn_records_in_tree(&node.episode.context_tree);
             node.episode.epistemic.collapsible_turns = collapsible;
             node.episode.epistemic.has_suspended_children = has_suspended;
-            node.episode.epistemic.context_pressure =
-                if node.episode.wire_profile == portia_core::exo::ExoWireProfile::TmlNativeBash {
-                    crate::automaton::ContextPressure::Normal
-                } else {
-                    classify_context_pressure(
-                        total_tokens,
-                        node.episode.epistemic.turns_elapsed,
-                        collapsible,
-                        node.episode.epistemic.consecutive_folds,
-                        soft_cap,
-                        hard_cap,
-                    )
-                };
+            node.episode.epistemic.context_pressure = if matches!(
+                node.episode.wire_profile,
+                portia_core::exo::ExoWireProfile::TmlNativeBash
+                    | portia_core::exo::ExoWireProfile::TmlNativeTools
+            ) {
+                crate::automaton::ContextPressure::Normal
+            } else {
+                classify_context_pressure(
+                    total_tokens,
+                    node.episode.epistemic.turns_elapsed,
+                    collapsible,
+                    node.episode.epistemic.consecutive_folds,
+                    soft_cap,
+                    hard_cap,
+                )
+            };
         }
     }
 

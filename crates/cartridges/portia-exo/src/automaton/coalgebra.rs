@@ -99,7 +99,10 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
 }
 
 /// Profile-aware legal channel set: `15`-opcode [`legal_channels`] on `LegacyJson` / `NativeSympathetic`,
-/// or the single `Bash` channel on [`portia_core::exo::ExoWireProfile::TmlNativeBash`] in `ReadWrite`.
+/// the single `Bash` channel on [`portia_core::exo::ExoWireProfile::TmlNativeBash`] in `ReadWrite`,
+/// or the 4-tool + plain-text `Respond` subset on [`portia_core::exo::ExoWireProfile::TmlNativeTools`]
+/// (`{Read, Rg, Respond}` in `ReadOnly`; `{Bash, Read, Edit, Rg, Respond}` in `ReadWrite`, without
+/// requiring `VerifiedDiff`).
 #[must_use]
 pub fn legal_channels_for_profile(
     state: &ExoEpistemicState,
@@ -112,16 +115,31 @@ pub fn legal_channels_for_profile(
             SessionAccessMode::ReadWrite => LegalExoChannelSet::new(vec![ExoChannel::Bash]),
             SessionAccessMode::ReadOnly => LegalExoChannelSet::new(Vec::new()),
         },
+        portia_core::exo::ExoWireProfile::TmlNativeTools => {
+            let mut channels = match state.access_mode {
+                SessionAccessMode::ReadOnly => vec![ExoChannel::Read, ExoChannel::Rg],
+                SessionAccessMode::ReadWrite => vec![
+                    ExoChannel::Bash,
+                    ExoChannel::Read,
+                    ExoChannel::Edit,
+                    ExoChannel::Rg,
+                ],
+            };
+            if state.can_respond_cleanly_for_profile(profile) {
+                channels.push(ExoChannel::Respond);
+            }
+            LegalExoChannelSet::new(channels)
+        }
     }
 }
 
 fn apply_shell_or_python_completion(
     mut state: ExoEpistemicState,
+    legal: &LegalExoChannelSet,
     channel: ExoChannel,
     tracked_tree_mutated_during_cmd: bool,
     tracked_diff_nonempty_vs_base: bool,
 ) -> Result<ExoEpistemicState, HarnessInternalError> {
-    let legal = legal_channels(&state);
     if !legal.contains(channel) {
         return Err(HarnessInternalError::InvalidStateTransition {
             detail: format!(
@@ -145,12 +163,25 @@ fn apply_shell_or_python_completion(
     Ok(state)
 }
 
-/// Pure causal state transition advancing `state` across `event`.
+/// Pure causal state transition advancing `state` across `event` under the default 15-opcode profile.
 pub fn advance(
-    mut state: ExoEpistemicState,
+    state: ExoEpistemicState,
     event: &ExoTransitionEvent,
 ) -> Result<ExoEpistemicState, HarnessInternalError> {
-    let legal = legal_channels(&state);
+    advance_for_profile(
+        state,
+        portia_core::exo::ExoWireProfile::LegacyJson,
+        event,
+    )
+}
+
+/// Profile-aware pure causal state transition advancing `state` across `event`.
+pub fn advance_for_profile(
+    mut state: ExoEpistemicState,
+    profile: portia_core::exo::ExoWireProfile,
+    event: &ExoTransitionEvent,
+) -> Result<ExoEpistemicState, HarnessInternalError> {
+    let legal = legal_channels_for_profile(&state, profile);
 
     match event {
         ExoTransitionEvent::ReadCompleted | ExoTransitionEvent::RgCompleted => {
@@ -189,6 +220,7 @@ pub fn advance(
             tracked_diff_nonempty_vs_base,
         } => apply_shell_or_python_completion(
             state,
+            &legal,
             ExoChannel::Bash,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,
@@ -198,6 +230,7 @@ pub fn advance(
             tracked_diff_nonempty_vs_base,
         } => apply_shell_or_python_completion(
             state,
+            &legal,
             ExoChannel::Python,
             *tracked_tree_mutated_during_cmd,
             *tracked_diff_nonempty_vs_base,

@@ -135,6 +135,8 @@ from .wire import (
     _resolve_use_compile,
     _tokenizer_has_unpatched_exo_isa,
     is_tml_native_bash_profile,
+    is_tml_native_tools_profile,
+    is_tml_native_v0_profile,
     tokenize_tml_v0_wire_text,
 )
 

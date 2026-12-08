@@ -196,6 +196,7 @@ pub fn arb_patch_eval_spec_manifest() -> BoxedStrategy<PatchEvalSpecManifest> {
             Just(crate::exo::ExoWireProfile::LegacyJson),
             Just(crate::exo::ExoWireProfile::NativeSympathetic),
             Just(crate::exo::ExoWireProfile::TmlNativeBash),
+            Just(crate::exo::ExoWireProfile::TmlNativeTools),
         ]),
     )
         .prop_map(|(weights, description, wire_profile)| PatchEvalArmSpec {

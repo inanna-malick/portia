@@ -7,7 +7,7 @@ from .. import step_batcher as _pkg
 import torch
 
 from ..gpu_deflator import GpuVisit41DeflationStepper
-from ..tml_native_bash import is_tml_native_bash_profile, resolve_profile_min_p
+from ..tml_native_bash import is_tml_native_tools_profile, is_tml_native_v0_profile, resolve_profile_min_p
 from .capture import _CapturedAnchorPayload
 from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
 
@@ -115,9 +115,9 @@ class _SiblingsRequest:
             seen_channels.add(parsed_b.channel)
             self.branches.append(parsed_b)
 
-        self.is_tml_native_bash = is_tml_native_bash_profile(
-            self.base_turn.get("wire_profile", self.inner.get("wire_profile", self.req.get("wire_profile")))
-        )
+        raw_wp = self.base_turn.get("wire_profile", self.inner.get("wire_profile", self.req.get("wire_profile")))
+        self.is_tml_native_tools = is_tml_native_tools_profile(raw_wp)
+        self.is_tml_native_bash = is_tml_native_v0_profile(raw_wp)
         self.tml_post_think_blocks_per_sib = [[] for _ in range(self.k_siblings)]
 
         sampling = self.base_turn.get("sampling") if isinstance(self.base_turn.get("sampling"), dict) else {}
