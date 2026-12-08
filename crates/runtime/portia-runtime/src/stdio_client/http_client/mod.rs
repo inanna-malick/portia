@@ -551,6 +551,20 @@ impl HttpInklingWorkerClient {
         Ok(())
     }
 
+    /// Disarm `Drop`-time [`Self::close_slot`] cleanup for all currently tracked `owned_kv_slots`
+    /// (and `default_dirty`), leaving warm KV slots resident on the HTTP worker across CLI slices.
+    pub fn retain_owned_kv_slots_on_drop(&mut self) {
+        self.default_dirty.store(false, Ordering::Relaxed);
+        self.slot_closed.store(true, Ordering::Relaxed);
+        let retained = std::mem::take(&mut *lock_unpoisoned(&self.owned_kv_slots));
+        if !retained.is_empty() {
+            let mut registry = lock_unpoisoned(&self.core.active_slots_registry);
+            for slot in &retained {
+                registry.remove(slot);
+            }
+        }
+    }
+
     pub fn close_slot(&mut self) {
         let dirty_default = self.default_dirty.swap(false, Ordering::Relaxed);
         let was_closed = self.slot_closed.swap(true, Ordering::Relaxed);

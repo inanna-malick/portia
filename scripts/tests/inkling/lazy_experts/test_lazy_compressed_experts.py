@@ -456,6 +456,54 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
                 if pool is not None:
                     pool.close()
 
+    def test_hf_cache_symlinked_config_json_resolves_snapshot_dir_not_blobs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td) / "models--thinkingmachines--Inkling-2-Mini"
+            blobs_dir = hub / "blobs"
+            refs_dir = hub / "refs"
+            snap_dir = hub / "snapshots" / ("a" * 40)
+            blobs_dir.mkdir(parents=True)
+            refs_dir.mkdir(parents=True)
+            snap_dir.mkdir(parents=True)
+            (refs_dir / "main").write_text("a" * 40, encoding="utf-8")
+            _write_synthetic_tml_checkpoint(snap_dir)
+            cfg_real = blobs_dir / ("b" * 64)
+            (snap_dir / "config.json").replace(cfg_real)
+            (snap_dir / "config.json").symlink_to(Path("../../blobs") / cfg_real.name)
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "HF_HUB_CACHE": td,
+                        "PORTIA_LAZY_EXPERTS": "1",
+                        "PORTIA_EXPERT_GPU_CACHE_MB": "8",
+                        "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                    },
+                ),
+                patch(
+                    "worker_common.inkling_loop_pass.resolve_local_or_hf_checkpoint",
+                    side_effect=FileNotFoundError("not resolved via pre-hint"),
+                ),
+                patch(
+                    "transformers.utils.hub.cached_file",
+                    return_value=str(snap_dir / "config.json"),
+                ),
+            ):
+                mdl, _, rev = load_inkling_text_checkpoint(
+                    "thinkingmachines/Inkling-2-Mini",
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+                try:
+                    self.assertEqual(rev, "a" * 40)
+                finally:
+                    pool = getattr(mdl, "_portia_lazy_shard_pool", None)
+                    if pool is not None:
+                        pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()

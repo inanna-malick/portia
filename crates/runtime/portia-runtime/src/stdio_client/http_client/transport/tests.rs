@@ -734,3 +734,181 @@ fn http_hot_swap_stock_to_pure_k1_recurrent_span_gate_releases_registered_slots_
     assert_eq!(cancels, vec![vec!["transient_503_slot".to_string()]]);
     rt.shutdown_background();
 }
+
+#[test]
+fn http_worker_drop_sends_drop_kv_slot_by_default_and_zero_after_retain_owned_kv_slots_on_drop() {
+    let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dropped_slots: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reset_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let dropped_srv = Arc::clone(&dropped_slots);
+    let reset_srv = Arc::clone(&reset_count);
+    rt.spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let dropped_in = Arc::clone(&dropped_srv);
+            let reset_in = Arc::clone(&reset_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                let respond = |code: u16, payload: Vec<u8>| {
+                    let hdr = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let mut out = hdr.into_bytes();
+                    out.extend_from_slice(&payload);
+                    out
+                };
+                if req_line.contains(" /lease/heartbeat ") {
+                    let _ = stream.write_all(&respond(200, br#"{"status":"ok"}"#.to_vec())).await;
+                    return;
+                }
+                let val: serde_json::Value = serde_json::from_slice(&body).expect("rpc json");
+                match val["op"].as_str().unwrap_or("") {
+                    "prefill" => {
+                        let rep = WorkerResponse::Prefilled {
+                            token_ids: vec![1, 2],
+                            captured_layers: Default::default(),
+                            captured_sites: Default::default(),
+                            top_token_ids: Vec::new(),
+                        };
+                        let _ = stream
+                            .write_all(&respond(200, serde_json::to_vec(&rep).unwrap()))
+                            .await;
+                    }
+                    "drop_kv_slot" => {
+                        let slot = val["kv_slot"].as_str().unwrap_or("").to_string();
+                        dropped_in.lock().unwrap().push(slot.clone());
+                        let rep = WorkerResponse::KvSlotDropped {
+                            kv_slot: slot,
+                            existed: true,
+                        };
+                        let _ = stream
+                            .write_all(&respond(200, serde_json::to_vec(&rep).unwrap()))
+                            .await;
+                    }
+                    "reset_session" => {
+                        *reset_in.lock().unwrap() += 1;
+                        let rep = WorkerResponse::Prefilled {
+                            token_ids: Vec::new(),
+                            captured_layers: Default::default(),
+                            captured_sites: Default::default(),
+                            top_token_ids: Vec::new(),
+                        };
+                        let _ = stream
+                            .write_all(&respond(200, serde_json::to_vec(&rep).unwrap()))
+                            .await;
+                    }
+                    other => panic!("unexpected op {other}"),
+                }
+            });
+        }
+    });
+
+    let url = format!("http://{addr}/rpc");
+    let mk_client = || {
+        HttpInklingWorkerClient::new_unhandshaken(
+            &url,
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("new_unhandshaken")
+        .with_lease_heartbeat_interval(Duration::ZERO)
+    };
+
+    // 1. Default Drop sends `DropKvSlot` for every owned named KV slot:
+    let mut default_drop = mk_client();
+    default_drop.select_kv_slot("flight_default_drop_root");
+    default_drop
+        .prefill_token_batches(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            &[vec![1, 2]],
+            KvPrefillDisposition::ResetSessionKv,
+        )
+        .expect("prefill named slot");
+    assert!(default_drop
+        .owned_kv_slots_snapshot()
+        .contains("flight_default_drop_root"));
+    drop(default_drop);
+    assert_eq!(
+        dropped_slots.lock().unwrap().as_slice(),
+        &["flight_default_drop_root".to_string()]
+    );
+    dropped_slots.lock().unwrap().clear();
+
+    // 2. Calling `retain_owned_kv_slots_on_drop()` (both directly and through
+    //    `ConfiguredWorkerClient::Http`) disarms Drop: 0 `DropKvSlot` and 0 `ResetSession` sent!
+    let mut retained_http = mk_client();
+    // Touch `"default"` first to dirty `default_dirty`, then switch to a named flight slot:
+    retained_http
+        .prefill_token_batches(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            &[vec![1, 2]],
+            KvPrefillDisposition::AppendIntraTurnKv,
+        )
+        .expect("prefill default slot");
+    retained_http.select_kv_slot("flight_keep_warm_root");
+    retained_http
+        .prefill_token_batches(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            &[vec![1, 2]],
+            KvPrefillDisposition::ResetSessionKv,
+        )
+        .expect("prefill keep-warm slot");
+    assert!(retained_http
+        .owned_kv_slots_snapshot()
+        .contains("flight_keep_warm_root"));
+
+    let mut configured = crate::ConfiguredWorkerClient::Http(retained_http);
+    configured.retain_owned_kv_slots_on_drop();
+    if let crate::ConfiguredWorkerClient::Http(ref inner) = configured {
+        assert!(inner.owned_kv_slots_snapshot().is_empty());
+        assert!(inner.active_registry_slots_snapshot().is_empty());
+    }
+    drop(configured);
+
+    assert!(
+        dropped_slots.lock().unwrap().is_empty(),
+        "retain_owned_kv_slots_on_drop must send 0 DropKvSlot requests on Drop"
+    );
+    assert_eq!(
+        *reset_count.lock().unwrap(),
+        0,
+        "retain_owned_kv_slots_on_drop must clear default_dirty and send 0 ResetSession requests on Drop"
+    );
+    rt.shutdown_background();
+}

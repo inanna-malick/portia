@@ -359,8 +359,26 @@ async fn nested_deflation_replays_at_warm_offset_and_preserves_descendant_observ
     assert_eq!(tokens, &warm.slot_tokens[&warm.active_slot]);
     assert!(tokens.ends_with(obs.as_slice()));
     assert_eq!(
-        coalesce_replay_spans(&cold.slot_spans[&cold.active_slot]),
-        coalesce_replay_spans(&warm.slot_spans[&warm.active_slot])
+        cold_replay::coalesce_plain_spans_by_resolved_bank(
+            &cold.slot_spans[&cold.active_slot],
+            &cold.bank_resolution_policy(),
+        ),
+        cold_replay::coalesce_plain_spans_by_resolved_bank(
+            &warm.slot_spans[&warm.active_slot],
+            &warm.bank_resolution_policy(),
+        )
+    );
+    assert_eq!(
+        crate::dom::compute_resolved_spans_prefix_sha256(
+            &cold.slot_spans[&cold.active_slot],
+            &cold.bank_resolution_policy(),
+            count,
+        ),
+        crate::dom::compute_resolved_spans_prefix_sha256(
+            &warm.slot_spans[&warm.active_slot],
+            &warm.bank_resolution_policy(),
+            count,
+        )
     );
     assert_eq!(warm.interventions.len(), 1);
     assert_eq!(cold.interventions, warm.interventions);
@@ -527,4 +545,117 @@ async fn named_checkpoint_restores_intervened_turn_with_its_observation() {
         expected_window
     );
     assert_eq!(worker.interventions, warm.interventions);
+}
+
+#[tokio::test]
+async fn cold_replay_coalesces_plain_spans_by_resolved_bank_and_preserves_prefix_sha256() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let encoder: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut warm = ResumeProbeWorker::default();
+    warm.scripted_turns
+        .push(build_read_span_output(encoder.as_ref()));
+    warm.scripted_turns
+        .push(build_read_span_output(encoder.as_ref()));
+    let mut config = ActorSchedulerConfig::default();
+    config.resource_profile.breakpoints.pause_every_turns = 2;
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut warm,
+        attach_test_sandbox(&tmp).await,
+        "Inspect src/lib.rs across two turns.",
+        TmlReasoningEffort::HIGH,
+        config,
+        42,
+        encoder,
+    )
+    .await
+    .unwrap();
+    scheduler.run_until_root_done(&mut warm).await.unwrap();
+    let tree = scheduler
+        .node(&ActorNodeId::root())
+        .unwrap()
+        .episode
+        .context_tree
+        .clone();
+    let raw_coalesced =
+        coalesce_replay_spans(&crate::dom::snapshot_cursor::linearize_dom_tree(&tree).segments);
+    assert!(
+        raw_coalesced.len() >= 10,
+        "expected >= 10 uncoalesced pen/bank spans across 2 plain turns, got {}",
+        raw_coalesced.len()
+    );
+
+    // 1. `UnpatchedBaseTrunk` (`--cartridge none`) resolves every span to `Base`, collapsing all
+    //    plain spans across `PenOwner` transitions into a single `prefill_token_batches` call
+    //    with identical `compute_resolved_token_tape_prefix_sha256`:
+    let mut unpatched_cold = ResumeProbeWorker {
+        bank_policy_override: Some(BankResolutionPolicy::UnpatchedBaseTrunk),
+        ..ResumeProbeWorker::default()
+    };
+    unpatched_cold.select_kv_slot("unpatched_root");
+    let total = cold_replay_context_tree_on_selected_slot(&mut unpatched_cold, &tree).unwrap();
+    assert_eq!(total, warm.slot_tokens[&warm.active_slot].len());
+    assert_eq!(
+        unpatched_cold.slot_tokens["unpatched_root"],
+        warm.slot_tokens[&warm.active_slot]
+    );
+    assert_eq!(
+        unpatched_cold.slot_spans["unpatched_root"].len(),
+        1,
+        "UnpatchedBaseTrunk must coalesce all plain spans into 1 prefill_token_batches call"
+    );
+    assert_eq!(
+        unpatched_cold.slot_spans["unpatched_root"][0].bank,
+        CartridgeBank::Base
+    );
+    assert_eq!(
+        crate::dom::compute_resolved_spans_prefix_sha256(
+            &unpatched_cold.slot_spans["unpatched_root"],
+            &unpatched_cold.bank_resolution_policy(),
+            total,
+        ),
+        compute_resolved_token_tape_prefix_sha256(
+            &tree,
+            &unpatched_cold.bank_resolution_policy(),
+            total,
+        )
+    );
+
+    // 2. Partial `ManifestMounted` coalesces adjacent runs sharing a resolved bank while splitting
+    //    across distinct resolved banks, preserving `compute_resolved_token_tape_prefix_sha256`:
+    let mounted = std::collections::BTreeSet::from([
+        CartridgeBank::ExoRole(ExoRoleStance::Coordinator),
+        CartridgeBank::ExoPayload(ExoChannel::Read),
+    ]);
+    let mut partial_cold = ResumeProbeWorker {
+        bank_policy_override: Some(BankResolutionPolicy::ManifestMounted(mounted)),
+        ..ResumeProbeWorker::default()
+    };
+    partial_cold.select_kv_slot("partial_root");
+    let partial_total =
+        cold_replay_context_tree_on_selected_slot(&mut partial_cold, &tree).unwrap();
+    assert_eq!(partial_total, total);
+    let partial_spans = &partial_cold.slot_spans["partial_root"];
+    assert!(
+        partial_spans.len() > 1 && partial_spans.len() < raw_coalesced.len(),
+        "expected partial manifest coalescing between 2 and {}, got {}",
+        raw_coalesced.len() - 1,
+        partial_spans.len()
+    );
+    assert!(
+        partial_spans.windows(2).all(|w| w[0].bank != w[1].bank),
+        "adjacent cold-replay prefill calls must have strictly distinct resolved banks"
+    );
+    assert_eq!(
+        crate::dom::compute_resolved_spans_prefix_sha256(
+            partial_spans,
+            &partial_cold.bank_resolution_policy(),
+            partial_total,
+        ),
+        compute_resolved_token_tape_prefix_sha256(
+            &tree,
+            &partial_cold.bank_resolution_policy(),
+            partial_total,
+        )
+    );
 }

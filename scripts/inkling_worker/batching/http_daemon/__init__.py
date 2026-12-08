@@ -76,7 +76,7 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
         self.engine = engine
         self.host = str(host)
         self.requested_port = int(port)
-        self.lock = _OwnerTrackingLock()
+        self.lock = _OwnerTrackingLock(on_release=self._refresh_health_snapshot_unlocked)
         self._handler_fn = handle_inkling_worker_request
         self.coalesce_window_s = max(0.0, float(coalesce_window_s))
         self.coalesce_target_batch = max(1, int(coalesce_target_batch))
@@ -116,6 +116,8 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
         self._sched_thread: threading.Thread | None = None
         self.engine._slot_cancel_checker = self.is_slot_cancelled
         self.engine._inter_chunk_yield_hook = self._yield_between_prefill_chunks
+        self._health_snapshot: tuple[tuple[str, ...], dict[str, Any], int, int] = ((), {}, 0, 0)
+        self._refresh_health_snapshot_unlocked()
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -251,8 +253,38 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
             "idle_secs": 0.0,
             "idle_shutdown_secs": float(self.idle_shutdown_secs),
             "max_wall_secs": float(self.max_wall_secs),
-            "non_empty_kv_slots": len(self._non_empty_kv_slot_ids()),
+            "non_empty_kv_slots": self._read_health_snapshot()[3],
         }
+
+    def _refresh_health_snapshot_unlocked(self) -> tuple[tuple[str, ...], dict[str, Any], int, int]:
+        """Capture immutable health/KV-slot counts while the caller owns `self.lock`."""
+        avail = tuple(sorted(b for b in getattr(self.engine, "available_banks", []) if b != "Base"))
+        prov = dict(getattr(self.engine, "runtime_provenance", {}))
+        raw_slots = getattr(self.engine, "_kv_slots", {})
+        items = list(raw_slots.items()) if isinstance(raw_slots, dict) else []
+        active_kv_slots = sum(
+            1
+            for sid, st in items
+            if getattr(st, "cache", None) is not None or bool(getattr(st, "session_token_ids", ())) or sid != "default"
+        )
+        non_empty_kv_slots = len(self._non_empty_kv_slot_ids_unlocked())
+        snap = (avail, prov, int(active_kv_slots), int(non_empty_kv_slots))
+        self._health_snapshot = snap
+        return snap
+
+    def _read_health_snapshot(self) -> tuple[list[str], dict[str, Any], int, int]:
+        """Return exact live counts when `self.lock` is free, or the last cached snapshot when busy."""
+        if self.lock.is_owned_by_current_thread():
+            avail, prov, act_kv, non_empty_kv = self._refresh_health_snapshot_unlocked()
+            return list(avail), dict(prov), act_kv, non_empty_kv
+        if self.lock.acquire(blocking=False):
+            try:
+                avail, prov, act_kv, non_empty_kv = self._refresh_health_snapshot_unlocked()
+            finally:
+                self.lock.release(refresh=False)
+            return list(avail), dict(prov), act_kv, non_empty_kv
+        avail, prov, act_kv, non_empty_kv = self._health_snapshot
+        return list(avail), dict(prov), act_kv, non_empty_kv
 
     def _non_empty_kv_slot_ids_unlocked(self) -> list[str]:
         """Inspect `engine._kv_slots` while the caller holds `self.lock`."""
@@ -402,8 +434,12 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
 
             reason = "max_wall_secs" if wall_expired else "idle_shutdown_secs"
             self.draining = True
-            non_empty_ids = await asyncio.to_thread(self._non_empty_kv_slot_ids)
-            has_warm_slots = bool(non_empty_ids)
+            non_empty_count = (
+                self._read_health_snapshot()[3]
+                if busy
+                else len(await asyncio.to_thread(self._non_empty_kv_slot_ids))
+            )
+            has_warm_slots = non_empty_count > 0
             if busy or has_warm_slots:
                 if logged_draining_reason != reason:
                     logged_draining_reason = reason
@@ -413,7 +449,7 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
                         "reason": reason,
                         "uptime_secs": round(now - self._boot_monotonic, 3),
                         "idle_secs": round(now - self._last_activity_monotonic, 3),
-                        "non_empty_kv_slots": len(non_empty_ids),
+                        "non_empty_kv_slots": non_empty_count,
                     }
                     sys.stderr.write(json.dumps(drain_msg) + "\n")
                     sys.stderr.flush()
@@ -434,19 +470,10 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
             return
 
     def _build_health_payload(self) -> dict[str, Any]:
-        with self._sched_cond:
-            in_sched = len(self._active_slot_ids) + len(self._pending_spans)
-        with self.lock:
-            avail = sorted(b for b in getattr(self.engine, "available_banks", []) if b != "Base")
-            prov = dict(getattr(self.engine, "runtime_provenance", {}))
-            raw_slots = getattr(self.engine, "_kv_slots", {})
-            active_kv_slots = sum(
-                1
-                for sid, st in raw_slots.items()
-                if getattr(st, "cache", None) is not None or bool(getattr(st, "session_token_ids", ())) or sid != "default"
-            )
-            non_empty_kv_slots = len(self._non_empty_kv_slot_ids())
+        in_sched = len(self._active_slot_ids) + len(self._pending_spans)
+        avail, prov, active_kv_slots, non_empty_kv_slots = self._read_health_snapshot()
         inflight = max(len(self._inflight_requests), self._http_inflight_count, in_sched)
+        blob_total = int(self.blob_store.total_bytes)
         return {
             "status": "ok",
             "draining": bool(self.draining),
@@ -456,8 +483,8 @@ class InklingHttpDaemon(_HttpRoutes, _RequestDispatch, _SpanScheduler):
             "active_kv_slots": int(active_kv_slots),
             "non_empty_kv_slots": int(non_empty_kv_slots),
             "inflight_requests": int(inflight),
-            "blob_bytes": int(self.blob_store.total_bytes),
-            "blob_store_bytes": int(self.blob_store.total_bytes),
+            "blob_bytes": blob_total,
+            "blob_store_bytes": blob_total,
         }
 
     def _execute_prefix_tombstone_drop(

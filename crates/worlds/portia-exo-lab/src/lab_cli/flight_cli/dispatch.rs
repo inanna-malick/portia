@@ -140,6 +140,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         );
                         session.state.status = FlightStatusKind::Stopped;
                         session.state.save_atomic()?;
+                    } else {
+                        worker.retain_owned_kv_slots_on_drop();
                     }
                     Ok(render_flight_status_card(&session.state))
                 })?
@@ -275,6 +277,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         session.state.save_atomic()?;
                     } else {
                         container_guard.disarm();
+                        worker.retain_owned_kv_slots_on_drop();
                     }
                     Ok(render_flight_status_card(&session.state))
                 })?
@@ -415,6 +418,9 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 )
                 .await?)
             })?;
+            if let Some(ref mut w) = worker_opt {
+                w.retain_owned_kv_slots_on_drop();
+            }
             println!("{}", serde_json::to_string_pretty(&rec)?);
         }
         FlightSubcommand::Deflate {

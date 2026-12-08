@@ -20,9 +20,10 @@ class DaemonBusyError(RuntimeError):
 class _OwnerTrackingLock:
     """Thin wrapper around `threading.Lock` tracking current owner thread for safe inter-chunk yields."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_release: Any = None) -> None:
         self._lock = threading.Lock()
         self._owner_ident: int | None = None
+        self._on_release = on_release
 
     def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
         ok = self._lock.acquire(blocking, timeout) if timeout >= 0.0 else self._lock.acquire(blocking)
@@ -30,7 +31,10 @@ class _OwnerTrackingLock:
             self._owner_ident = threading.get_ident()
         return ok
 
-    def release(self) -> None:
+    def release(self, *, refresh: bool = True) -> None:
+        if refresh and self._on_release is not None:
+            with _pkg.suppress(Exception):
+                self._on_release()
         self._owner_ident = None
         self._lock.release()
 

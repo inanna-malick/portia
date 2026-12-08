@@ -10,6 +10,7 @@ import re
 import shutil
 import ssl
 import threading
+import time
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
@@ -211,15 +212,16 @@ def build_ssl_context() -> ssl.SSLContext:
 class KeepAliveHttpPool:
     """Thread-safe HTTP/HTTPS keep-alive connection pool eliminating per-RPC TLS handshakes."""
 
-    def __init__(self, url: str, ssl_context: ssl.SSLContext) -> None:
+    def __init__(self, url: str, ssl_context: ssl.SSLContext, *, max_idle_secs: float = 8.0) -> None:
         self._parsed = urlsplit(url)
         self._ssl_context = ssl_context
+        self._max_idle_secs = max(0.0, float(max_idle_secs))
         self._lock = threading.Lock()
-        self._idle: deque[http.client.HTTPConnection] = deque()
+        self._idle: deque[tuple[http.client.HTTPConnection, float]] = deque()
 
     def close(self) -> None:
         with self._lock:
-            conns = list(self._idle)
+            conns = [c for c, _ in self._idle]
             self._idle.clear()
         for conn in conns:
             try:
@@ -261,10 +263,21 @@ class KeepAliveHttpPool:
         for attempt in range(2):
             conn: http.client.HTTPConnection | None = None
             reused = False
+            stale_to_close: list[http.client.HTTPConnection] = []
+            now_mono = time.monotonic()
             with self._lock:
-                if self._idle:
-                    conn = self._idle.pop()
-                    reused = True
+                while self._idle:
+                    cand, ts = self._idle.pop()
+                    if (now_mono - ts) <= self._max_idle_secs:
+                        conn = cand
+                        reused = True
+                        break
+                    stale_to_close.append(cand)
+            for stale_conn in stale_to_close:
+                try:
+                    stale_conn.close()
+                except Exception:
+                    pass
             if conn is None:
                 conn = (
                     http.client.HTTPSConnection(host, port, context=self._ssl_context, timeout=timeout)
@@ -273,6 +286,9 @@ class KeepAliveHttpPool:
                 )
             else:
                 conn.timeout = timeout
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.settimeout(timeout)
             try:
                 conn.request(verb, target_path, body=send_body, headers=req_headers)
                 resp = conn.getresponse()
@@ -282,7 +298,7 @@ class KeepAliveHttpPool:
                 reason = resp.reason or ""
                 if not resp.will_close:
                     with self._lock:
-                        self._idle.append(conn)
+                        self._idle.append((conn, time.monotonic()))
                 else:
                     conn.close()
                 return status, reason, resp_headers, raw

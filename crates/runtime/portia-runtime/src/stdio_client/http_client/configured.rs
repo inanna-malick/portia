@@ -111,6 +111,15 @@ impl ConfiguredWorkerClient {
         }
     }
 
+    /// Disarm `Drop`-time `DropKvSlot` / `ResetSession` cleanup on resident HTTP handles
+    /// (no-op on `Stdio` and `SharedStdio` transports).
+    pub fn retain_owned_kv_slots_on_drop(&mut self) {
+        match self {
+            Self::Stdio(_) | Self::SharedStdio(_) => {}
+            Self::Http(w) => w.retain_owned_kv_slots_on_drop(),
+        }
+    }
+
     pub fn generate_qwen_deflated_siblings(
         &mut self,
         request: QwenDeflatedSiblingsRequest,

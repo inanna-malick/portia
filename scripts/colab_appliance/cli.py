@@ -608,7 +608,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rt_name = rt["name"]
             ctrl_sess = client.create_session(rt_name, "ctrl")["name"]
             rpc_sess = client.create_session(rt_name, "rpc")["name"]
-            boot = bootstrap_remote_scripts(
+            boot = None if args.no_worker else bootstrap_remote_scripts(
                 client,
                 ctrl_sess,
                 install_wheels=not args.no_wheel_install,

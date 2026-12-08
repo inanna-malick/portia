@@ -194,12 +194,38 @@ fn replay_error(detail: String) -> SchedulerError {
     SchedulerError::Harness(crate::error::HarnessInternalError::InvalidStateTransition { detail })
 }
 
+pub(crate) fn coalesce_plain_spans_by_resolved_bank(
+    spans: &[ReplaySuffixSpan],
+    bank_policy: &portia_core::relay::BankResolutionPolicy,
+) -> Vec<ReplaySuffixSpan> {
+    let mut out: Vec<ReplaySuffixSpan> = Vec::new();
+    for span in spans {
+        if span.token_ids.is_empty() {
+            continue;
+        }
+        let resolved_bank = bank_policy.resolve(span.bank);
+        if let Some(last) = out.last_mut() {
+            if last.bank == resolved_bank {
+                last.token_ids.extend_from_slice(&span.token_ids);
+                continue;
+            }
+        }
+        out.push(ReplaySuffixSpan {
+            bank: resolved_bank,
+            pen: span.pen,
+            token_ids: span.token_ids.clone(),
+        });
+    }
+    out
+}
+
 fn prefill_plain_spans<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     spans: &[ReplaySuffixSpan],
     tokens_replayed: &mut usize,
 ) -> Result<(), SchedulerError> {
-    for span in coalesce_replay_spans(spans) {
+    let bank_policy = worker.bank_resolution_policy();
+    for span in coalesce_plain_spans_by_resolved_bank(spans, &bank_policy) {
         let disposition = if *tokens_replayed == 0 {
             KvPrefillDisposition::ResetSessionKv
         } else {

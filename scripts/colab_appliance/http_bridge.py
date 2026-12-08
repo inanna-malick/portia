@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -240,6 +241,12 @@ class ColabHttpBridgeServer(ThreadingHTTPServer):
             pass
 
 
+def _emit_bridge_debug(method: str, path: str, status_code: int, num_bytes: int) -> None:
+    if os.environ.get("PORTIA_BRIDGE_DEBUG", "").strip() == "1":
+        sys.stderr.write(f"[bridge] {method} {path} -> {int(status_code)} ({int(num_bytes)} B)\n")
+        sys.stderr.flush()
+
+
 class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     wbufsize = -1
@@ -247,6 +254,23 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                self.rfile.close()
+            except OSError:
+                pass
 
     def do_GET(self) -> None: self._handle_unary("GET")
     def do_HEAD(self) -> None: self._handle_unary("HEAD")
@@ -343,14 +367,19 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json_error(self, status_code: int, message: str) -> None:
         payload = json.dumps({"status": "error", "message": message}).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(payload)
-        self.wfile.flush()
+        _emit_bridge_debug(self.command or "?", self.path, status_code, len(payload))
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
         self.close_connection = True
 
     def _write_upstream_headers(self, method: str, headers: list[tuple[str, str]], body_len: int) -> None:
@@ -384,11 +413,17 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
                 return
             if direct is not None:
                 raw_out: bytes = direct["raw_body"]
-                self.send_response(int(direct["status"]), str(direct.get("reason") or "") or None)
-                self._write_upstream_headers(method, list(direct.get("headers") or ()), len(raw_out))
-                if method != "HEAD" and raw_out:
-                    self.wfile.write(raw_out)
-                self.wfile.flush()
+                d_status = int(direct["status"])
+                _emit_bridge_debug(method, self.path, d_status, len(raw_out))
+                try:
+                    self.send_response(d_status, str(direct.get("reason") or "") or None)
+                    self._write_upstream_headers(method, list(direct.get("headers") or ()), len(raw_out))
+                    if method != "HEAD" and raw_out:
+                        self.wfile.write(raw_out)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
                 return
 
         session_name = self.server.session_for_lane(lane)
@@ -445,6 +480,7 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
         reason = str(reply.get("reason") or "")
         total_len = int(reply.get("total_len") or 0)
         staged_resp_path = reply.get("staged_path")
+        _emit_bridge_debug(method, self.path, status_code, total_len)
 
         try:
             self.send_response(status_code, reason or None)
@@ -465,6 +501,9 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
                 if inline_resp:
                     self.wfile.write(inline_resp)
             self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
         finally:
             if staged_resp_path:
                 self.server.unlink_remote_file(session_name, staged_resp_path)

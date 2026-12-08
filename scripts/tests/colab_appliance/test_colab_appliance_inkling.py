@@ -14,10 +14,11 @@ sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None
 
 import colab_appliance
 from colab_appliance.bundle import INKLING_PYTHON_BUNDLE_ITEMS, bootstrap_remote_scripts, build_pure_python_bundle_bytes, normalize_worker_kind
-from colab_appliance.cli import build_arg_parser, resolve_worker_kind, start_remote_inkling_worker, start_remote_worker, stop_remote_qwen_worker, stop_remote_worker
+from colab_appliance.cli import build_arg_parser, main as cli_main, resolve_worker_kind, start_remote_inkling_worker, start_remote_worker, stop_remote_qwen_worker, stop_remote_worker
 from colab_appliance.direct_proxy import DirectRuntimeProxyClient, is_worker_blob_404
 from colab_appliance.http_bridge import ColabHttpBridgeServer
-from colab_appliance.mcp_client import ColabMcpClient, ExecutionFailureError
+from colab_appliance.mcp_client import ColabMcpClient, ColabMcpError, ExecutionFailureError
+from colab_appliance.mcp_wire import KeepAliveHttpPool, build_ssl_context
 
 _EXPECTED_INKLING_ENV: dict[str, str] = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "PORTIA_LAZY_EXPERTS": "1", "PORTIA_PIN_COMPRESSED_GPU": "1", "PORTIA_EXPERT_GPU_CACHE_MB": "4096", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}
 
@@ -291,6 +292,235 @@ class ColabApplianceInklingTests(unittest.TestCase):
         finally:
             for srv in (bridge, edge_srv, fb_srv):
                 srv.shutdown(); srv.server_close()
+            mcp.close()
+
+    def test_keepalive_pool_idle_expiry_and_socket_timeout_update(self) -> None:
+        import time
+
+        client_ports: list[int] = []
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt: str, *args: Any) -> None: return
+            def do_GET(self) -> None:
+                client_ports.append(int(self.client_address[1]))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        pool = KeepAliveHttpPool(
+            f"http://127.0.0.1:{srv.server_address[1]}",
+            build_ssl_context(),
+            max_idle_secs=0.08,
+        )
+        try:
+            st1, _, _, _ = pool.request("GET", "/ping", timeout=3.5)
+            self.assertEqual(st1, 200)
+            self.assertEqual(len(pool._idle), 1)
+            reused_conn = pool._idle[0][0]
+            assert reused_conn.sock is not None
+            self.assertAlmostEqual(float(reused_conn.sock.gettimeout() or 0.0), 3.5, places=2)
+
+            st2, _, _, _ = pool.request("GET", "/ping", timeout=1.25)
+            self.assertEqual(st2, 200)
+            self.assertEqual(client_ports[0], client_ports[1])
+            assert reused_conn.sock is not None
+            self.assertAlmostEqual(float(reused_conn.sock.gettimeout() or 0.0), 1.25, places=2)
+
+            time.sleep(0.12)
+            st3, _, _, _ = pool.request("GET", "/ping", timeout=2.0)
+            self.assertEqual(st3, 200)
+            self.assertNotEqual(client_ports[1], client_ports[2])
+            self.assertIsNone(reused_conn.sock)
+        finally:
+            pool.close()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_direct_proxy_idempotent_slice_timeout_retry_and_non_idempotent_guard(self) -> None:
+        mcp = _InProcessKernelMcpClient()
+        mcp.connection_info = {
+            "url": "http://127.0.0.1:19999",
+            "token": "proxy-tok-slice",
+            "expireTime": "2099-01-01T00:00:00Z",
+        }
+        proxy = DirectRuntimeProxyClient(
+            mcp,
+            runtime_name="runtimes/test-rt",
+            remote_port=18882,
+            hop_by_hop_headers=frozenset({"connection", "content-length"}),
+        )
+        timeouts_seen: list[float] = []
+        calls = {"n": 0}
+
+        def fake_request(
+            method: str,
+            path: str | None = None,
+            *,
+            body: bytes | None = None,
+            headers: Any = (),
+            timeout: float = 60.0,
+        ) -> tuple[int, str, list[tuple[str, str]], bytes]:
+            timeouts_seen.append(timeout)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("simulated slice read timed out")
+            return 200, "OK", [("Content-Type", "application/json")], b'{"status":"ok"}'
+
+        try:
+            _, _ = proxy._get_target()  # type: ignore[misc]
+            assert proxy._pool is not None
+            with patch.object(proxy._pool, "request", side_effect=fake_request):
+                res = proxy.forward(
+                    "POST",
+                    "/rpc",
+                    [("Idempotency-Key", "idem-retry-1"), ("Content-Type", "application/json")],
+                    b'{"op":"runtime_metadata"}',
+                    total_timeout_secs=10.0,
+                    idempotent_slice_timeout_secs=0.25,
+                )
+            assert res is not None
+            self.assertEqual(res["status"], 200)
+            self.assertEqual(calls["n"], 2)
+            self.assertAlmostEqual(timeouts_seen[0], 0.25, places=2)
+
+            # Once verified, a non-idempotent POST without Idempotency-Key must NOT retry on TimeoutError:
+            def always_timeout(*a: Any, **kw: Any) -> Any:
+                raise TimeoutError("timed out without idempotency key")
+
+            with patch.object(proxy._pool, "request", side_effect=always_timeout):
+                with self.assertRaises(ColabMcpError) as ctx:
+                    proxy.forward(
+                        "POST",
+                        "/rpc",
+                        [("Content-Type", "application/json")],
+                        b'{"op":"prefill"}',
+                        total_timeout_secs=5.0,
+                        idempotent_slice_timeout_secs=0.25,
+                    )
+            self.assertEqual(ctx.exception.status, "DEADLINE_EXCEEDED")
+        finally:
+            proxy.close()
+            mcp.close()
+
+    def test_cli_up_no_worker_skips_bootstrap_and_worker_launch(self) -> None:
+        class _FakeUpClient(_InProcessKernelMcpClient):
+            def create_runtime(self, runtime_id: str | None = None, **kw: Any) -> dict[str, Any]:
+                return {"name": f"runtimes/{runtime_id or 'rt-noworker'}", "runtimeSpec": {"accelerators": ["L4"]}}
+
+        fake_client = _FakeUpClient()
+        out_buf = io.StringIO()
+        with (
+            patch("colab_appliance.cli.ColabMcpClient", return_value=fake_client),
+            patch("colab_appliance.cli.bootstrap_remote_scripts", side_effect=AssertionError("must skip bootstrap")),
+            patch("colab_appliance.cli.start_remote_worker", side_effect=AssertionError("must skip worker start")),
+            patch.object(ColabHttpBridgeServer, "serve_forever", side_effect=KeyboardInterrupt),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            rc = cli_main(["up", "--no-worker", "--local-port", "0", "--runtime-id", "rt-nw"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake_client.exec_calls, [])
+        emitted = json.loads(out_buf.getvalue().strip())
+        self.assertIsNone(emitted["bootstrap"])
+        self.assertIsNone(emitted["worker"])
+        self.assertEqual(emitted["runtime"], "runtimes/rt-nw")
+
+    def test_http_bridge_quiet_broken_pipe_and_optional_debug_trace(self) -> None:
+        import struct
+        import time
+
+        slow_ev = threading.Event()
+
+        class SlowEdge(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt: str, *args: Any) -> None: return
+            def do_GET(self) -> None:
+                if "slow" in self.path:
+                    slow_ev.wait(timeout=0.06)
+                body = b'{"status":"ok"}' * 64
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        edge_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowEdge)
+        threading.Thread(target=edge_srv.serve_forever, daemon=True).start()
+        mcp = _InProcessKernelMcpClient()
+        mcp.connection_info = {
+            "url": f"http://127.0.0.1:{edge_srv.server_address[1]}",
+            "token": "tok-bp",
+            "expireTime": "2099-01-01T00:00:00Z",
+        }
+        bridge_errors: list[Any] = []
+        bridge = ColabHttpBridgeServer(
+            ("127.0.0.1", 0),
+            mcp_client=mcp,
+            remote_port=18882,
+            ctrl_session=mcp.create_session("runtimes/test-rt", "ctrl")["name"],
+            rpc_session=mcp.create_session("runtimes/test-rt", "rpc")["name"],
+        )
+        bridge.handle_error = lambda req, addr: bridge_errors.append((req, addr))  # type: ignore[method-assign]
+        threading.Thread(target=bridge.serve_forever, daemon=True).start()
+        host, port = bridge.server_address[0], int(bridge.server_address[1])
+        try:
+            # 1. Silent by default, debug trace when PORTIA_BRIDGE_DEBUG=1:
+            err_silent = io.StringIO()
+            with patch.dict(os.environ, {"PORTIA_BRIDGE_DEBUG": "0"}), contextlib.redirect_stderr(err_silent):
+                with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    _ = resp.read()
+            self.assertEqual(err_silent.getvalue(), "")
+
+            err_dbg = io.StringIO()
+            with patch.dict(os.environ, {"PORTIA_BRIDGE_DEBUG": "1"}), contextlib.redirect_stderr(err_dbg):
+                with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    raw = resp.read()
+            self.assertIn(f"[bridge] GET /health -> 200 ({len(raw)} B)", err_dbg.getvalue())
+
+            # 2. Abrupt client RST mid-poll emits 0 unhandled server errors or stderr tracebacks:
+            err_rst = io.StringIO()
+            with contextlib.redirect_stderr(err_rst):
+                with socket.create_connection((host, port), timeout=2.0) as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    s.sendall(b"GET /health?slow=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                time.sleep(0.12)
+            self.assertEqual(bridge_errors, [])
+            self.assertNotIn("Traceback", err_rst.getvalue())
+
+            # Direct unit-level verification of BrokenPipeError on _send_json_error & _handle_unary:
+            from colab_appliance.http_bridge import _ColabBridgeRequestHandler
+
+            class _BrokenWFile:
+                def write(self, _b: bytes) -> int:
+                    raise BrokenPipeError("client gone")
+                def flush(self) -> None:
+                    raise BrokenPipeError("client gone")
+
+            dummy = _ColabBridgeRequestHandler.__new__(_ColabBridgeRequestHandler)
+            dummy.server = bridge
+            dummy.command = "GET"
+            dummy.path = "/unsupported-route"
+            dummy.requestline = "GET /unsupported-route HTTP/1.1"
+            dummy.request_version = "HTTP/1.1"
+            dummy.headers = _HeaderPairs([])  # type: ignore[assignment]
+            dummy.wfile = _BrokenWFile()  # type: ignore[assignment]
+            dummy.close_connection = False
+            dummy._headers_buffer = []  # type: ignore[attr-defined]
+            dummy._send_json_error(404, "not found")
+            self.assertTrue(dummy.close_connection)
+        finally:
+            slow_ev.set()
+            bridge.shutdown()
+            bridge.server_close()
+            edge_srv.shutdown()
+            edge_srv.server_close()
             mcp.close()
 
 

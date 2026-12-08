@@ -1556,6 +1556,95 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_lockfree_heartbeat_and_health_respond_under_200ms_while_gpu_lock_held(self) -> None:
+        """Prove `/lease/heartbeat` and `/health` respond in `< 0.2s` even while `daemon.lock`
+        is continuously held by a long-running in-flight GPU forward, and return exact updated
+        slot counts once idle."""
+        _, _, engine = fresh_mini_engine()
+        daemon = InklingHttpDaemon(
+            engine,
+            host="127.0.0.1",
+            port=0,
+            coalesce_window_s=0.0,
+            idle_shutdown_secs=30.0,
+        )
+        daemon.start_background()
+        base_url = f"http://127.0.0.1:{daemon.port}"
+        p_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+        try:
+            http_post_json(
+                daemon.url,
+                {"op": "prefill", "kv_slot": "warm_before_lock", "bank": "Base", "token_batches": [p_ids], "reset_kv": True},
+            )
+            idle_health = http_get_json(f"{base_url}/health")
+            self.assertEqual(idle_health["status"], "ok")
+            self.assertEqual(idle_health["non_empty_kv_slots"], 1)
+
+            in_forward_ev = threading.Event()
+            release_forward_ev = threading.Event()
+            orig_handler = daemon._handler_fn
+
+            def _slow_locked_handler(eng: Any, req: dict[str, Any]) -> dict[str, Any]:
+                if req.get("kv_slot") == "slow_prefill_slot":
+                    in_forward_ev.set()
+                    release_forward_ev.wait(timeout=5.0)
+                return orig_handler(eng, req)
+
+            daemon._handler_fn = _slow_locked_handler
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    slow_fut = pool.submit(
+                        http_post_json,
+                        daemon.url,
+                        {
+                            "op": "prefill",
+                            "kv_slot": "slow_prefill_slot",
+                            "bank": "Base",
+                            "token_batches": [p_ids],
+                            "reset_kv": True,
+                        },
+                    )
+                    self.assertTrue(in_forward_ev.wait(timeout=5.0))
+                    self.assertTrue(daemon.lock.locked())
+                    daemon.draining = True
+
+                    with httpx.Client(base_url=base_url, timeout=2.0) as client:
+                        t0 = time.monotonic()
+                        hb_resp = client.post("/lease/heartbeat")
+                        hb_elapsed = time.monotonic() - t0
+
+                        t1 = time.monotonic()
+                        health_resp = client.get("/health")
+                        health_elapsed = time.monotonic() - t1
+
+                    self.assertEqual(hb_resp.status_code, 200)
+                    self.assertLess(hb_elapsed, 0.2)
+                    hb_json = hb_resp.json()
+                    self.assertEqual(hb_json["status"], "ok")
+                    self.assertFalse(hb_json["draining"])
+                    self.assertEqual(hb_json["non_empty_kv_slots"], 1)
+
+                    self.assertEqual(health_resp.status_code, 200)
+                    self.assertLess(health_elapsed, 0.2)
+                    h_json = health_resp.json()
+                    self.assertEqual(h_json["status"], "ok")
+                    self.assertEqual(h_json["non_empty_kv_slots"], 1)
+                    self.assertGreaterEqual(h_json["inflight_requests"], 1)
+
+                    release_forward_ev.set()
+                    slow_out = slow_fut.result(timeout=10.0)
+                    self.assertEqual(slow_out["status"], "prefilled")
+
+                after_health = http_get_json(f"{base_url}/v1/health")
+                after_hb = http_post_json(f"{base_url}/v1/lease/heartbeat", {})
+                self.assertEqual(after_health["non_empty_kv_slots"], 2)
+                self.assertEqual(after_hb["non_empty_kv_slots"], 2)
+            finally:
+                release_forward_ev.set()
+                daemon._handler_fn = orig_handler
+        finally:
+            daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

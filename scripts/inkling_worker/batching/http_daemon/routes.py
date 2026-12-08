@@ -26,14 +26,12 @@ class _HttpRoutes:
         @app.get("/rpc")
         @app.get("/v1/rpc")
         async def get_health() -> JSONResponse:
-            payload = await asyncio.to_thread(daemon_ref._build_health_payload)
-            return _pkg.JSONResponse(payload, status_code=int(_pkg.HTTPStatus.OK))
+            return _pkg.JSONResponse(daemon_ref._build_health_payload(), status_code=int(_pkg.HTTPStatus.OK))
 
         @app.post("/lease/heartbeat")
         @app.post("/v1/lease/heartbeat")
         async def post_lease_heartbeat() -> JSONResponse:
-            payload = await asyncio.to_thread(daemon_ref.touch_heartbeat)
-            return _pkg.JSONResponse(payload, status_code=int(_pkg.HTTPStatus.OK))
+            return _pkg.JSONResponse(daemon_ref.touch_heartbeat(), status_code=int(_pkg.HTTPStatus.OK))
 
         @app.head("/blobs/{sha256}")
         async def head_blob(sha256: str) -> Response:

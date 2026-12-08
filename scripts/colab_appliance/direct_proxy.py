@@ -150,6 +150,9 @@ class DirectRuntimeProxyClient:
         path_with_query: str,
         forwarded_headers: list[tuple[str, str]],
         raw_body: bytes,
+        *,
+        total_timeout_secs: float = 620.0,
+        idempotent_slice_timeout_secs: float = 45.0,
     ) -> dict[str, Any] | None:
         target = self._get_target()
         if target is None:
@@ -157,26 +160,43 @@ class DirectRuntimeProxyClient:
         clean_path = urlsplit(path_with_query).path or "/"
         rel_path = path_with_query if path_with_query.startswith("/") else f"/{path_with_query}"
         proxy_path = f"/_proxy/{self.remote_port}{rel_path}"
+        has_idempotency_key = any(
+            k.lower() in ("idempotency-key", "x-portia-request-id") and v.strip()
+            for k, v in forwarded_headers
+        ) or method.upper() in ("GET", "HEAD")
+        deadline = time.monotonic() + max(1.0, float(total_timeout_secs))
 
-        for attempt in range(2):
+        auth_refreshes = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise ColabMcpError("direct runtime proxy deadline exceeded", status="DEADLINE_EXCEEDED")
+            attempt_timeout = min(rem, float(idempotent_slice_timeout_secs)) if has_idempotency_key else rem
             pool, proxy_tok = target
             req_headers = [(k, v) for k, v in forwarded_headers if k.lower() not in self._strip_headers]
             req_headers.append(("X-Colab-Runtime-Proxy-Token", proxy_tok))
             req_headers.append(("X-Colab-Tunnel", "Google"))
             try:
                 status, reason, resp_headers, resp_body = pool.request(
-                    method, proxy_path, body=raw_body, headers=req_headers, timeout=620.0,
+                    method, proxy_path, body=raw_body, headers=req_headers, timeout=attempt_timeout,
                 )
             except Exception as exc:
+                is_timeout = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                if is_timeout and has_idempotency_key and (deadline - time.monotonic()) > 1.0:
+                    refreshed = self._get_target()
+                    if refreshed is not None:
+                        target = refreshed
+                        continue
                 if not self._verified:
                     self.disable()
                     return None
                 msg = redact_secrets(f"{type(exc).__name__}: {exc}", (proxy_tok,))
-                err_status = "DEADLINE_EXCEEDED" if isinstance(exc, TimeoutError) else None
+                err_status = "DEADLINE_EXCEEDED" if is_timeout else None
                 raise ColabMcpError(f"direct runtime proxy transport failure: {msg}", status=err_status) from None
 
             if status in (401, 403):
-                if attempt == 0:
+                if auth_refreshes == 0:
+                    auth_refreshes += 1
                     refreshed = self._get_target(invalidate_token=proxy_tok)
                     if refreshed is not None:
                         target = refreshed
@@ -188,7 +208,8 @@ class DirectRuntimeProxyClient:
                 if is_worker_blob_404(method, clean_path, resp_headers, resp_body):
                     self._verified = True
                     return {"status": status, "reason": reason, "headers": resp_headers, "raw_body": resp_body}
-                if attempt == 0:
+                if auth_refreshes == 0:
+                    auth_refreshes += 1
                     refreshed = self._get_target(invalidate_token=proxy_tok)
                     if refreshed is not None:
                         target = refreshed
@@ -198,5 +219,3 @@ class DirectRuntimeProxyClient:
 
             self._verified = True
             return {"status": status, "reason": reason, "headers": resp_headers, "raw_body": resp_body}
-        self.disable()
-        return None

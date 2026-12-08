@@ -183,7 +183,7 @@ def load_inkling_text_checkpoint(
                 cfg_file = cached_file(target_id, "config.json", local_files_only=only_local)
                 if cfg_file is None:
                     raise FileNotFoundError(f"Unable to resolve config.json for {target_id!r}")
-                cfg_dir = _pkg.Path(cfg_file).resolve().parent
+                cfg_dir = _pkg.Path(cfg_file).parent.resolve()
 
             auto_cfg = AutoConfig.from_pretrained(str(cfg_dir), local_files_only=True)
             loaded_revision: str | None = (
@@ -286,7 +286,8 @@ def load_inkling_text_checkpoint(
             tok_kwargs: dict[str, Any] = {"local_files_only": only_local}
             if loaded_revision is not None and not is_local_dir:
                 tok_kwargs["revision"] = loaded_revision
-            tokenizer = AutoTokenizer.from_pretrained(str(target_id), **tok_kwargs)
+            tok_source = str(cfg_dir) if cfg_dir.is_dir() else str(target_id)
+            tokenizer = AutoTokenizer.from_pretrained(tok_source, **tok_kwargs)
             return model, tokenizer, loaded_revision
         except Exception as exc:  # noqa: BLE001
             last_exc = exc

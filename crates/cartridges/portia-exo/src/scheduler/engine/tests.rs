@@ -31,6 +31,7 @@ pub(super) struct ResumeProbeWorker {
     reported_deflated_cursor: Option<usize>,
     snapshots: BTreeMap<(String, SnapshotId), ProbeSnapshot>,
     pub(super) scripted_turns: Vec<ExoIsaTurnOutput>,
+    pub(super) bank_policy_override: Option<BankResolutionPolicy>,
 }
 
 impl ResumeProbeWorker {
@@ -87,7 +88,9 @@ impl WorkerTransport for ResumeProbeWorker {
     }
 
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        BankResolutionPolicy::AllRequestedMounted
+        self.bank_policy_override
+            .clone()
+            .unwrap_or(BankResolutionPolicy::AllRequestedMounted)
     }
 
     fn replay_from_snapshot_with_sha(

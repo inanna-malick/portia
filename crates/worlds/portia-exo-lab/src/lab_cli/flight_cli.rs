@@ -209,6 +209,8 @@ fn resume_flight_slice(mut state: FlightSessionState, steps: Option<u32>) -> Res
                         Some(&state.kv_slot_prefix),
                         &state.turn_records,
                     );
+                } else {
+                    worker.retain_owned_kv_slots_on_drop();
                 }
             }
             FlightTargetSpec::DeepSweContainer {
@@ -263,6 +265,8 @@ fn resume_flight_slice(mut state: FlightSessionState, steps: Option<u32>) -> Res
                         Some(&state.kv_slot_prefix),
                         &state.turn_records,
                     );
+                } else {
+                    worker.retain_owned_kv_slots_on_drop();
                 }
             }
         }
@@ -312,6 +316,8 @@ fn inject_flight_turn(
                         Some(&state.kv_slot_prefix),
                         &state.turn_records,
                     );
+                } else {
+                    worker.retain_owned_kv_slots_on_drop();
                 }
             }
             FlightTargetSpec::DeepSweContainer {
@@ -367,6 +373,8 @@ fn inject_flight_turn(
                         Some(&state.kv_slot_prefix),
                         &state.turn_records,
                     );
+                } else {
+                    worker.retain_owned_kv_slots_on_drop();
                 }
             }
         }
