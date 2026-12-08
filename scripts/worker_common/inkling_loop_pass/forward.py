@@ -63,7 +63,14 @@ def run_48_visit_pass(
     elif cache is not None and hasattr(cache, "layers"):
         _pkg.upgrade_inkling_cache_inplace(cache, text_config, device=dev)
 
+    past_base = (
+        int(cache.get_seq_length())
+        if (cache is not None and hasattr(cache, "get_seq_length"))
+        else 0
+    )
     chunk_sz = int(prefill_chunk_size) if prefill_chunk_size is not None else 0
+    if chunk_sz > 0 and (past_base + seq_len) >= 12288:
+        chunk_sz = min(chunk_sz, 256 if (past_base + seq_len) >= 24576 else 512)
     if (
         cache is not None
         and chunk_sz > 0
@@ -75,7 +82,6 @@ def run_48_visit_pass(
         and visit41_resid_post_hook is None
         and not isinstance(attention_mask, dict)
     ):
-        past_base = int(cache.get_seq_length()) if hasattr(cache, "get_seq_length") else 0
         want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
         tail_only = (
             slice_final_to_keep

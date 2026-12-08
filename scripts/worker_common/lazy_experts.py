@@ -418,6 +418,14 @@ class MmapLazyCompressedExperts(nn.Module):
     ) -> torch.Tensor:
         if device != self.target_device:
             self.sync_device_and_dtype(device=device)
+        if device.type == "cuda" and len(expert_ids) > 16:
+            return torch.cat(
+                [
+                    self._dequantize_proj_batch(expert_ids[i : i + 16], is_down=is_down, device=device)
+                    for i in range(0, len(expert_ids), 16)
+                ],
+                dim=0,
+            )
         dt = self.target_dtype
         m = len(expert_ids)
         w_slice = self._w2_slice if is_down else self._w13_slice
