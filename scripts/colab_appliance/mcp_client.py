@@ -312,10 +312,13 @@ class ColabMcpClient:
         for acc in req_accels:
             if not specs:
                 candidates.append((acc, shape))
-            elif shape in eligible.get(acc, ()):
-                candidates.append((acc, shape))
-            elif eligible.get(acc):
-                candidates.append((acc, eligible[acc][0]))
+            elif acc in eligible:
+                acc_shapes = eligible[acc]
+                if shape in acc_shapes:
+                    candidates.append((acc, shape))
+                for alt_shape in acc_shapes:
+                    if alt_shape != shape and (acc, alt_shape) not in candidates:
+                        candidates.append((acc, alt_shape))
 
         if not candidates:
             raise ColabMcpError(

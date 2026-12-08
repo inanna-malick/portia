@@ -1107,8 +1107,8 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
     def test_loop_first_pinning_priority_core_loop_before_prelude_before_mxfp8(self) -> None:
         """[Witness vs Control]: On a `6`-layer checkpoint (`L0..L1` prelude `nvfp4`, `L2..L3` core loop `nvfp4`,
         `L4..L5` coda `mxfp8`, `loop_layer_index_start=2, loop_layer_index_end=4`) where free VRAM drops
-        `<= 4.5 GiB` after `3` layers, `mount_lazy_compressed_experts` pins `L2, L3` (Core Loop) and `L0`
-        (`nvfp4` Prelude) while `L1` and `L4, L5` (`mxfp8` Coda) stay on mmap with `0.0` BF16 bit-drift."""
+        `<= 3.5 GiB` after `3` layers, `mount_lazy_compressed_experts` pins `L2, L3` (Core Loop) and `L0`
+        (`nvfp4` Prelude at `4.4 GiB > 3.5 GiB`) while `L1` and `L4, L5` (`mxfp8` Coda) stay on mmap with `0.0` BF16 bit-drift."""
         gib = 1024**3
         with tempfile.TemporaryDirectory() as td:
             ckpt_dir = Path(td) / "ckpt_6layer_priority"
@@ -1132,13 +1132,13 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
             vram_trace = iter(
                 [
                     (int(16.0 * gib), int(22.5 * gib)),  # initial `should_pin_compressed_experts_on_gpu`
-                    (int(14.0 * gib), int(22.5 * gib)),  # 1st attempt: L2 (Core Loop, > 4.5 GiB -> pins)
-                    (int(10.0 * gib), int(22.5 * gib)),  # 2nd attempt: L3 (Core Loop, > 4.5 GiB -> pins)
-                    (int(6.0 * gib), int(22.5 * gib)),   # 3rd attempt: L0 (Prelude nvfp4, > 4.5 GiB -> pins)
-                    (int(4.5 * gib), int(22.5 * gib)),   # 4th attempt: L1 (<= 4.5 GiB -> mmap fallback)
-                    (int(4.4 * gib), int(22.5 * gib)),   # 5th attempt: L4 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
-                    (int(4.4 * gib), int(22.5 * gib)),   # 6th attempt: L5 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
-                    (int(4.4 * gib), int(22.5 * gib)),   # post-pin `clamp_pinned_lazy_expert_cache_bytes` -> 0
+                    (int(14.0 * gib), int(22.5 * gib)),  # 1st attempt: L2 (Core Loop, > 3.5 GiB -> pins)
+                    (int(10.0 * gib), int(22.5 * gib)),  # 2nd attempt: L3 (Core Loop, > 3.5 GiB -> pins)
+                    (int(4.4 * gib), int(22.5 * gib)),   # 3rd attempt: L0 (Prelude nvfp4, 4.4 > 3.5 GiB -> pins)
+                    (int(3.5 * gib), int(22.5 * gib)),   # 4th attempt: L1 (<= 3.5 GiB -> mmap fallback)
+                    (int(3.4 * gib), int(22.5 * gib)),   # 5th attempt: L4 (mxfp8 Coda, <= 3.5 GiB -> mmap fallback)
+                    (int(3.4 * gib), int(22.5 * gib)),   # 6th attempt: L5 (mxfp8 Coda, <= 3.5 GiB -> mmap fallback)
+                    (int(3.4 * gib), int(22.5 * gib)),   # post-pin `clamp_pinned_lazy_expert_cache_bytes` -> 0
                 ]
             )
             attempted_order: list[int] = []
@@ -1263,6 +1263,174 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
             self.assertEqual(wit_out.dtype, torch.bfloat16)
             self.assertEqual(float((torch.Tensor(wit_out).float() - ctrl_out.float()).abs().max().item()), 0.0)
             self.assertEqual(float((st_init.to(torch.bfloat16).float() - st_ctrl.float()).abs().max().item()), 0.0)
+
+    def test_triton_gather_dequant_nvfp4_mxfp8_and_forward_overlays_zero_bit_drift(self) -> None:
+        """[Witness vs Control]: Clean subprocess with `TRITON_INTERPRET=1` active prior to `import triton`
+        verifies `max_abs_diff == 0.0` across `triton_gather_dequant_nvfp4` (`interleave=True` & `False`),
+        `triton_gather_dequant_mxfp8` (`interleave=True` & `False`), and full `MmapLazyCompressedExperts.forward`
+        (`PORTIA_TRITON_CPU_INTERPRET=1`) with overlays while bypassing `_index_select_dim0` and `_decode_compressed_slabs`."""
+        import subprocess
+        import textwrap
+        from worker_common.inkling_loop_pass.triton_dequant import HAS_TRITON
+
+        if not HAS_TRITON:
+            self.skipTest("triton is not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_triton_interp"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=8, num_experts_per_tok=2)
+
+            child_code = textwrap.dedent(
+                """
+                import os
+                from pathlib import Path
+                import sys
+                from unittest.mock import patch
+                import torch
+
+                from worker_common import lazy_experts as le
+                from worker_common.inkling_loop_pass import load_inkling_text_checkpoint
+                from worker_common.inkling_loop_pass.triton_dequant import (
+                    can_use_triton_gather_dequant,
+                    triton_gather_dequant_mxfp8,
+                    triton_gather_dequant_nvfp4,
+                )
+
+                ckpt_dir = Path(sys.argv[1])
+                cpu_dev = torch.device("cpu")
+                assert can_use_triton_gather_dequant(cpu_dev, torch.bfloat16) is True
+                with patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "0"}):
+                    assert can_use_triton_gather_dequant(cpu_dev, torch.bfloat16) is False
+
+                gen = torch.Generator(device="cpu").manual_seed(20261208)
+                dt = torch.bfloat16
+                e2m1_16 = torch.tensor(le.E2M1_VALUES, dtype=torch.float32)
+                fp8_256 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(dt).float().contiguous()
+                exp2_256 = torch.exp2(torch.arange(256, dtype=torch.uint8).to(dt).float() - 127.0).contiguous()
+                byte = torch.arange(256)
+                byte_lut = torch.stack((e2m1_16[byte & 0xF], e2m1_16[byte >> 4]), dim=-1)
+
+                # 1. Direct NVFP4 (BLOCK_HALF=16 & multi-block BLOCK_HALF=128 w/ tail) across interleave=False & True:
+                for c_half in (24, 136):
+                    n_exp, rows, cols = 6, 4, 2 * c_half
+                    w4 = torch.randint(0, 256, (n_exp, rows, c_half), generator=gen, dtype=torch.uint8)
+                    s4 = (torch.randn((n_exp, rows, c_half // 8), generator=gen).clamp(-3.5, 3.5) * 0.25).to(
+                        torch.float8_e4m3fn
+                    )
+                    amax = torch.linspace(0.613, 2.771, n_exp, dtype=torch.float32)
+                    denom = torch.tensor([2687.1235], dtype=torch.float32)
+                    factor = (amax.to(dt).float() / denom.to(dt).float()).contiguous()
+                    idx = torch.tensor([5, 0, 3], dtype=torch.int64)
+                    for interleave in (False, True):
+                        wit4 = triton_gather_dequant_nvfp4(
+                            w4, s4.view(torch.uint8), factor, e2m1_16, fp8_256, idx,
+                            out_dtype=dt, interleave=interleave,
+                        )
+                        w4_sub = w4.index_select(0, idx).long()
+                        s4_sub = le._index_select_dim0(s4, idx).to(dt).float()
+                        fac_sub = factor.index_select(0, idx)
+                        ctrl4 = (
+                            byte_lut[w4_sub].view(*s4_sub.shape, 16)
+                            * s4_sub[..., None]
+                            * fac_sub[:, None, None, None]
+                        ).reshape(idx.numel(), rows, cols).to(dt)
+                        if interleave:
+                            ctrl4 = le._deinterleave_w13_dim1(ctrl4)
+                        diff4 = float((wit4.float() - ctrl4.float()).abs().max().item())
+                        assert diff4 == 0.0, f"nvfp4 c_half={c_half} interleave={interleave} diff={diff4}"
+
+                # 2. Direct MXFP8 (BLOCK_C=32 & multi-block BLOCK_C=256 w/ tail) across interleave=False & True:
+                for cols in (64, 288):
+                    n_exp, rows = 6, 4
+                    w8 = torch.randn((n_exp, rows, cols), generator=gen).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+                    s8 = torch.randint(121, 131, (n_exp, rows, cols // 32), generator=gen, dtype=torch.uint8)
+                    idx = torch.tensor([4, 1, 5], dtype=torch.int64)
+                    for interleave in (False, True):
+                        wit8 = triton_gather_dequant_mxfp8(
+                            w8.view(torch.uint8), s8, fp8_256, exp2_256, idx,
+                            out_dtype=dt, interleave=interleave,
+                        )
+                        w8_sub = le._index_select_dim0(w8, idx).to(dt).float()
+                        s8_sub = s8.index_select(0, idx).to(dt).float()
+                        ctrl8 = (w8_sub.view(*s8_sub.shape, 32) * torch.exp2(s8_sub - 127)[..., None]).reshape(
+                            idx.numel(), rows, cols
+                        ).to(dt)
+                        if interleave:
+                            ctrl8 = le._deinterleave_w13_dim1(ctrl8)
+                        diff8 = float((wit8.float() - ctrl8.float()).abs().max().item())
+                        assert diff8 == 0.0, f"mxfp8 cols={cols} interleave={interleave} diff={diff8}"
+
+                # 3. Full MmapLazyCompressedExperts.forward [Witness (Triton) vs Control (PyTorch) vs Eager] + overlays:
+                with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0"}):
+                    eager_mdl, _, _ = load_inkling_text_checkpoint(
+                        ckpt_dir, device="cpu", dtype=dt, local_files_only=True, require_causal_conv1d=False
+                    )
+                with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "1", "PORTIA_PIN_COMPRESSED_GPU": "force"}):
+                    lazy_mdl, _, _ = load_inkling_text_checkpoint(
+                        ckpt_dir, device="cpu", dtype=dt, local_files_only=True, require_causal_conv1d=False
+                    )
+
+                x_toks = torch.randn((2, 64), generator=gen, dtype=dt)
+                idx_toks = torch.tensor([[7, 2], [5, 0]], dtype=torch.long)
+                w_toks = torch.softmax(torch.randn((2, 2), generator=gen, dtype=torch.float32), dim=-1).to(dt)
+                ov_gu = torch.randn((64, 64), generator=gen, dtype=dt)
+                ov_dn = torch.randn((64, 32), generator=gen, dtype=dt)
+
+                for l_idx in (0, 2):  # L0 = NVFP4, L2 = MXFP8
+                    e_exp = eager_mdl.model.layers[l_idx].mlp.experts
+                    l_exp = lazy_mdl.model.layers[l_idx].mlp.experts
+                    assert l_exp.is_pinned
+                    # Overlay expert 2 (gate_up) and expert 5 (down), leaving experts 7 & 0 on pure Triton dequant:
+                    l_exp.set_expert_gate_up_overlay(2, ov_gu)
+                    e_exp.gate_up_proj.data[2].copy_(ov_gu)
+                    l_exp.set_expert_down_overlay(5, ov_dn)
+                    e_exp.down_proj.data[5].copy_(ov_dn)
+
+                    with torch.no_grad():
+                        with patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "0"}):
+                            ctrl_out = l_exp.forward(x_toks, idx_toks, w_toks)
+                        eag_out = e_exp(x_toks, idx_toks, w_toks)
+
+                        with (
+                            patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "1"}),
+                            patch.object(
+                                le,
+                                "_index_select_dim0",
+                                side_effect=AssertionError("unexpected _index_select_dim0 on Triton path"),
+                            ),
+                            patch.object(
+                                le.MmapLazyCompressedExperts,
+                                "_decode_compressed_slabs",
+                                side_effect=AssertionError("unexpected _decode_compressed_slabs on Triton path"),
+                            ),
+                        ):
+                            wit_out = l_exp.forward(x_toks, idx_toks, w_toks)
+
+                    assert float((wit_out.float() - ctrl_out.float()).abs().max().item()) == 0.0
+                    assert float((wit_out.float() - eag_out.float()).abs().max().item()) == 0.0
+
+                lazy_mdl._portia_lazy_shard_pool.close()
+                print("TRITON_GATHER_DEQUANT_PARITY_OK")
+                """
+            )
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SCRIPTS_DIR) + (
+                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+            )
+            env["TRITON_INTERPRET"] = "1"
+            env["PORTIA_TRITON_CPU_INTERPRET"] = "1"
+            env["PORTIA_REQUIRE_CAUSAL_CONV1D"] = "0"
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code, str(ckpt_dir)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertIn("TRITON_GATHER_DEQUANT_PARITY_OK", proc.stdout)
 
 
 if __name__ == "__main__":

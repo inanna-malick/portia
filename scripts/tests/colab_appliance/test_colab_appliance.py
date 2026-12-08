@@ -257,6 +257,40 @@ class McpClientUnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, "RESOURCE_EXHAUSTED")
         self.assertEqual(sum(1 for name, _ in calls if name == "create_runtime"), 1)
 
+    def test_create_runtime_tries_alternate_shapes_on_preferred_accelerator_before_lower_tier(self) -> None:
+        create_attempts: list[tuple[str, str]] = []
+
+        class ShapeFallbackClient(ColabMcpClient):
+            def __init__(self) -> None:
+                super().__init__(quota_project_id="p", token_provider=lambda: "tok", sleep_fn=lambda _: None)
+
+            def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+                args = json.loads(json.dumps(arguments or {}))
+                if tool_name == "list_runtimes":
+                    return {"runtimes": []}
+                if tool_name == "list_runtime_specs":
+                    return {
+                        "runtimeSpecs": [
+                            {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}},
+                            {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"}},
+                            {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}},
+                        ]
+                    }
+                if tool_name == "create_runtime":
+                    spec = args["runtime"]["runtimeSpec"]
+                    acc, shp = spec["accelerator"], spec["shape"]
+                    create_attempts.append((acc, shp))
+                    if (acc, shp) == ("A100", "SHAPE_HIGHMEM"):
+                        raise ColabMcpError("A100 HIGHMEM out of capacity", status="FAILED_PRECONDITION")
+                    return {"name": f"runtimes/{args.get('runtimeId', 'gen')}", "runtimeSpec": spec}
+                raise AssertionError(tool_name)
+
+        client = ShapeFallbackClient()
+        created = client.create_runtime("a100-fallback", accelerators=("A100", "L4"), shape="SHAPE_HIGHMEM")
+        self.assertEqual(created["runtimeSpec"]["accelerator"], "A100")
+        self.assertEqual(created["runtimeSpec"]["shape"], "SHAPE_STANDARD")
+        self.assertEqual(create_attempts, [("A100", "SHAPE_HIGHMEM"), ("A100", "SHAPE_STANDARD")])
+
     def test_execute_code_retries_resource_exhausted_with_exponential_backoff(self) -> None:
         sleeps: list[float] = []
         attempts = 0

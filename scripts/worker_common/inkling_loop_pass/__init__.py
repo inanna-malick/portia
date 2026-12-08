@@ -66,11 +66,18 @@ from .recurrence import (
     walk_48_visit_recurrence,
 )
 from .forward import run_48_visit_pass
+from .triton_dequant import (
+    HAS_TRITON,
+    can_use_triton_gather_dequant,
+    triton_gather_dequant_mxfp8,
+    triton_gather_dequant_nvfp4,
+)
 
 __all__ = [
     "AnchorKind",
     "BASE_BANK",
     "ExpertsSyncFreePatchHandle",
+    "HAS_TRITON",
     "INKLING_2_MINI_HIDDEN_SIZE",
     "LayerVisitResult",
     "LoopPassOutput",
@@ -81,6 +88,7 @@ __all__ = [
     "VisitCallContext",
     "VisitStepTrace",
     "_BoundedSlidingLayer",
+    "can_use_triton_gather_dequant",
     "clamp_blas_threads_to_one",
     "execute_visit_subblocks",
     "inkling_experts_bmm_forward",
@@ -90,6 +98,8 @@ __all__ = [
     "patch_inkling_experts_sync_free",
     "prepare_sync_free_inkling_cache",
     "run_48_visit_pass",
+    "triton_gather_dequant_mxfp8",
+    "triton_gather_dequant_nvfp4",
     "unwrap_inkling_text_backbone",
     "upgrade_inkling_cache_inplace",
     "verify_cuda_causal_conv1d",
