@@ -352,10 +352,16 @@ class ColabMcpClient:
         clean_sid = session_id.strip()
         if not clean_sid:
             raise ValueError("session_id must be non-empty")
-        return self._call_idempotent(
-            "create_session",
-            {"parent": normalize_runtime_name(runtime_name), "sessionId": clean_sid},
-        )
+        parent = normalize_runtime_name(runtime_name)
+        try:
+            return self._call_idempotent(
+                "create_session",
+                {"parent": parent, "sessionId": clean_sid},
+            )
+        except ColabMcpError as exc:
+            if exc.status == "ALREADY_EXISTS":
+                return {"name": f"{parent}/sessions/{clean_sid}"}
+            raise
 
     def delete_session(self, session_name: str) -> dict[str, Any]:
         return self._call_idempotent("delete_session", {"name": session_name.strip()})

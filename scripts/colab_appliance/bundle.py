@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import codeop
 import gzip
 import hashlib
 import io
@@ -9,7 +10,7 @@ import json
 from pathlib import Path
 import sys
 import tarfile
-from typing import Any
+from typing import Any, TextIO
 import uuid
 
 if __package__ in (None, ""):
@@ -18,10 +19,12 @@ if __package__ in (None, ""):
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from colab_appliance.http_bridge import CHUNK_THRESHOLD_BYTES
     from colab_appliance.mcp_client import ColabMcpClient, ColabMcpError
+    from colab_appliance.mcp_wire import normalize_runtime_name
 else:
     _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
     from .http_bridge import CHUNK_THRESHOLD_BYTES
     from .mcp_client import ColabMcpClient, ColabMcpError
+    from .mcp_wire import normalize_runtime_name
 
 PURE_PYTHON_BUNDLE_ITEMS: tuple[str, ...] = (
     "portia_qwen_http_worker.py",
@@ -300,3 +303,145 @@ def bootstrap_remote_scripts(
         "installed_wheels": installed_wheels,
         "optional_wheels_skipped": optional_failed,
     }
+
+
+def resolve_target_runtime(client: ColabMcpClient, runtime_name: str | None = None) -> str:
+    """Normalize an explicit runtime name, or auto-select the sole active Colab runtime."""
+    if runtime_name is not None and runtime_name.strip():
+        return normalize_runtime_name(runtime_name)
+    active = [normalize_runtime_name(str(rt["name"])) for rt in client.list_runtimes() if rt.get("name")]
+    if not active:
+        raise ColabMcpError("no active Colab runtimes found; boot one with `colab_appliance up` or pass --runtime-name")
+    if len(active) > 1:
+        raise ColabMcpError(f"multiple active Colab runtimes {active}; disambiguate with --runtime-name")
+    return active[0]
+
+
+def _render_repl_result(
+    res: dict[str, Any],
+    *,
+    runtime_name: str,
+    session_name: str,
+    as_json: bool,
+    out_stream: TextIO,
+    err_stream: TextIO,
+) -> int:
+    err_obj = res.get("executionError") if isinstance(res.get("executionError"), dict) else None
+    if as_json:
+        payload = {
+            "runtime": runtime_name,
+            "session": session_name,
+            "stdout": str(res.get("stdout") or ""),
+            "stderr": str(res.get("stderr") or ""),
+            "executionError": err_obj,
+            "outputTruncated": bool(res.get("outputTruncated")),
+        }
+        out_stream.write(json.dumps(payload, indent=2) + "\n")
+        out_stream.flush()
+        return 1 if err_obj is not None else 0
+
+    stdout = str(res.get("stdout") or "")
+    stderr = str(res.get("stderr") or "")
+    if stdout:
+        out_stream.write(stdout if stdout.endswith("\n") else stdout + "\n")
+        out_stream.flush()
+    if stderr:
+        err_stream.write(stderr if stderr.endswith("\n") else stderr + "\n")
+        err_stream.flush()
+    if err_obj is not None:
+        tb = "\n".join(str(line) for line in (err_obj.get("traceback") or ()))
+        header = f"{err_obj.get('name', 'ExecutionError')}: {err_obj.get('value', '')}".rstrip()
+        detail = f"{tb}\n{header}".strip() if tb else header
+        err_stream.write(detail + "\n")
+        err_stream.flush()
+        return 1
+    return 0
+
+
+def run_remote_repl(
+    client: ColabMcpClient,
+    *,
+    runtime_name: str | None = None,
+    session_id: str = "repl",
+    code: str | None = None,
+    file_path: Path | None = None,
+    bootstrap: bool = False,
+    worker_kind: str = "qwen",
+    install_wheels: bool = True,
+    remote_scripts_dir: str = "/content/portia_py/scripts",
+    as_json: bool = False,
+    in_stream: TextIO | None = None,
+    out_stream: TextIO | None = None,
+    err_stream: TextIO | None = None,
+) -> int:
+    """Execute Python snippet(s) or an interactive REPL against persistent `sessions/<session_id>`."""
+    if code is not None and file_path is not None:
+        raise ValueError("pass either --code or --file, not both")
+    stdin = sys.stdin if in_stream is None else in_stream
+    stdout = sys.stdout if out_stream is None else out_stream
+    stderr = sys.stderr if err_stream is None else err_stream
+
+    target_rt = resolve_target_runtime(client, runtime_name)
+    session_name = client.create_session(target_rt, session_id)["name"]
+    if bootstrap:
+        bootstrap_remote_scripts(
+            client, session_name, remote_scripts_dir=remote_scripts_dir,
+            install_wheels=install_wheels, worker_kind=worker_kind,
+        )
+        client.execute_code(
+            f"import sys\nif {remote_scripts_dir!r} not in sys.path:\n    sys.path.insert(0, {remote_scripts_dir!r})\n",
+            session_name=session_name, raise_on_error=True,
+        )
+
+    snippet: str | None = code
+    if file_path is not None:
+        snippet = Path(file_path).read_text(encoding="utf-8")
+    elif snippet is None and not stdin.isatty():
+        snippet = stdin.read()
+
+    if snippet is not None:
+        res = client.execute_code(snippet, session_name=session_name)
+        return _render_repl_result(
+            res, runtime_name=target_rt, session_name=session_name,
+            as_json=as_json, out_stream=stdout, err_stream=stderr,
+        )
+
+    compiler = codeop.CommandCompiler()
+    buf: list[str] = []
+    last_rc = 0
+    while True:
+        prompt = "... " if buf else ">>> "
+        stdout.write(prompt)
+        stdout.flush()
+        line = stdin.readline()
+        if not line:
+            stdout.write("\n")
+            stdout.flush()
+            if buf:
+                res = client.execute_code("\n".join(buf) + "\n", session_name=session_name)
+                last_rc = _render_repl_result(
+                    res, runtime_name=target_rt, session_name=session_name,
+                    as_json=as_json, out_stream=stdout, err_stream=stderr,
+                )
+            return last_rc
+        stripped = line.rstrip("\r\n")
+        if not buf and stripped in ("exit()", "quit()"):
+            return last_rc
+        buf.append(stripped)
+        source = "\n".join(buf)
+        try:
+            compiled = compiler(source, "<colab_repl>", "single")
+        except SyntaxError as exc:
+            stderr.write(f"SyntaxError: {exc}\n")
+            stderr.flush()
+            buf.clear()
+            last_rc = 1
+            continue
+        if compiled is None:
+            continue
+        buf.clear()
+        res = client.execute_code(source + "\n", session_name=session_name)
+        last_rc = _render_repl_result(
+            res, runtime_name=target_rt, session_name=session_name,
+            as_json=as_json, out_stream=stdout, err_stream=stderr,
+        )

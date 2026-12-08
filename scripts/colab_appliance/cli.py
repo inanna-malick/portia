@@ -20,7 +20,9 @@ if __package__ in (None, ""):
         build_pure_python_bundle_bytes,
         download_file_chunked,
         normalize_worker_kind,
+        resolve_target_runtime,
         run_marked_json,
+        run_remote_repl,
         upload_file_chunked,
     )
     from colab_appliance.http_bridge import CHUNK_THRESHOLD_BYTES, ColabHttpBridgeServer
@@ -35,7 +37,9 @@ else:
         build_pure_python_bundle_bytes,
         download_file_chunked,
         normalize_worker_kind,
+        resolve_target_runtime,
         run_marked_json,
+        run_remote_repl,
         upload_file_chunked,
     )
     from .http_bridge import CHUNK_THRESHOLD_BYTES, ColabHttpBridgeServer
@@ -525,6 +529,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     xr.add_argument("--remote-port", type=int, default=18882)
     xr.add_argument("--restart-worker-model")
 
+    rp = sub.add_parser("repl", help="Execute Python snippets or an interactive REPL in persistent sessions/repl")
+    rp.add_argument("--runtime-name", help="Target runtime (auto-selects when 1 active runtime exists)")
+    rp.add_argument("--session-id", default="repl")
+    rp_src = rp.add_mutually_exclusive_group()
+    rp_src.add_argument("-c", "--code", help="Inline Python snippet to evaluate in sessions/repl")
+    rp_src.add_argument("-f", "--file", type=Path, help="Local Python file to evaluate in sessions/repl")
+    rp.add_argument("--bootstrap", action="store_true", help="Stage scripts bundle and add /content/portia_py/scripts to sys.path")
+    rp.add_argument("--worker-kind", default="auto", choices=("auto", "qwen", "inkling"))
+    rp.add_argument("--no-wheel-install", action="store_true")
+    rp.add_argument("--json", action="store_true", dest="as_json")
+
     sub.add_parser("status", help="List active Colab runtimes")
     dn = sub.add_parser("down", help="Delete Colab runtime(s) and verify 0 remaining")
     dn.add_argument("--runtime-name", help="Specific runtime to delete (deletes all active runtimes when omitted)")
@@ -538,6 +553,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.subcommand == "status":
             print(json.dumps({"runtimes": client.list_runtimes()}, indent=2))
             return 0
+        if args.subcommand == "repl":
+            return run_remote_repl(
+                client, runtime_name=args.runtime_name, session_id=args.session_id,
+                code=args.code, file_path=args.file, bootstrap=args.bootstrap,
+                worker_kind=resolve_worker_kind(args.worker_kind),
+                install_wheels=not args.no_wheel_install, as_json=args.as_json,
+            )
         if args.subcommand == "down":
             print(json.dumps(down_runtimes(client, runtime_name=args.runtime_name), indent=2))
             return 0

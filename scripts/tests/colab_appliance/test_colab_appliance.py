@@ -26,7 +26,9 @@ from colab_appliance.cli import (
     bootstrap_remote_scripts,
     build_pure_python_bundle_bytes,
     down_runtimes,
+    resolve_target_runtime,
     run_remote_branch_xray,
+    run_remote_repl,
     stop_remote_qwen_worker,
 )
 from colab_appliance.http_bridge import (
@@ -580,6 +582,74 @@ class HttpBridgeAndCliUnitTests(unittest.TestCase):
         down_res = down_runtimes(mcp)
         self.assertEqual(down_res["deleted"], ["runtimes/test-rt"])
         self.assertEqual(down_res["remaining_runtimes"], [])
+
+    def test_persistent_repl_already_exists_idempotence_and_nodelay(self) -> None:
+        import socket
+        import subprocess
+
+        repo_root = SCRIPTS.parent
+        help_proc = subprocess.run(
+            [sys.executable, "-m", "scripts.colab_appliance", "repl", "--help"],
+            cwd=repo_root, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("sessions/repl", help_proc.stdout)
+
+        mcp = InProcessKernelMcpClient()
+        self.assertEqual(resolve_target_runtime(mcp), "runtimes/test-rt")
+        mcp.runtimes = [{"name": "runtimes/rt-a"}, {"name": "runtimes/rt-b"}]
+        with self.assertRaisesRegex(ColabMcpError, "multiple active Colab runtimes"):
+            resolve_target_runtime(mcp)
+        mcp.runtimes = []
+        with self.assertRaisesRegex(ColabMcpError, "no active Colab runtimes"):
+            resolve_target_runtime(mcp)
+        mcp.runtimes = [{"name": "runtimes/test-rt"}]
+
+        # Simulate real Colab MCP returning ALREADY_EXISTS on second create_session("repl").
+        orig_call_tool = mcp.call_tool
+        seen_repl_creates = 0
+
+        def already_exists_on_reattach(tool_name: str, arguments: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+            nonlocal seen_repl_creates
+            if tool_name == "create_session" and (arguments or {}).get("sessionId") == "repl":
+                seen_repl_creates += 1
+                if seen_repl_creates > 1:
+                    raise ColabMcpError("session already exists", status="ALREADY_EXISTS", http_status=409)
+            return orig_call_tool(tool_name, arguments, **kw)
+
+        with patch.object(mcp, "call_tool", side_effect=already_exists_on_reattach):
+            out1, err1 = io.StringIO(), io.StringIO()
+            rc1 = run_remote_repl(mcp, code="warm_state = 41\nprint('seeded', warm_state)", out_stream=out1, err_stream=err1)
+            self.assertEqual(rc1, 0)
+            self.assertEqual(out1.getvalue().strip(), "seeded 41")
+
+            out2, err2 = io.StringIO(), io.StringIO()
+            rc2 = run_remote_repl(mcp, code="print(warm_state + 1)", as_json=True, out_stream=out2, err_stream=err2)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(json.loads(out2.getvalue())["stdout"].strip(), "42")
+
+            class _FakeTty(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            tty_in = _FakeTty("def bump(x):\n    return x + warm_state\n\nprint(bump(8))\nexit()\n")
+            tty_out, tty_err = io.StringIO(), io.StringIO()
+            rc_tty = run_remote_repl(mcp, in_stream=tty_in, out_stream=tty_out, err_stream=tty_err)
+            self.assertEqual(rc_tty, 0)
+            self.assertIn("49", tty_out.getvalue())
+
+            err_out, err_err = io.StringIO(), io.StringIO()
+            rc_err = run_remote_repl(mcp, code="1 / 0", out_stream=err_out, err_stream=err_err)
+            self.assertEqual(rc_err, 1)
+            self.assertIn("ZeroDivisionError", err_err.getvalue())
+
+        bridge = ColabHttpBridgeServer(
+            ("127.0.0.1", 0), mcp_client=mcp,
+            ctrl_session="runtimes/test-rt/sessions/ctrl", rpc_session="runtimes/test-rt/sessions/rpc",
+        )
+        try:
+            self.assertNotEqual(bridge.socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+        finally:
+            bridge.server_close()
 
 
 if __name__ == "__main__":

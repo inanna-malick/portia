@@ -5,6 +5,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sys
 import threading
 import time
@@ -180,6 +181,21 @@ class ColabHttpBridgeServer(ThreadingHTTPServer):
         )
         super().__init__(server_address, _ColabBridgeRequestHandler)
 
+    def server_bind(self) -> None:
+        try:
+            self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        super().server_bind()
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return conn, addr
+
     @property
     def direct_proxy_supported(self) -> bool:
         return self._direct_proxy.supported
@@ -226,6 +242,7 @@ class ColabHttpBridgeServer(ThreadingHTTPServer):
 
 class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    wbufsize = -1
     server: ColabHttpBridgeServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -333,6 +350,7 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
+        self.wfile.flush()
         self.close_connection = True
 
     def _write_upstream_headers(self, method: str, headers: list[tuple[str, str]], body_len: int) -> None:
@@ -432,6 +450,7 @@ class _ColabBridgeRequestHandler(BaseHTTPRequestHandler):
             self.send_response(status_code, reason or None)
             self._write_upstream_headers(method, list(reply.get("headers") or ()), total_len)
             if method == "HEAD":
+                self.wfile.flush()
                 return
             if staged_resp_path:
                 step = self.server.chunk_threshold_bytes
