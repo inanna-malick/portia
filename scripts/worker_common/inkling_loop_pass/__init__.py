@@ -1,14 +1,16 @@
 """Canonical `48`-visit `Inkling2Loop` execution pass and sync-free MoE expert patcher (`ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import copy
+import dataclasses
 from dataclasses import dataclass
 import importlib.util
+import math
 import os
 from pathlib import Path
 import sys
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import Any
 import warnings
 
@@ -56,6 +58,8 @@ from .checkpoint import (
     clamp_blas_threads_to_one,
     load_inkling_text_checkpoint,
     prepare_sync_free_inkling_cache,
+    reconcile_inkling_cache_for_loop_passes,
+    sync_unvisited_loop_pass_caches,
     upgrade_inkling_cache_inplace,
     verify_cuda_causal_conv1d,
 )
@@ -67,7 +71,13 @@ from .recurrence import (
     execute_visit_subblocks,
     walk_48_visit_recurrence,
 )
-from .forward import run_48_visit_pass
+from .forward import (
+    CLOCK4_COORDS,
+    PASS2_EXIT_CLOCK4_POLARITY,
+    PASS2_EXIT_REFERENCE_RMS,
+    apply_1pass_clock4_exit_polarity,
+    run_48_visit_pass,
+)
 from .triton_dequant import (
     HAS_TRITON,
     _short_conv_1tok_kernel,
@@ -84,6 +94,7 @@ from .triton_dequant import (
 __all__ = [
     "AnchorKind",
     "BASE_BANK",
+    "CLOCK4_COORDS",
     "ExpertsSyncFreePatchHandle",
     "FastNormsAndGatesPatchHandle",
     "HAS_TRITON",
@@ -91,12 +102,16 @@ __all__ = [
     "LayerVisitResult",
     "LoopPassOutput",
     "ORIENT_TRUNK_BANK",
+    "PASS2_EXIT_CLOCK4_POLARITY",
+    "PASS2_EXIT_REFERENCE_RMS",
+    "RecurrentLoopTopology",
     "SpliceRegime",
     "UnwrappedInklingBackbone",
     "VISIT_41_COMMITMENT_IDX",
     "VisitCallContext",
     "VisitStepTrace",
     "_BoundedSlidingLayer",
+    "apply_1pass_clock4_exit_polarity",
     "can_use_triton_fast_kernels",
     "can_use_triton_gather_dequant",
     "clamp_blas_threads_to_one",
@@ -108,7 +123,9 @@ __all__ = [
     "patch_inkling_experts_sync_free",
     "patch_inkling_fast_norms_and_gates",
     "prepare_sync_free_inkling_cache",
+    "reconcile_inkling_cache_for_loop_passes",
     "run_48_visit_pass",
+    "sync_unvisited_loop_pass_caches",
     "triton_dual_rms_norm_cat",
     "triton_gather_dequant_mxfp8",
     "triton_gather_dequant_nvfp4",

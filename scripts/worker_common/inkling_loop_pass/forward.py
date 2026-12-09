@@ -7,10 +7,71 @@ from . import (
     LayerVisitResult,
     LoopPassOutput,
     RecurrentLoopTopology,
+    Sequence,
+    SimpleNamespace,
     VisitCallContext,
     VisitStepTrace,
+    dataclasses,
+    math,
+    os,
     torch,
 )
+
+CLOCK4_COORDS: tuple[int, int, int, int] = (2027, 2230, 378, 924)
+PASS2_EXIT_CLOCK4_POLARITY: tuple[float, float, float, float] = (-77.8, 41.9, -43.7, -28.0)
+PASS2_EXIT_REFERENCE_RMS: float = 5.84
+_PASS2_EXIT_NONCLOCK_RMS_2304: float = math.sqrt(
+    (2304.0 * (PASS2_EXIT_REFERENCE_RMS**2) - sum(v * v for v in PASS2_EXIT_CLOCK4_POLARITY)) / 2300.0
+)
+
+
+def apply_1pass_clock4_exit_polarity(
+    vec: torch.Tensor,
+    *,
+    clock_coords: Sequence[int] | None = None,
+    exit_polarity: Sequence[float] | None = None,
+    reference_rms: float | None = None,
+) -> torch.Tensor:
+    """Flip `CLOCK4 = (2027, 2230, 378, 924)` to Pass-2 exit polarity `(-77.8, +41.9, -43.7, -28.0)`
+    scaled 1-homogeneously to non-clock RMS (`reference_rms = 5.84`, releasing the `0.847x` `RMSNorm`
+    ballast, `put_put` idempotent; safe no-op when `d_model <= max(clock_coords)`)."""
+    coords = tuple(int(c) for c in (_pkg.CLOCK4_COORDS if clock_coords is None else clock_coords))
+    polarities = tuple(
+        float(p) for p in (_pkg.PASS2_EXIT_CLOCK4_POLARITY if exit_polarity is None else exit_polarity)
+    )
+    ref_rms = float(_pkg.PASS2_EXIT_REFERENCE_RMS if reference_rms is None else reference_rms)
+    if not coords or len(coords) != len(polarities):
+        raise ValueError("clock_coords and exit_polarity must be non-empty sequences of equal length")
+
+    d_model = int(vec.shape[-1])
+    if any(c < 0 or c >= d_model for c in coords):
+        return vec
+
+    orig_dtype = vec.dtype
+    out = vec.float().clone()
+    c_idx = torch.tensor(coords, dtype=torch.long, device=out.device)
+    p_vec = torch.tensor(polarities, dtype=torch.float32, device=out.device)
+
+    full_rms = out.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
+    n_nonclock = d_model - len(coords)
+    if n_nonclock > 0:
+        nonclock_mask = torch.ones((d_model,), dtype=torch.bool, device=out.device)
+        nonclock_mask[c_idx] = False
+        nc_rms = out[..., nonclock_mask].pow(2).mean(dim=-1, keepdim=True).sqrt()
+        p_sq_sum = float(p_vec.pow(2).sum().item())
+        if d_model == 2304 and abs(ref_rms - PASS2_EXIT_REFERENCE_RMS) < 1e-6 and coords == CLOCK4_COORDS:
+            ref_nc_rms = _PASS2_EXIT_NONCLOCK_RMS_2304
+        elif d_model * (ref_rms**2) > p_sq_sum * 1.05:
+            ref_nc_rms = math.sqrt((d_model * (ref_rms**2) - p_sq_sum) / n_nonclock)
+        else:
+            ref_nc_rms = _PASS2_EXIT_NONCLOCK_RMS_2304
+        scale = torch.where(nc_rms > 1e-6, nc_rms / ref_nc_rms, full_rms / max(ref_rms, 1e-6))
+    else:
+        scale = full_rms / max(ref_rms, 1e-6)
+
+    scaled_clock = scale * p_vec.reshape(*([1] * (out.ndim - 1)), len(coords))
+    out.index_copy_(-1, c_idx, scaled_clock)
+    return out.to(dtype=orig_dtype)
 
 
 def run_48_visit_pass(
@@ -37,6 +98,8 @@ def run_48_visit_pass(
     build_hf_masks: bool | None = None,
     topology: RecurrentLoopTopology | None = None,
     prefill_chunk_size: int = 2048,
+    apply_1pass_clock_exit_latch: bool = False,
+    sync_unvisited_passes: bool = False,
 ) -> LoopPassOutput:
     """Execute one canonical `48`-visit `Inkling2Loop` forward pass (`< 1e-6` `fp32` parity with HF `forward`)."""
     if (input_ids is None) == (inputs_embeds is None):
@@ -45,7 +108,17 @@ def run_48_visit_pass(
     backbone = _pkg.unwrap_inkling_text_backbone(model_or_backbone)
     text_model = backbone.text_model
     text_config = backbone.text_config
-    topo = topology if topology is not None else _pkg.RecurrentLoopTopology.from_text_config(text_config)
+    if topology is not None:
+        topo = topology
+    else:
+        topo = _pkg.RecurrentLoopTopology.from_text_config(text_config)
+        env_passes = os.environ.get("PORTIA_INKLING_LOOP_PASSES", "").strip()
+        if env_passes:
+            if not env_passes.isascii() or not env_passes.isdigit() or int(env_passes) not in (1, 3, 6):
+                raise ValueError(
+                    f"PORTIA_INKLING_LOOP_PASSES must be '1', '3', or '6', got {env_passes!r}"
+                )
+            topo = dataclasses.replace(topo, loop_passes=int(env_passes))
 
     if inputs_embeds is None:
         assert input_ids is not None
@@ -60,8 +133,10 @@ def run_48_visit_pass(
 
     if use_cache and cache is None:
         cache = _pkg.prepare_sync_free_inkling_cache(text_config, device=dev)
-    elif cache is not None and hasattr(cache, "layers"):
-        _pkg.upgrade_inkling_cache_inplace(cache, text_config, device=dev)
+    if cache is not None and hasattr(cache, "layers"):
+        _pkg.reconcile_inkling_cache_for_loop_passes(
+            cache, text_config, topo.loop_passes, device=dev
+        )
 
     past_base = (
         int(cache.get_seq_length())
@@ -116,6 +191,8 @@ def run_48_visit_pass(
                 build_hf_masks=build_hf_masks,
                 topology=topo,
                 prefill_chunk_size=0,
+                apply_1pass_clock_exit_latch=apply_1pass_clock_exit_latch,
+                sync_unvisited_passes=sync_unvisited_passes,
             )
             if need_chunk_lhs:
                 lhs_chunks.append(c_out.last_hidden_state)
@@ -223,6 +300,14 @@ def run_48_visit_pass(
         or visit_observer is not None
         or capture_router_in_observer
     )
+    loop_start_idx = topo.prelude_layers
+    loop_end_idx = topo.prelude_layers + topo.loop_layers
+    pass0_exit_visit = loop_end_idx - 1
+    pre_loop_towers = sum(
+        1
+        for l_i in range(min(loop_start_idx + 1, len(text_model.layers)))
+        if getattr(text_model.layers[l_i], "is_block_boundary", False)
+    )
 
     def _step_visit(
         visit_idx: int,
@@ -320,6 +405,11 @@ def run_48_visit_pass(
             resid_post = visit41_resid_post_hook(resid_post, visit_idx)
         if visit_resid_intervention is not None:
             resid_post = visit_resid_intervention(visit_idx, layer_idx, pass_idx, resid_post)
+        if apply_1pass_clock_exit_latch and topo.loop_passes == 1 and visit_idx == pass0_exit_visit:
+            resid_post = _pkg.apply_1pass_clock4_exit_polarity(resid_post)
+            if int(b_next.shape[-2]) > pre_loop_towers:
+                b_latched = _pkg.apply_1pass_clock4_exit_polarity(b_next[..., pre_loop_towers:, :])
+                b_next = torch.cat([b_next[..., :pre_loop_towers, :], b_latched], dim=-2)
 
         if visit_observer is not None:
             trace = _pkg.VisitStepTrace(
@@ -348,12 +438,29 @@ def run_48_visit_pass(
 
         return resid_post, b_next
 
+    if (
+        int(getattr(text_config, "loop_num_passes", topo.loop_passes)) == topo.loop_passes
+        and int(getattr(text_config, "loop_layer_index_start", loop_start_idx)) == loop_start_idx
+        and int(getattr(text_config, "loop_layer_index_end", loop_end_idx)) == loop_end_idx
+        and int(getattr(text_config, "num_hidden_layers", topo.total_physical_layers)) == topo.total_physical_layers
+    ):
+        walk_cfg: Any = text_config
+    else:
+        walk_cfg = SimpleNamespace(
+            loop_layer_index_start=loop_start_idx,
+            loop_layer_index_end=loop_end_idx,
+            num_hidden_layers=topo.total_physical_layers,
+            loop_num_passes=topo.loop_passes,
+        )
+
     hidden_states, block_states = _pkg.walk_48_visit_recurrence(
         text_model,
-        text_config,
+        walk_cfg,
         inputs_embeds,
         _step_visit,
     )
+    if use_cache and cache is not None and topo.loop_passes == 1 and sync_unvisited_passes:
+        _pkg.sync_unvisited_loop_pass_caches(cache, text_config)
 
     if (
         slice_final_to_keep

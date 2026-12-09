@@ -1319,6 +1319,248 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
         self.assertIn("TRITON_FAST_NORMS_GATES_CONV_OK", proc.stdout)
 
+    def test_silent_gearbox_1_3_6_kv_coupler_and_1pass_clock4_exit_latch(self) -> None:
+        """[Brick 2A]: Verify `3 -> 6 -> 3` Period-3 phase-matched `DynamicCache` upshift/downshift
+        (`48 -> 84 -> 48` layers with `0` retrograde amnesia across Global, `_BoundedSlidingLayer`, and
+        `4`-tap `ShortConv` states), `1`-pass reflex forward with `sync_unvisited_passes=True` preserving
+        multi-pass history while splicing newly-appended columns, and `CLOCK4` Pass-2 exit-polarity latch."""
+        from inkling_worker.kv_snapshots import TurnBoundarySnapshotStore
+        from worker_common.banks import RecurrentLoopTopology
+        from worker_common.inkling_loop_pass import (
+            CLOCK4_COORDS,
+            PASS2_EXIT_CLOCK4_POLARITY,
+            PASS2_EXIT_REFERENCE_RMS,
+            _BoundedSlidingLayer,
+            apply_1pass_clock4_exit_polarity,
+            prepare_sync_free_inkling_cache,
+            reconcile_inkling_cache_for_loop_passes,
+        )
+        from worker_common.inkling_loop_pass import checkpoint as ckpt_mod
+
+        # 1. `apply_1pass_clock4_exit_polarity`: 2304-D polarity, ballast release, 1-homogeneity, put_put, & d_model <= 2230 no-op:
+        g = torch.Generator(device="cpu").manual_seed(20261209)
+        for small_d in (32, 64, 2230):
+            v_small = torch.randn((2, 3, small_d), generator=g, dtype=torch.float32)
+            self.assertIs(apply_1pass_clock4_exit_polarity(v_small), v_small)
+            self.assertIs(ckpt_mod.apply_1pass_clock4_exit_polarity(v_small), v_small)
+
+        v_2304 = torch.randn((1, 2, 2304), generator=g, dtype=torch.float32)
+        nonclock_mask = torch.ones((2304,), dtype=torch.bool)
+        for c_idx in CLOCK4_COORDS:
+            nonclock_mask[c_idx] = False
+        target_nc_rms = (
+            (2304.0 * (PASS2_EXIT_REFERENCE_RMS**2) - sum(p * p for p in PASS2_EXIT_CLOCK4_POLARITY)) / 2300.0
+        ) ** 0.5
+        nc_cur = v_2304[..., nonclock_mask].pow(2).mean(dim=-1, keepdim=True).sqrt()
+        v_2304[..., nonclock_mask] = v_2304[..., nonclock_mask] * (target_nc_rms / nc_cur)
+        v_2304[..., 2027] = 178.0
+        v_2304[..., 2230] = -110.0
+        v_2304[..., 378] = 90.0
+        v_2304[..., 924] = 45.0
+
+        rms_before = v_2304.pow(2).mean(dim=-1).sqrt()
+        v_latched = apply_1pass_clock4_exit_polarity(v_2304)
+        rms_after = v_latched.pow(2).mean(dim=-1).sqrt()
+        self.assertTrue(torch.all(rms_after < rms_before))
+        self.assertTrue(torch.allclose(rms_after, torch.full_like(rms_after, PASS2_EXIT_REFERENCE_RMS), atol=1e-3))
+        for c_idx, exp_val in zip(CLOCK4_COORDS, PASS2_EXIT_CLOCK4_POLARITY):
+            self.assertTrue(
+                torch.allclose(v_latched[..., c_idx], torch.full_like(v_latched[..., c_idx], exp_val), atol=1e-3)
+            )
+        # Idempotence (`put_put`), 1-homogeneity, and BF16 dtype preservation:
+        self.assertTrue(torch.allclose(apply_1pass_clock4_exit_polarity(v_latched), v_latched, atol=1e-5))
+        self.assertTrue(
+            torch.allclose(apply_1pass_clock4_exit_polarity(2.75 * v_2304), 2.75 * v_latched, atol=1e-4)
+        )
+        self.assertEqual(apply_1pass_clock4_exit_polarity(v_2304.to(torch.bfloat16)).dtype, torch.bfloat16)
+
+        # 2. `3 -> 6` mid-episode `DynamicCache` upshift (`48 -> 84`), `6`-pass forward, and `6 -> 3` downshift (`84 -> 48`):
+        model, _, _ = build_miniature_inkling_components(seed=77, vocab_full=False, build_ll_tok=False)
+        tm = unwrap_inkling_text_model(model)
+        cfg = tm.config  # 24 layers (6 prelude, 12 loop x 3 passes, 6 coda), sliding_window=8
+        topo_1 = RecurrentLoopTopology(6, 12, 1, 6)
+        topo_3 = RecurrentLoopTopology(6, 12, 3, 6)
+        topo_6 = RecurrentLoopTopology(6, 12, 6, 6)
+
+        cache = prepare_sync_free_inkling_cache(cfg, device="cpu")
+        self.assertEqual(len(cache.layers), 48)
+        prefix_14 = torch.randint(10, 120, (1, 14), generator=g, dtype=torch.long)  # 14 > sliding_window (8)
+        with torch.no_grad():
+            out_3p = run_48_visit_pass(model, prefix_14, cache=cache, use_cache=True, topology=topo_3)
+        self.assertIsNotNone(out_3p.logits)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [14] * 48)
+        # Confirm Pass 0 (`6..17`), Pass 1 (`24..35`), and Pass 2 (`36..47`) hold distinct multi-pass KV:
+        self.assertFalse(torch.equal(cache.layers[11].keys, cache.layers[29].keys))
+        self.assertFalse(torch.equal(cache.layers[29].keys, cache.layers[41].keys))
+
+        reconcile_inkling_cache_for_loop_passes(cache, cfg, 6, device="cpu")
+        self.assertEqual(len(cache.layers), 84)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [14] * 84)
+        # Verify Period-3 phase-matched donors (`Pass 3 <- 0`, `Pass 4 <- 1`, `Pass 5 <- 2`) & zero shared storage:
+        for new_p, donor_base in ((3, 6), (4, 24), (5, 36)):
+            new_base = 24 + (new_p - 1) * 12
+            for offset in range(12):
+                donor_lyr = cache.layers[donor_base + offset]
+                cloned_lyr = cache.layers[new_base + offset]
+                self.assertFalse(cloned_lyr.record_past)
+                if getattr(donor_lyr, "is_sliding", False):
+                    self.assertIsInstance(cloned_lyr, _BoundedSlidingLayer)
+                    self.assertEqual(cloned_lyr.cumulative_length, 14)
+                self.assertTrue(torch.equal(cloned_lyr.keys, donor_lyr.keys))
+                self.assertTrue(torch.equal(cloned_lyr.values, donor_lyr.values))
+                self.assertNotEqual(cloned_lyr.keys.data_ptr(), donor_lyr.keys.data_ptr())
+                self.assertNotEqual(cloned_lyr.values.data_ptr(), donor_lyr.values.data_ptr())
+                for s_idx in range(4):
+                    self.assertTrue(torch.equal(cloned_lyr.conv_states[s_idx], donor_lyr.conv_states[s_idx]))
+                    self.assertNotEqual(
+                        cloned_lyr.conv_states[s_idx].data_ptr(), donor_lyr.conv_states[s_idx].data_ptr()
+                    )
+
+        # Run a `6`-pass (`84`-visit) step via `PORTIA_INKLING_LOOP_PASSES=6` env override:
+        visits_6p: list[int] = []
+        cache_slots_6p: list[int] = []
+        step_2tok = torch.tensor([[51, 62]], dtype=torch.long)
+        with mock.patch.dict(os.environ, {"PORTIA_INKLING_LOOP_PASSES": "6"}), torch.no_grad():
+            out_6p = run_48_visit_pass(
+                model,
+                step_2tok,
+                cache=cache,
+                use_cache=True,
+                visit_observer=lambda v_i, _h, tr: (visits_6p.append(v_i), cache_slots_6p.append(tr.cache_layer_idx)),
+            )
+        assert out_6p.logits is not None
+        self.assertTrue(torch.isfinite(out_6p.logits).all())
+        self.assertEqual(visits_6p, list(range(84)))
+        self.assertEqual(set(cache_slots_6p), set(range(84)))
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [16] * 84)
+
+        # Downshift `6 -> 3` back to `48`-layer cruise and verify `TurnBoundarySnapshotStore` compatibility:
+        with torch.no_grad():
+            out_down = run_48_visit_pass(
+                model, torch.tensor([[73]], dtype=torch.long), cache=cache, use_cache=True, topology=topo_3
+            )
+        assert out_down.logits is not None
+        self.assertEqual(len(cache.layers), 48)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [17] * 48)
+        snap_store = TurnBoundarySnapshotStore(topology=topo_3)
+        snap = snap_store.save_snapshot("after_6_to_3", cache, omit_kv=False)
+        self.assertEqual(snap.seq_len, 17)
+
+        # 3. `1`-pass reflex forward on warm `48`-layer cache: `sync_unvisited_passes` + `CLOCK4` exit latch:
+        # First verify unsynced control leaves `layers[24..47]` at `17` while `layers[0..23]` advance to `18`:
+        cache_unsynced = copy.deepcopy(cache)
+        with torch.no_grad():
+            _ = run_48_visit_pass(
+                model,
+                torch.tensor([[81]], dtype=torch.long),
+                cache=cache_unsynced,
+                use_cache=True,
+                topology=topo_1,
+                sync_unvisited_passes=False,
+            )
+        self.assertEqual(len(cache_unsynced.layers), 48)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache_unsynced.layers[:24]], [18] * 24)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache_unsynced.layers[24:]], [17] * 24)
+
+        # Snapshot pre-step Pass-1/Pass-2 Global KV (`29=L11@1`, `41=L11@2`, `47=L17@2`), SWA ring (`24=L06@1`), and ShortConv:
+        p1_l11_k_pre = cache.layers[29].keys.detach().clone()
+        p2_l11_k_pre = cache.layers[41].keys.detach().clone()
+        p2_l17_k_pre = cache.layers[47].keys.detach().clone()
+        p1_swa_k_pre = cache.layers[24].keys.detach().clone()
+        p1_conv3_pre = cache.layers[24].conv_states[3].detach().clone()
+
+        # Patch `CLOCK4_COORDS` to `(0, 1, 2, 3)` on the `64`-D miniature model to verify live `L17 -> L18` Coda latch:
+        unlatched_traces: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        latched_traces: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        cache_unlatched = copy.deepcopy(cache)
+
+        with mock.patch.object(loop_pass_mod, "CLOCK4_COORDS", (0, 1, 2, 3)), torch.no_grad():
+            out_1p_unlatched = run_48_visit_pass(
+                model,
+                torch.tensor([[84]], dtype=torch.long),
+                cache=cache_unlatched,
+                use_cache=True,
+                topology=topo_1,
+                apply_1pass_clock_exit_latch=False,
+                sync_unvisited_passes=True,
+                visit_observer=lambda v_i, h, tr: (
+                    unlatched_traces.__setitem__(
+                        v_i, (h.detach().clone(), tr.block_states_before.detach().clone(), tr.block_states_after.detach().clone())
+                    )
+                    if v_i in (17, 18)
+                    else None
+                ),
+            )
+            visits_1p: list[int] = []
+            out_1p_latched = run_48_visit_pass(
+                model,
+                torch.tensor([[84]], dtype=torch.long),
+                cache=cache,
+                use_cache=True,
+                topology=topo_1,
+                apply_1pass_clock_exit_latch=True,
+                sync_unvisited_passes=True,
+                visit_observer=lambda v_i, h, tr: (
+                    visits_1p.append(v_i),
+                    latched_traces.__setitem__(
+                        v_i, (h.detach().clone(), tr.block_states_before.detach().clone(), tr.block_states_after.detach().clone())
+                    )
+                    if v_i in (17, 18)
+                    else None,
+                ),
+            )
+
+        assert out_1p_unlatched.logits is not None and out_1p_latched.logits is not None
+        self.assertEqual(visits_1p, list(range(24)))
+        self.assertEqual(len(cache.layers), 48)
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [18] * 48)
+        self.assertFalse(torch.allclose(out_1p_latched.logits, out_1p_unlatched.logits))
+
+        # Verify historical Pass-1/Pass-2 KV preserved on `[0:17]` and trailing `[17:18]` spliced from Pass 0:
+        self.assertTrue(torch.equal(cache.layers[29].keys[:, :, :17, :], p1_l11_k_pre))
+        self.assertTrue(torch.equal(cache.layers[41].keys[:, :, :17, :], p2_l11_k_pre))
+        self.assertTrue(torch.equal(cache.layers[47].keys[:, :, :17, :], p2_l17_k_pre))
+        self.assertTrue(torch.equal(cache.layers[29].keys[:, :, 17:18, :], cache.layers[11].keys[:, :, 17:18, :]))
+        self.assertTrue(torch.equal(cache.layers[41].keys[:, :, 17:18, :], cache.layers[11].keys[:, :, 17:18, :]))
+        self.assertTrue(torch.equal(cache.layers[47].keys[:, :, 17:18, :], cache.layers[17].keys[:, :, 17:18, :]))
+        self.assertTrue(torch.equal(cache.layers[24].keys[:, :, :-1, :], p1_swa_k_pre[:, :, 1:, :]))
+        self.assertTrue(torch.equal(cache.layers[24].keys[:, :, -1:, :], cache.layers[6].keys[:, :, -1:, :]))
+        self.assertTrue(torch.equal(cache.layers[24].conv_states[3][..., :-1], p1_conv3_pre[..., 1:]))
+        self.assertTrue(torch.equal(cache.layers[24].conv_states[3][..., -1:], cache.layers[6].conv_states[3][..., -1:]))
+
+        # Verify `L17` (`visit 17`) exit hidden state AND `Tower 2` (`v11`) + `Tower 3` (`v17`) entering Coda `L18` (`visit 18`)
+        # carry Pass-2 exit `CLOCK4` signs `(-, +, -, -)`, while Prelude Towers `0` (`v_emb`) and `1` (`v05`) are unperturbed:
+        h17_latched, _, b17_after = latched_traces[17]
+        _, b18_before, b18_after = latched_traces[18]
+        _, b18_before_unlatched, _ = unlatched_traces[18]
+        self.assertTrue(torch.equal(b18_before[..., :2, :], b18_before_unlatched[..., :2, :]))
+        for vec_checked in (h17_latched, b17_after[..., 2, :], b18_after[..., 2, :], b18_after[..., 3, :]):
+            self.assertLess(float(vec_checked[0, 0, 0].item()), 0.0)
+            self.assertGreater(float(vec_checked[0, 0, 1].item()), 0.0)
+            self.assertLess(float(vec_checked[0, 0, 2].item()), 0.0)
+            self.assertLess(float(vec_checked[0, 0, 3].item()), 0.0)
+
+        # Resume `3`-pass cruise after `1`-pass step (plus chunked `1`-pass prefill propagation check):
+        with torch.no_grad():
+            out_resume_3p = run_48_visit_pass(
+                model, torch.tensor([[91, 92]], dtype=torch.long), cache=cache, use_cache=True, topology=topo_3
+            )
+            chunk_cache = prepare_sync_free_inkling_cache(cfg, device="cpu")
+            out_chunk_1p = run_48_visit_pass(
+                model,
+                torch.randint(10, 100, (1, 9), generator=g, dtype=torch.long),
+                cache=chunk_cache,
+                use_cache=True,
+                topology=topo_1,
+                prefill_chunk_size=4,
+                apply_1pass_clock_exit_latch=True,
+                sync_unvisited_passes=True,
+            )
+        assert out_resume_3p.logits is not None and out_chunk_1p.logits is not None
+        self.assertTrue(torch.isfinite(out_resume_3p.logits).all())
+        self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [20] * 48)
+        self.assertEqual([lyr.get_seq_length() for lyr in chunk_cache.layers], [9] * 48)
+
 
 if __name__ == "__main__":
     unittest.main()
