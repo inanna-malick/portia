@@ -68,11 +68,37 @@ class _ManifestLoader:
 
         passthrough = verified_release is not None and not verified_release.steered
         brakes = raw.get("inkling_brakes")
+        if brakes is not None and not isinstance(brakes, dict):
+            raise ValueError("inkling_brakes must be a JSON object")
+        canon_phase_brakes: dict[str, dict[str, Any]] = {}
+        if isinstance(brakes, dict) and brakes.get("phase_brakes") is not None:
+            raw_phase_brakes = brakes["phase_brakes"]
+            if not isinstance(raw_phase_brakes, dict):
+                raise ValueError("inkling_brakes.phase_brakes must be a bank map")
+            for raw_pb_name, pb_spec in raw_phase_brakes.items():
+                canon_pb = _pkg.canonical_manifest_bank(raw_pb_name)
+                if canon_pb == "Base":
+                    raise ValueError("phase_brakes bank 'Base' is forbidden; use top-level inkling_brakes")
+                if canon_pb in canon_phase_brakes:
+                    raise ValueError(f"Duplicate canonical phase_brakes bank {canon_pb!r}")
+                if not isinstance(pb_spec, dict) or "phase_brakes" in pb_spec:
+                    raise ValueError(f"Invalid phase_brakes entry for {canon_pb!r}")
+                if not bool(
+                    pb_spec.get("alcoves")
+                    or pb_spec.get("antitilt") is not None
+                    or pb_spec.get("antitilts")
+                    or pb_spec.get("router_nudges")
+                    or pb_spec.get("router_repoints")
+                ):
+                    raise ValueError(f"Empty phase_brakes entry for {canon_pb!r}")
+                canon_phase_brakes[canon_pb] = pb_spec
         has_brakes = isinstance(brakes, dict) and bool(
             brakes.get("alcoves")
             or brakes.get("antitilt") is not None
             or brakes.get("antitilts")
             or brakes.get("router_nudges")
+            or brakes.get("router_repoints")
+            or brakes.get("phase_brakes")
         )
         is_vocab_only = bool(raw_vpatches or has_brakes) and not bank_map and not permanent
         capacity = raw.get("widened_slots", 0 if is_vocab_only else None)
@@ -257,7 +283,14 @@ class _ManifestLoader:
                         )
                         out.mount_sidecar(bank_name, sidecar)
 
-        out._brakes = brakes if has_brakes else None
+        out._brakes = (
+            ({**brakes, "phase_brakes": canon_phase_brakes} if canon_phase_brakes else brakes)
+            if has_brakes and isinstance(brakes, dict)
+            else None
+        )
+        out._phase_brake_specs = canon_phase_brakes
+        if any(k.startswith("ExoRole:") for k in canon_phase_brakes):
+            out._has_role_banks = True
         if not entry_count and not out._vocab_patches and not has_brakes and not passthrough:
             raise ValueError("Empty executable sidecar cartridge")
         for (b_name, v_step), s_set in occupied.items():

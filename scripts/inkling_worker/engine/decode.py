@@ -233,7 +233,7 @@ class _TurnDecode:
                         return resid_post
 
                     out = _pkg.run_48_visit_pass(
-                        eff_sb.effective_model(self.model),
+                        eff_sb.effective_model(self.model, bank=resolved_bank),
                         input_ids,
                         cache=slot.cache,
                         use_cache=True,
@@ -359,7 +359,7 @@ class _TurnDecode:
                     return v_res
 
                 pass_out = _pkg.run_48_visit_pass(
-                    eff_sb.effective_model(self.model),
+                    eff_sb.effective_model(self.model, bank=resolved_bank),
                     input_ids,
                     position_ids=pos_ids,
                     cache=slot.cache,

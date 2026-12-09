@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from .. import sidecar_banks as _pkg
 from .manifest import _ManifestLoader
-from .brakes import bind_brakes
+from .brakes import bind_brakes, has_direct_brakes
 
 
 _CANONICAL_EXO_ROLES: frozenset[str] = frozenset(
@@ -34,6 +34,8 @@ class VisitStepSidecarBank(_ManifestLoader):
         self.verified_release = None
         self._brakes = None
         self._braked_backbone = None
+        self._phase_brake_specs: dict[str, dict[str, Any]] = {}
+        self._phase_braked_backbones: dict[str, Any] = {}
         self.topology = topology
         self.gate_cap = float(gate_cap)
         self.up_cap = float(up_cap)
@@ -48,11 +50,13 @@ class VisitStepSidecarBank(_ManifestLoader):
         self._bound_embed_mod: nn.Module | None = None
         self._bound_lm_head: nn.Module | None = None
         self._layer_mlp_mods: dict[int, nn.Module] = {}
+        self._phase_layer_mlp_mods: dict[str, dict[int, nn.Module]] = {}
         self._layer_sconv_gains: dict[int, torch.Tensor] = {}
 
     @property
     def available_banks(self) -> list[str]:
-        return sorted(k for k in self._by_bank if k != "Base")
+        keys = set(self._by_bank) | set(self._phase_brake_specs) | set(self._phase_braked_backbones)
+        return sorted(k for k in keys if k != "Base")
 
     @property
     def vocab_patches(self) -> tuple[_pkg.VocabChannelPatch, ...]:
@@ -78,18 +82,22 @@ class VisitStepSidecarBank(_ManifestLoader):
     def is_mounted(self) -> bool:
         return bool(self._brakes or self.verified_release or self._by_bank or self._permanent_static or self._vocab_patches)
 
-    def effective_model(self, stock):
-        return stock if self._braked_backbone is None else self._braked_backbone
+    def effective_model(self, stock: Any, bank: Any = None) -> Any:
+        base_eff = stock if self._braked_backbone is None else self._braked_backbone
+        if bank is None:
+            return base_eff
+        return self._phase_braked_backbones.get(self.resolve_bank_key(bank), base_eff)
 
     def resolve_bank_key(self, bank: Any) -> str:
         if bank is None:
             return "Base"
         key = _pkg.canonical_manifest_bank(bank)
         if self.verified_release is not None:
-            return self.verified_release.resolve(key, self._by_bank)
+            avail = set(self._by_bank) | set(self._phase_braked_backbones) | set(self._phase_brake_specs)
+            return self.verified_release.resolve(key, avail)
         if key == "Base" or not self.is_mounted:
             return "Base"
-        if key in self._by_bank:
+        if key in self._by_bank or key in self._phase_braked_backbones or key in self._phase_brake_specs:
             return key
         if key.startswith("ExoRole:"):
             if key not in _CANONICAL_EXO_ROLES:
@@ -106,11 +114,18 @@ class VisitStepSidecarBank(_ManifestLoader):
         return resolved != "Base" and bool(self._by_bank.get(resolved))
 
     def banks_have_identical_weights(self, bank_a: Any, bank_b: Any) -> bool:
-        """Return `True` when `bank_a` and `bank_b` resolve to identical per-visit sidecar weights (or both empty)."""
+        """Return `True` when `bank_a` and `bank_b` resolve to identical per-visit sidecar & phase-brake weights."""
         ra = self.resolve_bank_key(bank_a)
         rb = self.resolve_bank_key(bank_b)
         if ra == rb:
             return True
+        if self._phase_braked_backbones:
+            bb_a = self._phase_braked_backbones.get(ra, self._braked_backbone)
+            bb_b = self._phase_braked_backbones.get(rb, self._braked_backbone)
+            if bb_a is not bb_b:
+                return False
+        elif self._phase_brake_specs.get(ra) != self._phase_brake_specs.get(rb):
+            return False
         map_a = {} if ra == "Base" else self._by_bank.get(ra, {})
         map_b = {} if rb == "Base" else self._by_bank.get(rb, {})
         if not map_a and not map_b:
@@ -178,8 +193,28 @@ class VisitStepSidecarBank(_ManifestLoader):
         if lm_inner is not None:
             tm = lm_inner
         if self._brakes is not None:
-            self._braked_backbone = bind_brakes(model, self._brakes)
-            tm = self._braked_backbone.text_model
+            if has_direct_brakes(self._brakes):
+                self._braked_backbone = bind_brakes(model, self._brakes, stock_model=model)
+                tm = self._braked_backbone.text_model
+            raw_phase = self._brakes.get("phase_brakes")
+            if raw_phase is not None:
+                if not isinstance(raw_phase, dict):
+                    raise ValueError("inkling_brakes.phase_brakes must be a bank map")
+                base_for_phase = self._braked_backbone if self._braked_backbone is not None else model
+                for raw_bname, phase_spec in raw_phase.items():
+                    canon_b = _pkg.canonical_manifest_bank(raw_bname)
+                    if canon_b == "Base":
+                        raise ValueError("phase_brakes bank 'Base' is forbidden; use top-level inkling_brakes")
+                    if canon_b in self._phase_braked_backbones:
+                        raise ValueError(f"Duplicate canonical phase_brakes bank {canon_b!r}")
+                    if not isinstance(phase_spec, dict) or "phase_brakes" in phase_spec or not has_direct_brakes(phase_spec):
+                        raise ValueError(f"Invalid or empty phase_brakes spec for {canon_b!r}")
+                    pb_bb = bind_brakes(base_for_phase, phase_spec, stock_model=model)
+                    self._phase_braked_backbones[canon_b] = pb_bb
+                    self._phase_layer_mlp_mods[canon_b] = {
+                        li: m for li, lyr_p in enumerate(getattr(pb_bb.text_model, "layers", ()))
+                        if isinstance((m := getattr(lyr_p, "mlp", None)), _pkg.nn.Module)
+                    }
         self._bound_embed_mod = getattr(tm, "embed_tokens", None) or getattr(tm, "embed", None)
         self._bound_lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
 
@@ -248,6 +283,7 @@ class VisitStepSidecarBank(_ManifestLoader):
     def unbind_model(self) -> None:
         """Detach cached module pointers (`embed.weight` and `lm_head.weight` were never mutated)."""
         self._braked_backbone = None
+        self._phase_braked_backbones.clear()
         self._embed_lut = None
         self._embed_patch_matrix = None
         self._unembed_patch_ids = None
@@ -255,6 +291,7 @@ class VisitStepSidecarBank(_ManifestLoader):
         self._bound_embed_mod = None
         self._bound_lm_head = None
         self._layer_mlp_mods.clear()
+        self._phase_layer_mlp_mods.clear()
         self._layer_sconv_gains.clear()
 
     def build_layer_moe_wrapper(
@@ -494,7 +531,7 @@ class VisitStepSidecarBank(_ManifestLoader):
         if perm is None and dyn is None:
             return post_conv_hidden
         coord = _pkg.visit_step_to_coord(visit_step, self.topology)
-        mlp_mod = self._layer_mlp_mods.get(coord.layer)
+        mlp_mod = self._phase_layer_mlp_mods.get(resolved, self._layer_mlp_mods).get(coord.layer)
         sconv_gain = self._layer_sconv_gains.get(coord.layer)
         out = post_conv_hidden
         if perm is not None:

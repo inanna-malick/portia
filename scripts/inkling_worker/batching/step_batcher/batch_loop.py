@@ -320,7 +320,7 @@ class _BatchLoop:
                 sub_post = post_mlp_batch.index_select(0, idx_t)
                 sub_z = z_pre_batch.index_select(0, idx_t)
 
-            if wrapper is not None:
+            if wrapper is not None and b_key not in sb._phase_layer_mlp_mods:
                 swapped = wrapper.swap_bank(b_key)
                 if swapped == _pkg.BASE_BANK or not wrapper.is_pass_active(coord.visit):
                     patched = sub_post
@@ -344,7 +344,7 @@ class _BatchLoop:
         groups: dict[int, list[tuple[int, BatchStepCursor]]] = {}
         for idx, cur in enumerate(cursors):
             sb = cur.sidecar_bank if cur.sidecar_bank is not None else eng._effective_sidecar_bank_for_slot(cur.slot)
-            model = sb.effective_model(eng.model)
+            model = sb.effective_model(eng.model, bank=cur.resolved_bank)
             groups.setdefault(id(model), []).append((idx, cur))
         if len(groups) > 1:
             # Sharing an MoE forward requires the same physical router/attention parameters.

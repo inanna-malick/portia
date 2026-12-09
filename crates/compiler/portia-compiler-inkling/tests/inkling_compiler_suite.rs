@@ -12,44 +12,44 @@
 
 use half::bf16;
 use portia_arch::model_identity::{
-    canonical_family_for_model_type, compute_snapshot_compatibility_key, is_inkling2_model_type,
-    normalize_model_identifier, resolve_model_family, INKLING_2_MINI_MODEL_ID,
+    INKLING_2_MINI_MODEL_ID, canonical_family_for_model_type, compute_snapshot_compatibility_key,
+    is_inkling2_model_type, normalize_model_identifier, resolve_model_family,
 };
 use portia_arch::wire::{
-    WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson,
-    WireVocabChannelPatchJson, DEFAULT_PASS_SCALE,
+    DEFAULT_PASS_SCALE, WireCartridgeManifestJson, WireSiteCartridgeManifestJson,
+    WireSlotEntryJson, WireVocabChannelPatchJson,
 };
 use portia_compiler_inkling::{
-    audit_router_bias_candidate, block_attn_res_forward, block_attn_res_jacobian,
-    block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian,
-    build_inkling_alcove_patch_plan, build_inkling_export_plan,
-    InklingExportGeometry, InklingExportOptions,
-    canonical_exo_isa_tokenizer_rewrite_specs, canonicalize_skeleton_tensor_key,
-    coda_direct_readout_forward, coda_h_final_cotangent, collect_causal_downstream_queries,
-    compile_biorthogonal_layer_alcoves, compile_exo_isa_vocab_patches_multidepth,
-    compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
-    compile_inkling_zener_diode_slot, compile_law7_l23_quartet, compile_static_moe_router_row,
-    compute_causal_site_readout_target, compute_coda_l23_readout_target,
-    discover_top_k_rms_outlier_coords, distill_counterfactual_siblings_at_k_div,
-    evaluate_conformal_diode_repo_cv, extract_inkling_skeleton, first_token_divergence,
-    merge_outlier_coords_with_empirical, probe_h_final_channel_separability,
-    project_embed_to_modula_sphere, project_orthogonal_two_pass, project_unembed_to_unit_sphere,
+    AlcoveRoomObligation, CodaReadoutOptions, CorePassRegime, CounterfactualSiblingPair,
+    D1AnchorRecord, D1BundleCompileOptions, DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL, DiodeTargets,
+    EMPIRICAL_OUTLIER_COORDS, FullStackSiteDisposition, HydratedInklingSkeleton,
+    INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP,
+    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR,
+    INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP, InklingCheckpointConfig, InklingCompilerError,
+    InklingExportGeometry, InklingExportOptions, InklingFullStackExoRecipe,
+    InklingFullStackSiteObligation, InklingReaderQueryBank, IsaDepthBucket,
+    L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA, MIN_STATIC_SCONV_CURSOR_GAIN,
+    MultiDepthVocabMetadata, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12, ShortConvWeights,
+    SkeletonKeyLayout, SkeletonSiteAuditSpec, SkeletonSurgerySpec, SplitConformalThreshold,
+    StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions, audit_router_bias_candidate,
+    block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,
+    block_attn_res_multi_query_jacobian, build_inkling_alcove_patch_plan,
+    build_inkling_export_plan, canonical_exo_isa_tokenizer_rewrite_specs,
+    canonicalize_skeleton_tensor_key, coda_direct_readout_forward, coda_h_final_cotangent,
+    collect_causal_downstream_queries, compile_biorthogonal_layer_alcoves,
+    compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle,
+    compile_inkling_full_stack_exo_manifest, compile_inkling_zener_diode_slot,
+    compile_law7_l23_quartet, compile_static_moe_router_row, compute_causal_site_readout_target,
+    compute_coda_l23_readout_target, discover_top_k_rms_outlier_coords,
+    distill_counterfactual_siblings_at_k_div, evaluate_conformal_diode_repo_cv,
+    extract_inkling_skeleton, first_token_divergence, merge_outlier_coords_with_empirical,
+    probe_h_final_channel_separability, project_embed_to_modula_sphere,
+    project_orthogonal_two_pass, project_unembed_to_unit_sphere,
     shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
     simulate_inkling_topk_router, simulate_surgery_against_skeleton, softcapped_gate_fn,
     softcapped_swiglu, softcapped_up_fn, unweighted_rms_jacobian, unweighted_rms_jvp,
     unweighted_rms_norm, verify_disjoint_repo_groups, verify_exo_isa_in_bounds, weighted_rms_norm,
-    AlcoveRoomObligation, CodaReadoutOptions, CorePassRegime, CounterfactualSiblingPair,
-    D1AnchorRecord, D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition,
-    HydratedInklingSkeleton, InklingCheckpointConfig, InklingCompilerError,
-    InklingFullStackExoRecipe, InklingFullStackSiteObligation, InklingReaderQueryBank,
-    IsaDepthBucket, MultiDepthVocabMetadata, ShortConvWeights, SkeletonKeyLayout,
-    SkeletonSiteAuditSpec, SkeletonSurgerySpec, SplitConformalThreshold, StaticRouterOptions,
-    VerifiedQuietAlcove, VocabIsaCompileOptions, DEFAULT_CONFORMAL_ALPHA,
-    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL, EMPIRICAL_OUTLIER_COORDS,
-    INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP,
-    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR,
-    INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP, L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA,
-    MIN_STATIC_SCONV_CURSOR_GAIN, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
 };
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
@@ -60,13 +60,13 @@ use portia_core::{
     CartridgeBank, ComputeDtype, ExoRoleStance, ExpertIndex, LayerIndex, LoopSiteCoord,
     RecurrentLoopTopology, VisitIndex, WireBankKey,
 };
-use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_numerics::{StateMatrix, dot_f64, l2_norm, normalize_unit_vec};
 use proptest::prelude::*;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
 use safetensors_surgeon::{
-    apply_checkpoint_patch, dequantize_mxfp8_1x32, encode_f8_e4m3fn, quantize_mxfp8_1x32,
-    verify_modula_vocab_patch_norms, VocabRowPatchSpec,
+    VocabRowPatchSpec, apply_checkpoint_patch, dequantize_mxfp8_1x32, encode_f8_e4m3fn,
+    quantize_mxfp8_1x32, verify_modula_vocab_patch_norms,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -87,8 +87,10 @@ impl DetRng {
     }
 
     fn randn(&mut self) -> f64 {
-        let u1 = ((self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))).clamp(1e-15, 1.0 - 1e-15);
-        let u2 = ((self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))).clamp(1e-15, 1.0 - 1e-15);
+        let u1 = ((self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64)))
+            .clamp(1e-15, 1.0 - 1e-15);
+        let u2 = ((self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64)))
+            .clamp(1e-15, 1.0 - 1e-15);
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
 
@@ -97,7 +99,13 @@ impl DetRng {
     }
 
     fn randn_mat(&mut self, nrows: usize, ncols: usize, scale: f64) -> StateMatrix {
-        StateMatrix::try_new("randn_mat", nrows, ncols, self.randn_vec(nrows * ncols, scale)).unwrap()
+        StateMatrix::try_new(
+            "randn_mat",
+            nrows,
+            ncols,
+            self.randn_vec(nrows * ncols, scale),
+        )
+        .unwrap()
     }
 
     fn unit_vec(&mut self, len: usize) -> Vec<f64> {
@@ -106,7 +114,9 @@ impl DetRng {
 }
 
 fn f32_bytes(vals: &[f64]) -> Vec<u8> {
-    vals.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect()
+    vals.iter()
+        .flat_map(|&v| (v as f32).to_le_bytes())
+        .collect()
 }
 
 fn bf16_bytes(vals: &[f64]) -> Vec<u8> {
@@ -156,11 +166,21 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
     ] {
         assert_eq!(normalize_model_identifier(raw), INKLING_2_MINI_MODEL_ID);
     }
-    assert!(is_inkling2_model_type("inkling2") && is_inkling2_model_type("inkling2_loop") && !is_inkling2_model_type("qwen3_5"));
-    assert_eq!(canonical_family_for_model_type("inkling2_loop"), Some(INKLING_2_MINI_MODEL_ID));
+    assert!(
+        is_inkling2_model_type("inkling2")
+            && is_inkling2_model_type("inkling2_loop")
+            && !is_inkling2_model_type("qwen3_5")
+    );
     assert_eq!(
-        resolve_model_family("/cache/models--thinkingmachines--Inkling-2-Mini/snapshots/abcdef01", None)
-            .unwrap(),
+        canonical_family_for_model_type("inkling2_loop"),
+        Some(INKLING_2_MINI_MODEL_ID)
+    );
+    assert_eq!(
+        resolve_model_family(
+            "/cache/models--thinkingmachines--Inkling-2-Mini/snapshots/abcdef01",
+            None
+        )
+        .unwrap(),
         Some(portia_core::ModelFamily::Inkling2Mini)
     );
 
@@ -173,20 +193,43 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
     std::fs::write(tmp.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
     write_safetensors_items(
         &tmp.path().join("model.safetensors"),
-        &[("model.llm.embed.weight".into(), Dtype::BF16, vec![2, 2], vec![0x3cu8; 8])],
+        &[(
+            "model.llm.embed.weight".into(),
+            Dtype::BF16,
+            vec![2, 2],
+            vec![0x3cu8; 8],
+        )],
     );
     let ckpt_cfg = InklingCheckpointConfig::from_checkpoint_dir(tmp.path()).unwrap();
-    assert_eq!((ckpt_cfg.hidden_size, ckpt_cfg.moe_intermediate_size), (INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE));
-    let compat_key = compute_snapshot_compatibility_key(tmp.path(), None, ComputeDtype::Bfloat16, None).unwrap();
-    assert_eq!(serde_json::to_value(&compat_key).unwrap()["canonical_model_family"], INKLING_2_MINI_MODEL_ID);
+    assert_eq!(
+        (ckpt_cfg.hidden_size, ckpt_cfg.moe_intermediate_size),
+        (INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE)
+    );
+    let compat_key =
+        compute_snapshot_compatibility_key(tmp.path(), None, ComputeDtype::Bfloat16, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&compat_key).unwrap()["canonical_model_family"],
+        INKLING_2_MINI_MODEL_ID
+    );
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
     let v3_path = repo_root.join("artifacts/portia_v3_unified_cartridge_08b_base.json");
     if v3_path.is_file() {
-        let parsed = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&v3_path).unwrap()).unwrap();
+        let parsed =
+            WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&v3_path).unwrap())
+                .unwrap();
         assert!(parsed.vocab_patches.is_empty() && parsed.softcapped_swiglu.is_none());
         let re_encoded = parsed.to_json_compact().unwrap();
-        for absent in ["vocab_patches", "softcapped_swiglu", "router_weights", "post_conv_calibrated", "pass_scale"] {
+        for absent in [
+            "vocab_patches",
+            "softcapped_swiglu",
+            "router_weights",
+            "post_conv_calibrated",
+            "pass_scale",
+        ] {
             assert!(!re_encoded.contains(absent));
         }
     }
@@ -205,7 +248,11 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
         }],
         ..Default::default()
     };
-    assert_eq!(WireCartridgeManifestJson::from_json_str(&good_vocab_only.to_json_compact().unwrap()).unwrap(), good_vocab_only);
+    assert_eq!(
+        WireCartridgeManifestJson::from_json_str(&good_vocab_only.to_json_compact().unwrap())
+            .unwrap(),
+        good_vocab_only
+    );
     for bad_tid in [TOK_IMAGE_PLACEHOLDER, INKLING_UNPADDED_VOCAB_SIZE as u32] {
         let mut bad = good_vocab_only.clone();
         bad.vocab_patches[0].token_id = bad_tid;
@@ -237,9 +284,18 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
     site_banks.insert(
         WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Coordinator)),
         [
-            (LoopSiteCoord::new(LayerIndex::new(10), VisitIndex::new(1)), vec![mk_entry(1152, [1.0, 1.0, 0.0])]),
-            (LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)), vec![mk_entry(1153, [0.0, 0.0, 1.0])]),
-            (LoopSiteCoord::from_layer(LayerIndex::new(23)), vec![mk_entry(1152, DEFAULT_PASS_SCALE)]),
+            (
+                LoopSiteCoord::new(LayerIndex::new(10), VisitIndex::new(1)),
+                vec![mk_entry(1152, [1.0, 1.0, 0.0])],
+            ),
+            (
+                LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)),
+                vec![mk_entry(1153, [0.0, 0.0, 1.0])],
+            ),
+            (
+                LoopSiteCoord::from_layer(LayerIndex::new(23)),
+                vec![mk_entry(1152, DEFAULT_PASS_SCALE)],
+            ),
         ]
         .into_iter()
         .collect(),
@@ -252,10 +308,20 @@ fn inkling_model_identity_config_provenance_and_v3_wire_backcompat() {
         ..Default::default()
     };
     let site_json = site_manifest.to_json_compact().unwrap();
-    for needle in ["\"ExoRole:coordinator\"", "\"10@1\"", "\"17@2\"", "\"23\"", "\"pass_scale\":[1.0,1.0,0.0]", "\"pass_scale\":[0.0,0.0,1.0]"] {
+    for needle in [
+        "\"ExoRole:coordinator\"",
+        "\"10@1\"",
+        "\"17@2\"",
+        "\"23\"",
+        "\"pass_scale\":[1.0,1.0,0.0]",
+        "\"pass_scale\":[0.0,0.0,1.0]",
+    ] {
         assert!(site_json.contains(needle));
     }
-    assert_eq!(WireSiteCartridgeManifestJson::from_json_str(&site_json).unwrap(), site_manifest);
+    assert_eq!(
+        WireSiteCartridgeManifestJson::from_json_str(&site_json).unwrap(),
+        site_manifest
+    );
 }
 
 #[test]
@@ -266,7 +332,8 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
     assert!((softcapped_gate_fn(40.0, INKLING_GATE_SOFTCAP) - 4.0).abs() < 1e-5);
     assert!(
         (softcapped_swiglu(7.0, 1.0, INKLING_GATE_SOFTCAP, INKLING_UP_SOFTCAP)
-            - softcapped_gate_fn(7.0, INKLING_GATE_SOFTCAP) * softcapped_up_fn(1.0, INKLING_UP_SOFTCAP))
+            - softcapped_gate_fn(7.0, INKLING_GATE_SOFTCAP)
+                * softcapped_up_fn(1.0, INKLING_UP_SOFTCAP))
         .abs()
             < 1e-12
     );
@@ -282,7 +349,10 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
         let (mut vp, mut vm) = (v.clone(), v.clone());
         vp[col] += eps_fd;
         vm[col] -= eps_fd;
-        let (yp, ym) = (unweighted_rms_norm(&vp, INKLING_RMS_EPS), unweighted_rms_norm(&vm, INKLING_RMS_EPS));
+        let (yp, ym) = (
+            unweighted_rms_norm(&vp, INKLING_RMS_EPS),
+            unweighted_rms_norm(&vm, INKLING_RMS_EPS),
+        );
         for row in 0..d_small {
             assert!(((yp[row] - ym[row]) / (2.0 * eps_fd) - j_rms[(row, col)]).abs() < 1e-8);
         }
@@ -297,8 +367,13 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
     let q = rng.randn_vec(d_small, 0.8);
     let cot = rng.randn_vec(d_small, 1.0);
     let delta_bs = rng.randn_mat(5, d_small, 0.05);
-    let res = block_attn_res_jacobian(&bs, &q, Some(&cot), Some(&delta_bs), INKLING_RMS_EPS, true).unwrap();
-    let (j_val, j_tag, j_tot) = (res.jacobian_value.as_ref().unwrap(), res.jacobian_routing_tag.as_ref().unwrap(), res.jacobian_total.as_ref().unwrap());
+    let res = block_attn_res_jacobian(&bs, &q, Some(&cot), Some(&delta_bs), INKLING_RMS_EPS, true)
+        .unwrap();
+    let (j_val, j_tag, j_tot) = (
+        res.jacobian_value.as_ref().unwrap(),
+        res.jacobian_routing_tag.as_ref().unwrap(),
+        res.jacobian_total.as_ref().unwrap(),
+    );
     for i in 0..5 {
         for r in 0..d_small {
             for c in 0..d_small {
@@ -311,48 +386,104 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
             "bs_s",
             5,
             d_small,
-            bs.as_slice().iter().zip(delta_bs.as_slice()).map(|(&b, &db)| b + sign * eps_fd * db).collect(),
+            bs.as_slice()
+                .iter()
+                .zip(delta_bs.as_slice())
+                .map(|(&b, &db)| b + sign * eps_fd * db)
+                .collect(),
         )
         .unwrap()
     };
-    let fd_bar = (dot_f64(&block_attn_res_forward(&shift_bs(1.0), &q, INKLING_RMS_EPS).unwrap().output, &cot)
-        - dot_f64(&block_attn_res_forward(&shift_bs(-1.0), &q, INKLING_RMS_EPS).unwrap().output, &cot))
-        / (2.0 * eps_fd);
-    assert!((fd_bar - (res.value_attr.iter().sum::<f64>() + res.routing_tag_attr.iter().sum::<f64>())).abs() < 1e-9);
+    let fd_bar = (dot_f64(
+        &block_attn_res_forward(&shift_bs(1.0), &q, INKLING_RMS_EPS)
+            .unwrap()
+            .output,
+        &cot,
+    ) - dot_f64(
+        &block_attn_res_forward(&shift_bs(-1.0), &q, INKLING_RMS_EPS)
+            .unwrap()
+            .output,
+        &cot,
+    )) / (2.0 * eps_fd);
+    assert!(
+        (fd_bar - (res.value_attr.iter().sum::<f64>() + res.routing_tag_attr.iter().sum::<f64>()))
+            .abs()
+            < 1e-9
+    );
 
     let gq3 = rng.randn_mat(3, d_small, 0.7);
     let cot3 = rng.randn_mat(3, d_small, 0.6);
-    let mq_jac = block_attn_res_multi_query_jacobian(&bs, &gq3, Some(&cot3), Some(&delta_bs), INKLING_RMS_EPS, true).unwrap();
+    let mq_jac = block_attn_res_multi_query_jacobian(
+        &bs,
+        &gq3,
+        Some(&cot3),
+        Some(&delta_bs),
+        INKLING_RMS_EPS,
+        true,
+    )
+    .unwrap();
     let (fwd_p, fwd_m) = (
         block_attn_res_multi_query_forward(&shift_bs(1.0), &gq3, INKLING_RMS_EPS).unwrap(),
         block_attn_res_multi_query_forward(&shift_bs(-1.0), &gq3, INKLING_RMS_EPS).unwrap(),
     );
     for q_idx in 0..3 {
-        let rhs: f64 = mq_jac[q_idx].pullback_total.as_ref().unwrap().as_slice().iter().zip(delta_bs.as_slice()).map(|(a, b)| a * b).sum();
-        let fd_q = (dot_f64(&fwd_p[q_idx].output, cot3.row(q_idx)) - dot_f64(&fwd_m[q_idx].output, cot3.row(q_idx))) / (2.0 * eps_fd);
+        let rhs: f64 = mq_jac[q_idx]
+            .pullback_total
+            .as_ref()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .zip(delta_bs.as_slice())
+            .map(|(a, b)| a * b)
+            .sum();
+        let fd_q = (dot_f64(&fwd_p[q_idx].output, cot3.row(q_idx))
+            - dot_f64(&fwd_m[q_idx].output, cot3.row(q_idx)))
+            / (2.0 * eps_fd);
         assert!((fd_q - rhs).abs() < 1e-8);
     }
 
     // `coda_h_final_cotangent` FD + `d = 2304` `compute_coda_l23_readout_target`:
     let hf_s = rng.randn_vec(d_small, 1.3);
-    let nw_s: Vec<f64> = rng.randn_vec(d_small, 0.1).into_iter().map(|x| 1.0 + x).collect();
+    let nw_s: Vec<f64> = rng
+        .randn_vec(d_small, 0.1)
+        .into_iter()
+        .map(|x| 1.0 + x)
+        .collect();
     let up_s = rng.randn_vec(d_small, 0.6);
     let un_s = rng.randn_mat(4, d_small, 0.6);
     let yn0 = weighted_rms_norm(&hf_s, &nw_s, INKLING_RMS_EPS).unwrap();
     let raw_p0 = dot_f64(&yn0, &up_s);
     let raw_n0: Vec<f64> = (0..4).map(|k| dot_f64(&yn0, un_s.row(k))).collect();
-    let g_cot = coda_h_final_cotangent(&hf_s, &nw_s, &up_s, &un_s, raw_p0, &raw_n0, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS).unwrap();
+    let g_cot = coda_h_final_cotangent(
+        &hf_s,
+        &nw_s,
+        &up_s,
+        &un_s,
+        raw_p0,
+        &raw_n0,
+        INKLING_LOGIT_SOFTCAP,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     let eval_soft_margin = |h: &[f64]| -> f64 {
         let yn = weighted_rms_norm(h, &nw_s, INKLING_RMS_EPS).unwrap();
         let zp = INKLING_LOGIT_SOFTCAP * (dot_f64(&yn, &up_s) / INKLING_LOGIT_SOFTCAP).tanh();
-        let zn: f64 = (0..4).map(|k| INKLING_LOGIT_SOFTCAP * (dot_f64(&yn, un_s.row(k)) / INKLING_LOGIT_SOFTCAP).tanh()).sum::<f64>() / 4.0;
+        let zn: f64 = (0..4)
+            .map(|k| {
+                INKLING_LOGIT_SOFTCAP * (dot_f64(&yn, un_s.row(k)) / INKLING_LOGIT_SOFTCAP).tanh()
+            })
+            .sum::<f64>()
+            / 4.0;
         zp - zn
     };
     for j in 0..d_small {
         let (mut hp, mut hm) = (hf_s.clone(), hf_s.clone());
         hp[j] += eps_fd;
         hm[j] -= eps_fd;
-        assert!(((eval_soft_margin(&hp) - eval_soft_margin(&hm)) / (2.0 * eps_fd) - g_cot[j]).abs() < 1e-8);
+        assert!(
+            ((eval_soft_margin(&hp) - eval_soft_margin(&hm)) / (2.0 * eps_fd) - g_cot[j]).abs()
+                < 1e-8
+        );
     }
 
     let d = INKLING_HIDDEN_SIZE;
@@ -367,8 +498,17 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
     let protected_queries = StateMatrix::try_new("prot_q", 32, d, prot_data).unwrap();
     let mut stacked_data = prior_blocks.as_slice().to_vec();
     stacked_data.extend_from_slice(&v4_base);
-    let bar_fwd = block_attn_res_forward(&StateMatrix::try_new("s5", 5, d, stacked_data).unwrap(), &q_fin, INKLING_RMS_EPS).unwrap();
-    let norm_w: Vec<f64> = rng.randn_vec(d, 0.08).into_iter().map(|x| 1.0 + x).collect();
+    let bar_fwd = block_attn_res_forward(
+        &StateMatrix::try_new("s5", 5, d, stacked_data).unwrap(),
+        &q_fin,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
+    let norm_w: Vec<f64> = rng
+        .randn_vec(d, 0.08)
+        .into_iter()
+        .map(|x| 1.0 + x)
+        .collect();
     let (u_pos, u_negs) = (rng.randn_vec(d, 0.05), rng.randn_mat(5, d, 0.05));
     let sconv = ShortConvWeights::from_kernel_d_by_4(&rng.randn_mat(d, 4, 0.12)).unwrap();
     let yn = weighted_rms_norm(&bar_fwd.output, &norm_w, INKLING_RMS_EPS).unwrap();
@@ -385,7 +525,10 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
         &raw_negs,
         &sconv,
         Some(&protected_queries),
-        &CodaReadoutOptions { target_logit_delta: 4.25, ..CodaReadoutOptions::default() },
+        &CodaReadoutOptions {
+            target_logit_delta: 4.25,
+            ..CodaReadoutOptions::default()
+        },
     )
     .unwrap();
     assert!(!target.post_conv_calibrated);
@@ -398,13 +541,39 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
         assert!(dot_f64(protected_queries.row(r), &jrms_dv4).abs() < 1e-13);
     }
     let (m_p, a_p) = coda_direct_readout_forward(
-        &target.w_down.iter().map(|&w| eps_fd * w).collect::<Vec<_>>(),
-        &prior_blocks, &v4_base, &q_fin, &norm_w, &u_pos, &u_negs, &sconv, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
-    ).unwrap();
+        &target
+            .w_down
+            .iter()
+            .map(|&w| eps_fd * w)
+            .collect::<Vec<_>>(),
+        &prior_blocks,
+        &v4_base,
+        &q_fin,
+        &norm_w,
+        &u_pos,
+        &u_negs,
+        &sconv,
+        INKLING_LOGIT_SOFTCAP,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     let (m_m, a_m) = coda_direct_readout_forward(
-        &target.w_down.iter().map(|&w| -eps_fd * w).collect::<Vec<_>>(),
-        &prior_blocks, &v4_base, &q_fin, &norm_w, &u_pos, &u_negs, &sconv, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
-    ).unwrap();
+        &target
+            .w_down
+            .iter()
+            .map(|&w| -eps_fd * w)
+            .collect::<Vec<_>>(),
+        &prior_blocks,
+        &v4_base,
+        &q_fin,
+        &norm_w,
+        &u_pos,
+        &u_negs,
+        &sconv,
+        INKLING_LOGIT_SOFTCAP,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     assert!(((m_p - m_m) / (2.0 * eps_fd) - 4.25).abs() < 1e-8);
     assert!((0..5).all(|s| ((a_p[s] - a_m[s]) / (2.0 * eps_fd)).abs() < 1e-8));
 
@@ -414,11 +583,39 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
     let bank_no_msg = synth_reader_bank(&mut rng, d_site, false);
     assert_eq!(bank_with_msg.total_depthwise_reader_count(), 56);
     let site = |l: usize, v: usize| LoopSiteCoord::new(LayerIndex::new(l), VisitIndex::new(v));
-    assert_eq!(collect_causal_downstream_queries(&bank_with_msg, site(23, 0), false).unwrap().unwrap().nrows(), 1);
-    assert_eq!(collect_causal_downstream_queries(&bank_with_msg, site(22, 0), false).unwrap().unwrap().nrows(), 5);
-    assert_eq!(collect_causal_downstream_queries(&bank_with_msg, site(17, 2), false).unwrap().unwrap().nrows(), 15);
-    assert!(collect_causal_downstream_queries(&bank_with_msg, site(17, 1), false).unwrap().is_none());
-    assert_eq!(collect_causal_downstream_queries(&bank_with_msg, site(17, 1), true).unwrap().unwrap().nrows(), 12);
+    assert_eq!(
+        collect_causal_downstream_queries(&bank_with_msg, site(23, 0), false)
+            .unwrap()
+            .unwrap()
+            .nrows(),
+        1
+    );
+    assert_eq!(
+        collect_causal_downstream_queries(&bank_with_msg, site(22, 0), false)
+            .unwrap()
+            .unwrap()
+            .nrows(),
+        5
+    );
+    assert_eq!(
+        collect_causal_downstream_queries(&bank_with_msg, site(17, 2), false)
+            .unwrap()
+            .unwrap()
+            .nrows(),
+        15
+    );
+    assert!(
+        collect_causal_downstream_queries(&bank_with_msg, site(17, 1), false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        collect_causal_downstream_queries(&bank_with_msg, site(17, 1), true)
+            .unwrap()
+            .unwrap()
+            .nrows(),
+        12
+    );
     assert!(
         collect_causal_downstream_queries(&bank_no_msg, site(17, 1), true).is_err(),
         "include_cross_loop_messages=true must fail closed when message_input_queries is None"
@@ -426,10 +623,17 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
 
     let mut cal_data = rng.randn_vec(32 * d_site, 0.15);
     for r in 0..32 {
-        (cal_data[r * d_site + 3], cal_data[r * d_site + 7], cal_data[r * d_site + 11]) = (18.0, -14.0, 11.0);
+        (
+            cal_data[r * d_site + 3],
+            cal_data[r * d_site + 7],
+            cal_data[r * d_site + 11],
+        ) = (18.0, -14.0, 11.0);
     }
     let cal_states = StateMatrix::try_new("cal", 32, d_site, cal_data).unwrap();
-    assert_eq!(&discover_top_k_rms_outlier_coords(&cal_states, 8).unwrap()[..3], &[3, 7, 11]);
+    assert_eq!(
+        &discover_top_k_rms_outlier_coords(&cal_states, 8).unwrap()[..3],
+        &[3, 7, 11]
+    );
     let merged = merge_outlier_coords_with_empirical(&cal_states, 8).unwrap();
     let sconv_site = ShortConvWeights::from_cursor_tap(vec![0.15; d_site], None, 4).unwrap();
     let v_blk = rng.randn_vec(d_site, 0.9);
@@ -438,9 +642,25 @@ fn finite_difference_jacobians_56_query_nullspace_and_fail_closed_message_querie
     let up_site = rng.unit_vec(d_site);
     let un_site = rng.randn_mat(3, d_site, 0.4);
     let site_tgt = compute_causal_site_readout_target(
-        site(22, 0), &bank_no_msg, &cal_states, 8, &v_blk, &h_fin, 0.35, &nw_site, &up_site, &un_site, 0.2, &[-0.1; 3], &sconv_site, 3.75,
-    ).unwrap();
-    let cq22 = collect_causal_downstream_queries(&bank_no_msg, site(22, 0), false).unwrap().unwrap();
+        site(22, 0),
+        &bank_no_msg,
+        &cal_states,
+        8,
+        &v_blk,
+        &h_fin,
+        0.35,
+        &nw_site,
+        &up_site,
+        &un_site,
+        0.2,
+        &[-0.1; 3],
+        &sconv_site,
+        3.75,
+    )
+    .unwrap();
+    let cq22 = collect_causal_downstream_queries(&bank_no_msg, site(22, 0), false)
+        .unwrap()
+        .unwrap();
     for r in 0..cq22.nrows() {
         assert!(dot_f64(cq22.row(r), &site_tgt.delta_v4).abs() < 1e-12);
     }
@@ -498,11 +718,36 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     .unwrap();
 
     let mut items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
-        ("model.embed_tokens.weight".into(), Dtype::BF16, vec![128, d], bf16_bytes(&rng.randn_vec(128 * d, 0.2))),
-        ("lm_head.weight".into(), Dtype::BF16, vec![128, d], bf16_bytes(&rng.randn_vec(128 * d, 0.2))),
-        ("model.norm.weight".into(), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])),
-        ("model.final_input.query".into(), Dtype::F32, vec![d], f32_bytes(&rng.randn_vec(d, 0.35))),
-        ("model.message_input.query".into(), Dtype::F32, vec![12, 4, d], f32_bytes(&rng.randn_vec(48 * d, 0.25))),
+        (
+            "model.embed_tokens.weight".into(),
+            Dtype::BF16,
+            vec![128, d],
+            bf16_bytes(&rng.randn_vec(128 * d, 0.2)),
+        ),
+        (
+            "lm_head.weight".into(),
+            Dtype::BF16,
+            vec![128, d],
+            bf16_bytes(&rng.randn_vec(128 * d, 0.2)),
+        ),
+        (
+            "model.norm.weight".into(),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ),
+        (
+            "model.final_input.query".into(),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.35)),
+        ),
+        (
+            "model.message_input.query".into(),
+            Dtype::F32,
+            vec![12, 4, d],
+            f32_bytes(&rng.randn_vec(48 * d, 0.25)),
+        ),
     ];
     for l in 0..24usize {
         if l > 0 {
@@ -514,17 +759,49 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
                 f32_bytes(&rng.randn_vec(qr * d, 0.3)),
             ));
         }
-        items.push((format!("model.layers.{l}.mlp_input.query"), Dtype::F32, vec![d], f32_bytes(&rng.randn_vec(d, 0.3))));
-        items.push((format!("model.layers.{l}.post_attention_layernorm.weight"), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])));
-        items.push((format!("model.layers.{l}.post_attention_convolution.conv1d.weight"), Dtype::F32, vec![d, 1, 4], f32_bytes(&rng.randn_vec(d * 4, 0.1))));
+        items.push((
+            format!("model.layers.{l}.mlp_input.query"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.3)),
+        ));
+        items.push((
+            format!("model.layers.{l}.post_attention_layernorm.weight"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ));
+        items.push((
+            format!("model.layers.{l}.post_attention_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d, 1, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
         let mlp_conv_flat: Vec<f64> = if l == 23 {
-            (0..d).flat_map(|i| [0.005, -0.01, 0.02, w_conv0[i]]).collect()
+            (0..d)
+                .flat_map(|i| [0.005, -0.01, 0.02, w_conv0[i]])
+                .collect()
         } else {
             rng.randn_vec(d * 4, 0.1)
         };
-        items.push((format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"), Dtype::F32, vec![d, 1, 4], f32_bytes(&mlp_conv_flat)));
-        items.push((format!("model.layers.{l}.mlp.gate.weight"), Dtype::F32, vec![base_e, d], f32_bytes(&rng.randn_vec(base_e * d, 0.25))));
-        items.push((format!("model.layers.{l}.mlp.gate.e_score_correction_bias"), Dtype::F32, vec![base_e], f32_bytes(&vec![-0.02; base_e])));
+        items.push((
+            format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d, 1, 4],
+            f32_bytes(&mlp_conv_flat),
+        ));
+        items.push((
+            format!("model.layers.{l}.mlp.gate.weight"),
+            Dtype::F32,
+            vec![base_e, d],
+            f32_bytes(&rng.randn_vec(base_e * d, 0.25)),
+        ));
+        items.push((
+            format!("model.layers.{l}.mlp.gate.e_score_correction_bias"),
+            Dtype::F32,
+            vec![base_e],
+            f32_bytes(&vec![-0.02; base_e]),
+        ));
     }
     write_safetensors_items(&ckpt_dir.join("model.safetensors"), &items);
     let skel_path = tmp.path().join("rc1_skeleton.safetensors");
@@ -540,7 +817,12 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     let v4_base = rng.randn_vec(d, 1.2);
     let mut stacked_5 = prior_blocks.as_slice().to_vec();
     stacked_5.extend_from_slice(&v4_base);
-    let bar = block_attn_res_forward(&StateMatrix::try_new("b5", 5, d, stacked_5).unwrap(), prot_q.row(0), INKLING_RMS_EPS).unwrap();
+    let bar = block_attn_res_forward(
+        &StateMatrix::try_new("b5", 5, d, stacked_5).unwrap(),
+        prot_q.row(0),
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     let u_pos = rng.unit_vec(d);
     let u_negs = rng.randn_mat(3, d, 0.4);
 
@@ -554,7 +836,11 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
         }
         StateMatrix::try_new("cl", n, d, data).unwrap()
     };
-    let (x_pos, x_neg, x_bg) = (mk_cluster(&mut rng, 24, 16), mk_cluster(&mut rng, 24, 17), mk_cluster(&mut rng, 96, 18));
+    let (x_pos, x_neg, x_bg) = (
+        mk_cluster(&mut rng, 24, 16),
+        mk_cluster(&mut rng, 24, 17),
+        mk_cluster(&mut rng, 96, 18),
+    );
 
     let guarded_outliers = sconv23.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN);
     let coda_opts = CodaReadoutOptions {
@@ -563,7 +849,8 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
         precompensate_sconv: false,
         ..CodaReadoutOptions::default()
     };
-    let y_norm23 = weighted_rms_norm(&bar.output, &skeleton.final_norm_weight, coda_opts.eps).unwrap();
+    let y_norm23 =
+        weighted_rms_norm(&bar.output, &skeleton.final_norm_weight, coda_opts.eps).unwrap();
     let raw_pos23 = dot_f64(&y_norm23, &u_pos);
     let raw_negs23: Vec<f64> = (0..u_negs.nrows())
         .map(|k| dot_f64(&y_norm23, u_negs.row(k)))
@@ -588,7 +875,13 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
 
     let mut full_prot_data = unweighted_rms_norm(&v4_base, coda_opts.eps);
     full_prot_data.extend_from_slice(prot_q.as_slice());
-    let full_prot = StateMatrix::try_new("payload_l23_protected", 1 + prot_q.nrows(), d, full_prot_data).unwrap();
+    let full_prot = StateMatrix::try_new(
+        "payload_l23_protected",
+        1 + prot_q.nrows(),
+        d,
+        full_prot_data,
+    )
+    .unwrap();
 
     let ob23 = InklingFullStackSiteObligation {
         obligation_id: "exo_payload_edit".to_string(),
@@ -609,35 +902,59 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
         post_conv_calibrated: target23.post_conv_calibrated,
     };
     let recipe = InklingFullStackExoRecipe::new(d, 32, vec![ob23]);
-    let compiled = compile_inkling_full_stack_exo_manifest(&recipe, Vec::new(), Some(&skeleton.routers)).unwrap();
+    let compiled =
+        compile_inkling_full_stack_exo_manifest(&recipe, Vec::new(), Some(&skeleton.routers))
+            .unwrap();
 
     let sconv_map = BTreeMap::from([(23usize, sconv23.clone())]);
     let pq_map = BTreeMap::from([(23usize, full_prot)]);
-    let export_plan = build_inkling_export_plan(&compiled.manifest, InklingExportOptions {
-        geometry: InklingExportGeometry::Checkpoint { shortconv: &sconv_map, reader_queries: &pq_map },
-        pad_to_multiple: Some(8),
-        ..Default::default()
-    }).unwrap();
+    let export_plan = build_inkling_export_plan(
+        &compiled.manifest,
+        InklingExportOptions {
+            geometry: InklingExportGeometry::Checkpoint {
+                shortconv: &sconv_map,
+                reader_queries: &pq_map,
+            },
+            pad_to_multiple: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     // An already-masked singular tap does not establish orthogonality to a new causal reader.
     let bank = WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit));
     let mut changed_reader = compiled.manifest.clone();
-    let slots = changed_reader.banks.get_mut(&bank).unwrap().get_mut(&site_l23).unwrap();
+    let slots = changed_reader
+        .banks
+        .get_mut(&bank)
+        .unwrap()
+        .get_mut(&site_l23)
+        .unwrap();
     slots[0].w_down[0][0] = 1.0;
     let mut reader = vec![0.0; d];
     reader[0] = 1.0;
     let readers = BTreeMap::from([(23, StateMatrix::from_rows("new_reader", &[reader]).unwrap())]);
-    let projected = build_inkling_export_plan(&changed_reader, InklingExportOptions {
-        geometry: InklingExportGeometry::Checkpoint { shortconv: &sconv_map, reader_queries: &readers },
-        ..Default::default()
-    }).unwrap();
+    let projected = build_inkling_export_plan(
+        &changed_reader,
+        InklingExportOptions {
+            geometry: InklingExportGeometry::Checkpoint {
+                shortconv: &sconv_map,
+                reader_queries: &readers,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(projected.appended_experts[0].slots[0].w_down[0].abs() < 1e-12);
 
     // 1. Fail-closed export without ShortConv weights when `post_conv_calibrated == true`:
-    assert!(build_inkling_export_plan(&compiled.manifest, InklingExportOptions::default()).is_err());
+    assert!(
+        build_inkling_export_plan(&compiled.manifest, InklingExportOptions::default()).is_err()
+    );
 
     // 2. Sidecar (`post_conv_calibrated == true`) passes `simulate_surgery_against_skeleton` with `< 1e-6` nullspace:
-    let sidecar_spec = SkeletonSurgerySpec::from_wire_site_manifest(&compiled.manifest, 1e-6).unwrap();
+    let sidecar_spec =
+        SkeletonSurgerySpec::from_wire_site_manifest(&compiled.manifest, 1e-6).unwrap();
     let sidecar_report = simulate_surgery_against_skeleton(&skeleton, &sidecar_spec).unwrap();
     assert!(sidecar_report.passed, "{sidecar_report:?}");
     assert!(sidecar_report.max_causal_reader_abs_cos < 1e-6);
@@ -649,12 +966,15 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     assert!(export_report.passed, "{export_report:?}");
     assert!(export_report.max_causal_reader_abs_cos < 1e-6);
 
-    let sidecar_entry = &compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit))][&site_l23][0];
+    let sidecar_entry = &compiled.manifest.banks
+        [&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit))][&site_l23][0];
     let static_slot = &export_plan.appended_experts[0].slots[0];
     assert!(sidecar_entry.post_conv_calibrated && !static_slot.post_conv_calibrated);
     assert_eq!((static_slot.w_down[5], static_slot.w_down[6]), (0.0, 0.0));
 
-    let sidecar_step: Vec<f64> = (0..d).map(|i| f64::from(sidecar_entry.w_down[i][0])).collect();
+    let sidecar_step: Vec<f64> = (0..d)
+        .map(|i| f64::from(sidecar_entry.w_down[i][0]))
+        .collect();
     let static_moe_out: Vec<f64> = static_slot.w_down.iter().map(|&v| f64::from(v)).collect();
     let static_post_conv: Vec<f64> = (0..d)
         .map(|i| sconv23.cursor_gain_at(i) * static_moe_out[i])
@@ -670,24 +990,49 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     }
 
     let (margin_base, _) = coda_direct_readout_forward(
-        &vec![0.0; d], &prior_blocks, &v4_base, prot_q.row(0), &skeleton.final_norm_weight,
-        &u_pos, &u_negs, &sconv23, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
-    ).unwrap();
+        &vec![0.0; d],
+        &prior_blocks,
+        &v4_base,
+        prot_q.row(0),
+        &skeleton.final_norm_weight,
+        &u_pos,
+        &u_negs,
+        &sconv23,
+        INKLING_LOGIT_SOFTCAP,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     let (margin_patched, _) = coda_direct_readout_forward(
-        &static_moe_out, &prior_blocks, &v4_base, prot_q.row(0), &skeleton.final_norm_weight,
-        &u_pos, &u_negs, &sconv23, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
-    ).unwrap();
+        &static_moe_out,
+        &prior_blocks,
+        &v4_base,
+        prot_q.row(0),
+        &skeleton.final_norm_weight,
+        &u_pos,
+        &u_negs,
+        &sconv23,
+        INKLING_LOGIT_SOFTCAP,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     assert!(
         margin_patched > margin_base + 0.5,
         "expected positive target logit shift under anisotropic/negative/zero g_i, got {margin_base} -> {margin_patched}"
     );
 
-    let plan2 = build_inkling_export_plan(&compiled.manifest, InklingExportOptions {
-        geometry: InklingExportGeometry::Skeleton(&skeleton),
-        pad_to_multiple: Some(8),
-        ..Default::default()
-    }).unwrap();
-    assert_eq!(plan2.appended_experts.len(), export_plan.appended_experts.len());
+    let plan2 = build_inkling_export_plan(
+        &compiled.manifest,
+        InklingExportOptions {
+            geometry: InklingExportGeometry::Skeleton(&skeleton),
+            pad_to_multiple: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan2.appended_experts.len(),
+        export_plan.appended_experts.len()
+    );
 }
 
 #[test]
@@ -699,25 +1044,28 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         rw_data.extend_from_slice(&rng.unit_vec(d));
     }
     let base_rw = StateMatrix::try_new("base_rw", 128, d, rw_data).unwrap();
-    let mut base_rb: Vec<f64> = (0..128).map(|i| 0.0010 - (i as f64) * (0.0460 / 127.0)).collect();
+    let mut base_rb: Vec<f64> = (0..128)
+        .map(|i| 0.0010 - (i as f64) * (0.0460 / 127.0))
+        .collect();
     base_rb[7] = -0.00246;
     for (k, slot) in base_rb.iter_mut().enumerate().skip(8) {
         *slot = -0.0030 - ((k - 8) as f64) * (0.0570 / 119.0);
     }
     base_rb[123] = -0.9773;
 
-    let synth_normed = |rng: &mut DetRng, n: usize, sig_axis: Option<usize>, noise: f64| -> StateMatrix {
-        let mut rows = Vec::with_capacity(n * d);
-        for _ in 0..n {
-            let mut v = rng.randn_vec(d, noise);
-            v[0] += 3.2;
-            if let Some(ax) = sig_axis {
-                v[ax] += 2.8;
+    let synth_normed =
+        |rng: &mut DetRng, n: usize, sig_axis: Option<usize>, noise: f64| -> StateMatrix {
+            let mut rows = Vec::with_capacity(n * d);
+            for _ in 0..n {
+                let mut v = rng.randn_vec(d, noise);
+                v[0] += 3.2;
+                if let Some(ax) = sig_axis {
+                    v[ax] += 2.8;
+                }
+                rows.extend_from_slice(&unweighted_rms_norm(&v, INKLING_RMS_EPS));
             }
-            rows.extend_from_slice(&unweighted_rms_norm(&v, INKLING_RMS_EPS));
-        }
-        StateMatrix::try_new("sn", n, d, rows).unwrap()
-    };
+            StateMatrix::try_new("sn", n, d, rows).unwrap()
+        };
 
     let x_pos_fit = synth_normed(&mut rng, 48, Some(1), 0.06);
     let x_sib_fit = synth_normed(&mut rng, 48, Some(2), 0.06);
@@ -725,26 +1073,74 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let x_bg_10k = synth_normed(&mut rng, 10_000, None, 0.08);
     let x_pos_eval = synth_normed(&mut rng, 200, Some(1), 0.06);
 
-    assert!(audit_router_bias_candidate(-8.0, &base_rb, None, 8, 0.01).unwrap().is_deadlocked);
+    assert!(
+        audit_router_bias_candidate(-8.0, &base_rb, None, 8, 0.01)
+            .unwrap()
+            .is_deadlocked
+    );
     assert!(matches!(
         compile_static_moe_router_row(
-            &x_pos_fit, &x_bg_fit, &base_rw, &base_rb, Some(&x_sib_fit),
-            &StaticRouterOptions { requested_bias: Some(-8.0), ..StaticRouterOptions::default() },
-        ).unwrap_err(),
+            &x_pos_fit,
+            &x_bg_fit,
+            &base_rw,
+            &base_rb,
+            Some(&x_sib_fit),
+            &StaticRouterOptions {
+                requested_bias: Some(-8.0),
+                ..StaticRouterOptions::default()
+            },
+        )
+        .unwrap_err(),
         InklingCompilerError::DeadlockedRouterBias(_)
     ));
 
-    let r_res = compile_static_moe_router_row(&x_pos_fit, &x_bg_fit, &base_rw, &base_rb, Some(&x_sib_fit), &StaticRouterOptions::default()).unwrap();
+    let r_res = compile_static_moe_router_row(
+        &x_pos_fit,
+        &x_bg_fit,
+        &base_rw,
+        &base_rb,
+        Some(&x_sib_fit),
+        &StaticRouterOptions::default(),
+    )
+    .unwrap();
     let mut wid_w_data = base_rw.as_slice().to_vec();
     wid_w_data.extend(r_res.router_weight.iter().map(|&v| f64::from(v)));
     let widened_w = StateMatrix::try_new("wid_w", 129, d, wid_w_data).unwrap();
     let mut widened_b = base_rb.clone();
     widened_b.push(r_res.router_bias);
 
-    let bg_sim_10k = simulate_inkling_topk_router(&x_bg_10k, &widened_w, &widened_b, INKLING_TOP_K_EXPERTS, INKLING_ROUTED_SCALING_FACTOR).unwrap();
-    assert_eq!(bg_sim_10k.topk_indices.iter().filter(|idxs| idxs.contains(&128)).count(), 0);
-    let pos_sim = simulate_inkling_topk_router(&x_pos_eval, &widened_w, &widened_b, INKLING_TOP_K_EXPERTS, INKLING_ROUTED_SCALING_FACTOR).unwrap();
-    assert_eq!(pos_sim.topk_indices.iter().filter(|idxs| idxs.contains(&128)).count(), x_pos_eval.nrows());
+    let bg_sim_10k = simulate_inkling_topk_router(
+        &x_bg_10k,
+        &widened_w,
+        &widened_b,
+        INKLING_TOP_K_EXPERTS,
+        INKLING_ROUTED_SCALING_FACTOR,
+    )
+    .unwrap();
+    assert_eq!(
+        bg_sim_10k
+            .topk_indices
+            .iter()
+            .filter(|idxs| idxs.contains(&128))
+            .count(),
+        0
+    );
+    let pos_sim = simulate_inkling_topk_router(
+        &x_pos_eval,
+        &widened_w,
+        &widened_b,
+        INKLING_TOP_K_EXPERTS,
+        INKLING_ROUTED_SCALING_FACTOR,
+    )
+    .unwrap();
+    assert_eq!(
+        pos_sim
+            .topk_indices
+            .iter()
+            .filter(|idxs| idxs.contains(&128))
+            .count(),
+        x_pos_eval.nrows()
+    );
 
     // Joint `128 + R` (`R = 2` bimodal subcones) router simulation verification:
     let x_pos_b = synth_normed(&mut rng, 48, Some(3), 0.06);
@@ -755,10 +1151,25 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let mut w_down = vec![0.0_f64; d];
     w_down[10] = 1.5;
     let bundle = compile_inkling_zener_diode_slot(
-        "exo_payload_fold", LayerIndex::new(23), CartridgeBank::ExoPayload(ExoChannel::Fold), None, &DiodeTargets::default(),
-        &x_pos_bimodal, &x_sib_fit, &x_bg_fit, &w_down, None, Some(&groups), Some(&neg_groups), Some(&bg_groups), None,
-        Some(&base_rw), Some(&base_rb), true,
-    ).unwrap();
+        "exo_payload_fold",
+        LayerIndex::new(23),
+        CartridgeBank::ExoPayload(ExoChannel::Fold),
+        None,
+        &DiodeTargets::default(),
+        &x_pos_bimodal,
+        &x_sib_fit,
+        &x_bg_fit,
+        &w_down,
+        None,
+        Some(&groups),
+        Some(&neg_groups),
+        Some(&bg_groups),
+        None,
+        Some(&base_rw),
+        Some(&base_rb),
+        true,
+    )
+    .unwrap();
     assert_eq!(bundle.diagnostics.subcone_count, 2);
     assert!(bundle.diagnostics.gate1_passed);
 
@@ -766,7 +1177,14 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let mut joint_130_w = base_rw.as_slice().to_vec();
     let mut joint_130_b = base_rb.clone();
     for s in 0..2 {
-        joint_130_w.extend(bundle.slots[s].router_weight.as_ref().unwrap().iter().map(|&v| f64::from(v)));
+        joint_130_w.extend(
+            bundle.slots[s]
+                .router_weight
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|&v| f64::from(v)),
+        );
         joint_130_b.push(f64::from(bundle.slots[s].router_bias.unwrap()));
     }
     let g0_on_fit: f64 = bundle.slots[0]
@@ -775,7 +1193,11 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         .zip(x_pos_fit.row(0))
         .map(|(&w, &x)| f64::from(w) * x)
         .sum();
-    let x_sub0 = if g0_on_fit > 0.0 { &x_pos_fit } else { &x_pos_b };
+    let x_sub0 = if g0_on_fit > 0.0 {
+        &x_pos_fit
+    } else {
+        &x_pos_b
+    };
     let joint_sim = simulate_inkling_topk_router(
         x_sub0,
         &StateMatrix::try_new("j130", 130, d, joint_130_w).unwrap(),
@@ -823,12 +1245,25 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let mut wd_wide = vec![0.0_f64; d_wide];
     wd_wide[0] = 1.0;
     let wide_bundle = compile_inkling_zener_diode_slot(
-        "full_rank_416", LayerIndex::new(23), CartridgeBank::ExoPayload(ExoChannel::Commit), None, &DiodeTargets::default(),
+        "full_rank_416",
+        LayerIndex::new(23),
+        CartridgeBank::ExoPayload(ExoChannel::Commit),
+        None,
+        &DiodeTargets::default(),
         &StateMatrix::try_new("hp", 16, d_wide, x_hi_pos).unwrap(),
         &StateMatrix::try_new("hn", 16, d_wide, x_hi_neg).unwrap(),
         &StateMatrix::try_new("hb", 400, d_wide, x_hi_bg).unwrap(),
-        &wd_wide, None, Some(&[0usize; 16]), None, None, None, None, None, true,
-    ).unwrap();
+        &wd_wide,
+        None,
+        Some(&[0usize; 16]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
     assert!(
         wide_bundle.diagnostics.min_pos_gate >= 2.2
             && (0.8..=4.2).contains(&wide_bundle.diagnostics.mean_pos_gate)
@@ -842,16 +1277,33 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     // Conformal LRO-CV + `KL_H` syntax-dilution guard:
     assert!(verify_disjoint_repo_groups(&[0, 1, 2], &[3, 4]).is_ok());
     assert!(verify_disjoint_repo_groups(&[0, 1, 2], &[2, 4]).is_err());
-    assert!(SplitConformalThreshold::calibrate(&vec![-9.0; 400], None, MAX_GATE1_CONFORMAL_ALPHA + 0.001, false).unwrap().verify_gate1().is_err());
-    assert!(SplitConformalThreshold::calibrate(&vec![-9.0; 50], None, DEFAULT_CONFORMAL_ALPHA, false).unwrap().verify_gate1().is_err());
+    assert!(
+        SplitConformalThreshold::calibrate(
+            &vec![-9.0; 400],
+            None,
+            MAX_GATE1_CONFORMAL_ALPHA + 0.001,
+            false
+        )
+        .unwrap()
+        .verify_gate1()
+        .is_err()
+    );
+    assert!(
+        SplitConformalThreshold::calibrate(&vec![-9.0; 50], None, DEFAULT_CONFORMAL_ALPHA, false)
+            .unwrap()
+            .verify_gate1()
+            .is_err()
+    );
 
     let d_cv = 32usize;
     let (mut pos_cv, mut neg_cv, mut bg_cv) = (Vec::new(), Vec::new(), Vec::new());
     let (mut pos_repos, mut neg_repos, mut bg_repos) = (Vec::new(), Vec::new(), Vec::new());
     for r in 0..40 {
         let (mut vp, mut vn) = (rng.randn_vec(d_cv, 0.08), rng.randn_vec(d_cv, 0.08));
-        vp[0] += 2.6; vp[1] += 2.4;
-        vn[0] += 2.6; vn[2] += 2.4;
+        vp[0] += 2.6;
+        vp[1] += 2.4;
+        vn[0] += 2.6;
+        vn[2] += 2.4;
         pos_cv.extend_from_slice(&unweighted_rms_norm(&vp, INKLING_RMS_EPS));
         neg_cv.extend_from_slice(&unweighted_rms_norm(&vn, INKLING_RMS_EPS));
         pos_repos.push(r % 4);
@@ -864,11 +1316,16 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         bg_repos.push(r % 4);
     }
     let cv_rep = evaluate_conformal_diode_repo_cv(
-        &StateMatrix::try_new("cp", 40, d_cv, pos_cv).unwrap(), &pos_repos,
-        &StateMatrix::try_new("cn", 40, d_cv, neg_cv).unwrap(), &neg_repos,
-        &StateMatrix::try_new("cb", 400, d_cv, bg_cv).unwrap(), &bg_repos,
-        &DiodeTargets::default(), DEFAULT_CONFORMAL_ALPHA,
-    ).unwrap();
+        &StateMatrix::try_new("cp", 40, d_cv, pos_cv).unwrap(),
+        &pos_repos,
+        &StateMatrix::try_new("cn", 40, d_cv, neg_cv).unwrap(),
+        &neg_repos,
+        &StateMatrix::try_new("cb", 400, d_cv, bg_cv).unwrap(),
+        &bg_repos,
+        &DiodeTargets::default(),
+        DEFAULT_CONFORMAL_ALPHA,
+    )
+    .unwrap();
     assert!(cv_rep.gate1_conformal_passed && (cv_rep.out_of_fold_pos_tpr - 1.0).abs() < 1e-12);
 
     // [witness M-2]: A spurious repo-memorizing feature (orthogonal axes per repo with zero cross-repo
@@ -895,27 +1352,64 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
         sp_br.push(r % 2);
     }
     let sp_rep = evaluate_conformal_diode_repo_cv(
-        &StateMatrix::try_new("spp", 40, d_cv, sp_pos).unwrap(), &sp_pr,
-        &StateMatrix::try_new("spn", 40, d_cv, sp_neg).unwrap(), &sp_nr,
-        &StateMatrix::try_new("spb", 400, d_cv, sp_bg).unwrap(), &sp_br,
-        &DiodeTargets::default(), DEFAULT_CONFORMAL_ALPHA,
-    ).unwrap();
-    assert!(!sp_rep.gate1_conformal_passed, "flipped per-repo shortcut must fail LRO-CV Gate-1");
+        &StateMatrix::try_new("spp", 40, d_cv, sp_pos).unwrap(),
+        &sp_pr,
+        &StateMatrix::try_new("spn", 40, d_cv, sp_neg).unwrap(),
+        &sp_nr,
+        &StateMatrix::try_new("spb", 400, d_cv, sp_bg).unwrap(),
+        &sp_br,
+        &DiodeTargets::default(),
+        DEFAULT_CONFORMAL_ALPHA,
+    )
+    .unwrap();
+    assert!(
+        !sp_rep.gate1_conformal_passed,
+        "flipped per-repo shortcut must fail LRO-CV Gate-1"
+    );
 
     let (mut p_d, mut qb_d, mut qg_d) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..99 {
         let syn = [1.0 - 3e-12, 1e-12, 1e-12, 1e-12];
-        p_d.extend_from_slice(&syn); qb_d.extend_from_slice(&syn); qg_d.extend_from_slice(&syn);
+        p_d.extend_from_slice(&syn);
+        qb_d.extend_from_slice(&syn);
+        qg_d.extend_from_slice(&syn);
     }
     p_d.extend_from_slice(&[0.25; 4]);
     qb_d.extend_from_slice(&[0.45, 0.15, 0.20, 0.20]);
     qg_d.extend_from_slice(&[0.255, 0.245, 0.250, 0.250]);
     let p_m = StateMatrix::try_new("pm", 100, 4, p_d).unwrap();
-    let bad_kl = shannon_entropy_weighted_kl_from_probs(&p_m, &StateMatrix::try_new("qb", 100, 4, qb_d).unwrap(), DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS).unwrap();
-    assert!(bad_kl.unweighted_mean_kl_nats < DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS && bad_kl.kl_h_nats > 0.08 && !bad_kl.within_budget);
-    assert!(shannon_entropy_weighted_kl_from_probs(&p_m, &StateMatrix::try_new("qg", 100, 4, qg_d).unwrap(), DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS).unwrap().within_budget);
+    let bad_kl = shannon_entropy_weighted_kl_from_probs(
+        &p_m,
+        &StateMatrix::try_new("qb", 100, 4, qb_d).unwrap(),
+        DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    )
+    .unwrap();
+    assert!(
+        bad_kl.unweighted_mean_kl_nats < DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS
+            && bad_kl.kl_h_nats > 0.08
+            && !bad_kl.within_budget
+    );
+    assert!(
+        shannon_entropy_weighted_kl_from_probs(
+            &p_m,
+            &StateMatrix::try_new("qg", 100, 4, qg_d).unwrap(),
+            DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS
+        )
+        .unwrap()
+        .within_budget
+    );
     let bl = rng.randn_mat(8, 12, 1.5);
-    assert!(shannon_entropy_weighted_kl_from_logits(&bl, &bl, Some(INKLING_LOGIT_SOFTCAP), DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS).unwrap().kl_h_nats < 1e-14);
+    assert!(
+        shannon_entropy_weighted_kl_from_logits(
+            &bl,
+            &bl,
+            Some(INKLING_LOGIT_SOFTCAP),
+            DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS
+        )
+        .unwrap()
+        .kl_h_nats
+            < 1e-14
+    );
 }
 
 proptest! {
@@ -943,15 +1437,22 @@ proptest! {
 }
 
 #[test]
-fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_and_zero_carrier_skew() {
+fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_and_zero_carrier_skew()
+ {
     let isa_bounds = verify_exo_isa_in_bounds().unwrap();
     assert_eq!(isa_bounds.cloned_channels.len(), 12);
     assert_eq!(isa_bounds.native_channel, ExoChannel::Python);
     assert_eq!(isa_bounds.cloned_roles.len(), 2);
     assert_eq!(ExoRoleEnvelope::Child.donor_token_id(), TOK_MESSAGE_TOOL);
     assert_eq!(ExoRoleEnvelope::Parent.donor_token_id(), TOK_MESSAGE_USER);
-    assert_eq!(ExoChannel::Fold.embed_donor_token_id(), TOK_INVOKE_TOOL_TEXT);
-    assert_eq!(ExoChannel::Fold.unembed_donor_token_id(), TOK_INVOKE_TOOL_TEXT);
+    assert_eq!(
+        ExoChannel::Fold.embed_donor_token_id(),
+        TOK_INVOKE_TOOL_TEXT
+    );
+    assert_eq!(
+        ExoChannel::Fold.unembed_donor_token_id(),
+        TOK_INVOKE_TOOL_TEXT
+    );
 
     let mut rng = DetRng::new(1009);
     let raw_2304 = rng.randn_vec(INKLING_HIDDEN_SIZE, 0.37);
@@ -977,7 +1478,9 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     }
 
     // Realistic `||norm_w||_2 == 268.0`:
-    let raw_nw: Vec<f64> = (0..d).map(|j| 1.0 + 0.15 * ((j % 7) as f64 - 3.0)).collect();
+    let raw_nw: Vec<f64> = (0..d)
+        .map(|j| 1.0 + 0.15 * ((j % 7) as f64 - 3.0))
+        .collect();
     let nw_scale = 268.0 / l2_norm(&raw_nw);
     let norm_w: Vec<f64> = raw_nw.into_iter().map(|w| w * nw_scale).collect();
     assert!((l2_norm(&norm_w) - 268.0).abs() < 1e-9);
@@ -1000,10 +1503,15 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     let mut perp_seed = vec![0.0_f64; d];
     perp_seed[30] = 1.0;
     let perp_a = normalize_unit_vec(
-        &(0..d).map(|j| perp_seed[j] - dot_f64(&perp_seed, &mu_hat) * mu_hat[j]).collect::<Vec<_>>(),
+        &(0..d)
+            .map(|j| perp_seed[j] - dot_f64(&perp_seed, &mu_hat) * mu_hat[j])
+            .collect::<Vec<_>>(),
     )
     .unwrap();
-    for (tok_id, alpha_d) in [(TOK_INVOKE_TOOL_JSON, -0.04_f64), (TOK_INVOKE_TOOL_TEXT, -0.10_f64)] {
+    for (tok_id, alpha_d) in [
+        (TOK_INVOKE_TOOL_JSON, -0.04_f64),
+        (TOK_INVOKE_TOOL_TEXT, -0.10_f64),
+    ] {
         let p_sc = (1.0 - alpha_d * alpha_d).sqrt();
         for j in 0..d {
             unembed_data[(tok_id as usize) * d + j] = p_sc * perp_a[j] + alpha_d * mu_hat[j];
@@ -1036,13 +1544,20 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
         (IsaDepthBucket::Turn4, 0.0_f64),
         (IsaDepthBucket::Turn7Plus, 1.25_f64),
     ];
-    let (mut h_pos_map, mut depth_buckets_by_ch, mut group_ids_by_ch) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut h_pos_map, mut depth_buckets_by_ch, mut group_ids_by_ch) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for ch in ExoChannel::ALL {
-        let (mut rows, mut buckets, mut groups) = (Vec::with_capacity(18 * d), Vec::with_capacity(18), Vec::with_capacity(18));
+        let (mut rows, mut buckets, mut groups) = (
+            Vec::with_capacity(18 * d),
+            Vec::with_capacity(18),
+            Vec::with_capacity(18),
+        );
         for grp in 0..6usize {
             for &(bucket, d_mult) in &depth_levels {
                 for j in 0..d {
-                    rows.push(cursor_axis[j] + ch_dirs[&ch][j] + d_mult * v_depth[j] + rng.randn() * 0.06);
+                    rows.push(
+                        cursor_axis[j] + ch_dirs[&ch][j] + d_mult * v_depth[j] + rng.randn() * 0.06,
+                    );
                 }
                 buckets.push(bucket);
                 groups.push(grp);
@@ -1070,7 +1585,14 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     }
     let carrier_states = StateMatrix::try_new("md_carrier", 48, d, carrier_rows).unwrap();
 
-    let probe = probe_h_final_channel_separability(&h_pos_map, Some(&norm_w), Some(&group_ids_by_ch), 1e-2, INKLING_RMS_EPS).unwrap();
+    let probe = probe_h_final_channel_separability(
+        &h_pos_map,
+        Some(&norm_w),
+        Some(&group_ids_by_ch),
+        1e-2,
+        INKLING_RMS_EPS,
+    )
+    .unwrap();
     assert!((probe.cv_top1_acc - 1.0).abs() < 1e-12);
 
     let mut md_meta = MultiDepthVocabMetadata::new(depth_buckets_by_ch);
@@ -1110,7 +1632,13 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
         }
         if let Some(ch_name) = vp.label.strip_prefix("channel:") {
             let ch = ExoChannel::parse_flexible(ch_name).unwrap();
-            let u_f64: Vec<f64> = vp.unembed_row.as_ref().unwrap().iter().map(|&v| f64::from(v)).collect();
+            let u_f64: Vec<f64> = vp
+                .unembed_row
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
             ch_unembed.insert(ch, u_f64);
         } else {
             role_patches.push(vp);
@@ -1118,7 +1646,10 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     }
     assert_eq!((ch_unembed.len(), role_patches.len()), (13, 2));
     for rp in &role_patches {
-        assert!(rp.unembed_row.is_none(), "role tokens 200042/200044 must keep unembed_row == None");
+        assert!(
+            rp.unembed_row.is_none(),
+            "role tokens 200042/200044 must keep unembed_row == None"
+        );
         if rp.token_id == ExoRoleEnvelope::Child.token_id() {
             assert_eq!(rp.donor_token_id, TOK_MESSAGE_TOOL);
         } else if rp.token_id == ExoRoleEnvelope::Parent.token_id() {
@@ -1135,8 +1666,14 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
         }
     }
     let softcap = |z: f64| INKLING_LOGIT_SOFTCAP * (z / INKLING_LOGIT_SOFTCAP).tanh();
-    let ch_soft_logits: Vec<f64> = ch_unembed.values().map(|u| softcap(dot_f64(&y_neut_mean, u))).collect();
-    let max_sc = ch_soft_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let ch_soft_logits: Vec<f64> = ch_unembed
+        .values()
+        .map(|u| softcap(dot_f64(&y_neut_mean, u)))
+        .collect();
+    let max_sc = ch_soft_logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
     let min_sc = ch_soft_logits.iter().copied().fold(f64::INFINITY, f64::min);
     let carrier_skew = max_sc - min_sc;
     assert!(
@@ -1145,24 +1682,46 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     );
 
     // Verify exact softcapped joint softmax partition conservation against `{200049, 200057}`:
-    let z_don_json = softcap(dot_f64(&y_neut_mean, unembed_w.row(TOK_INVOKE_TOOL_JSON as usize)));
-    let z_don_text = softcap(dot_f64(&y_neut_mean, unembed_w.row(TOK_INVOKE_TOOL_TEXT as usize)));
+    let z_don_json = softcap(dot_f64(
+        &y_neut_mean,
+        unembed_w.row(TOK_INVOKE_TOOL_JSON as usize),
+    ));
+    let z_don_text = softcap(dot_f64(
+        &y_neut_mean,
+        unembed_w.row(TOK_INVOKE_TOOL_TEXT as usize),
+    ));
     let max_d = z_don_json.max(z_don_text);
     let lse_donors = max_d + ((z_don_json - max_d).exp() + (z_don_text - max_d).exp()).ln();
-    let lse_isa = max_sc + ch_soft_logits.iter().map(|&z| (z - max_sc).exp()).sum::<f64>().ln();
-    assert!((lse_isa - lse_donors).abs() < 1e-4, "lse_isa={lse_isa} vs lse_donors={lse_donors}");
+    let lse_isa = max_sc
+        + ch_soft_logits
+            .iter()
+            .map(|&z| (z - max_sc).exp())
+            .sum::<f64>()
+            .ln();
+    assert!(
+        (lse_isa - lse_donors).abs() < 1e-4,
+        "lse_isa={lse_isa} vs lse_donors={lse_donors}"
+    );
 
     // Verify 13/13 held-out top-1 accuracy under `30 * tanh(z/30)` across Turn 1 / 4 / 7+ depth drift:
     for target_ch in ExoChannel::ALL {
         for d_mult in [-1.6_f64, 0.0, 1.8] {
             for _ in 0..6 {
                 let h: Vec<f64> = (0..d)
-                    .map(|j| cursor_axis[j] + ch_dirs[&target_ch][j] + d_mult * v_depth[j] + rng.randn() * 0.06)
+                    .map(|j| {
+                        cursor_axis[j]
+                            + ch_dirs[&target_ch][j]
+                            + d_mult * v_depth[j]
+                            + rng.randn() * 0.06
+                    })
                     .collect();
                 let y = weighted_rms_norm(&h, &norm_w, INKLING_RMS_EPS).unwrap();
                 let pred = ExoChannel::ALL
                     .into_iter()
-                    .max_by(|a, b| softcap(dot_f64(&y, &ch_unembed[a])).total_cmp(&softcap(dot_f64(&y, &ch_unembed[b]))))
+                    .max_by(|a, b| {
+                        softcap(dot_f64(&y, &ch_unembed[a]))
+                            .total_cmp(&softcap(dot_f64(&y, &ch_unembed[b])))
+                    })
                     .unwrap();
                 assert_eq!(pred, target_ch);
             }
@@ -1187,12 +1746,28 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
         .collect();
     let dec: serde_json::Map<String, serde_json::Value> = added
         .iter()
-        .map(|item| (item["id"].as_u64().unwrap().to_string(), serde_json::json!({"content": item["content"], "special": true})))
+        .map(|item| {
+            (
+                item["id"].as_u64().unwrap().to_string(),
+                serde_json::json!({"content": item["content"], "special": true}),
+            )
+        })
         .collect();
-    std::fs::write(tok_in.join("tokenizer.json"), serde_json::json!({"added_tokens": added, "model": {"vocab": {"hello": 0}}}).to_string()).unwrap();
-    std::fs::write(tok_in.join("tokenizer_config.json"), serde_json::json!({"vocab_size": INKLING_UNPADDED_VOCAB_SIZE, "added_tokens_decoder": dec}).to_string()).unwrap();
+    std::fs::write(
+        tok_in.join("tokenizer.json"),
+        serde_json::json!({"added_tokens": added, "model": {"vocab": {"hello": 0}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        tok_in.join("tokenizer_config.json"),
+        serde_json::json!({"vocab_size": INKLING_UNPADDED_VOCAB_SIZE, "added_tokens_decoder": dec})
+            .to_string(),
+    )
+    .unwrap();
     let specs = canonical_exo_isa_tokenizer_rewrite_specs().unwrap();
-    let rewritten = safetensors_surgeon::inkling::patch_inkling_tokenizer_dir(&tok_in, &tok_out, &specs).unwrap();
+    let rewritten =
+        safetensors_surgeon::inkling::patch_inkling_tokenizer_dir(&tok_in, &tok_out, &specs)
+            .unwrap();
     assert_eq!(rewritten.len(), 14);
     assert!(!rewritten.contains_key(&(TOK_IMAGE_PLACEHOLDER as usize)));
 }
@@ -1205,10 +1780,25 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
 
     assert_eq!(CorePassRegime::TelegraphP12.pass_scale(), [1.0, 1.0, 0.0]);
     assert_eq!(CorePassRegime::ReadoutP3.pass_scale(), [0.0, 0.0, 1.0]);
-    assert!(CorePassRegime::TelegraphP12.validate_core_site(site(17, 2)).is_err());
-    assert!(CorePassRegime::ReadoutP3.validate_core_site(site(17, 1)).is_err());
-    assert!(FullStackSiteDisposition::Coda.validate_site(site(20, 0)).is_err());
-    assert_eq!(first_token_divergence(&[10, 20, 30, 40], &[10, 20, 99, 40]), Some(2));
+    assert!(
+        CorePassRegime::TelegraphP12
+            .validate_core_site(site(17, 2))
+            .is_err()
+    );
+    assert!(
+        CorePassRegime::ReadoutP3
+            .validate_core_site(site(17, 1))
+            .is_err()
+    );
+    assert!(
+        FullStackSiteDisposition::Coda
+            .validate_site(site(20, 0))
+            .is_err()
+    );
+    assert_eq!(
+        first_token_divergence(&[10, 20, 30, 40], &[10, 20, 99, 40]),
+        Some(2)
+    );
 
     let mut pairs = Vec::new();
     for pair_idx in 0..8usize {
@@ -1239,7 +1829,10 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
     }
     let split = distill_counterfactual_siblings_at_k_div(&pairs).unwrap();
     assert_eq!(split.k_divs, vec![3; 8]);
-    assert!((0..split.post_divergence_pass.nrows()).all(|r| split.post_divergence_pass.row(r)[20].abs() < 0.85));
+    assert!(
+        (0..split.post_divergence_pass.nrows())
+            .all(|r| split.post_divergence_pass.row(r)[20].abs() < 0.85)
+    );
 
     let make_cluster = |rng: &mut DetRng, n: usize, coord: usize| -> StateMatrix {
         let mut data = Vec::with_capacity(n * d);
@@ -1251,25 +1844,59 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
         }
         StateMatrix::try_new("cl", n, d, data).unwrap()
     };
-    let (x_bg, x_neg) = (make_cluster(&mut rng, 120, 48), make_cluster(&mut rng, 24, 1));
+    let (x_bg, x_neg) = (
+        make_cluster(&mut rng, 120, 48),
+        make_cluster(&mut rng, 24, 1),
+    );
     let mut wd = vec![0.0_f64; d];
     wd[22..30].fill(0.45);
     let mut obligations = vec![
         InklingFullStackSiteObligation::role_slot(
-            ExoRoleStance::Coordinator, site(15, 0), FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
-            make_cluster(&mut rng, 24, 8), x_neg.clone(), x_bg.clone(), None, None, wd.clone(), Some(8), true,
+            ExoRoleStance::Coordinator,
+            site(15, 0),
+            FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
+            make_cluster(&mut rng, 24, 8),
+            x_neg.clone(),
+            x_bg.clone(),
+            None,
+            None,
+            wd.clone(),
+            Some(8),
+            true,
         ),
         InklingFullStackSiteObligation::role_slot(
-            ExoRoleStance::Implementer, site(17, 2), FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3),
-            make_cluster(&mut rng, 24, 10), x_neg.clone(), x_bg.clone(), None, None, wd.clone(), Some(8), true,
+            ExoRoleStance::Implementer,
+            site(17, 2),
+            FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3),
+            make_cluster(&mut rng, 24, 10),
+            x_neg.clone(),
+            x_bg.clone(),
+            None,
+            None,
+            wd.clone(),
+            Some(8),
+            true,
         ),
     ];
     obligations.extend(
         InklingFullStackSiteObligation::tier2_from_counterfactual_pairs(
-            ExoChannel::Fold, &pairs, site(23, 0), FullStackSiteDisposition::Coda, wd.clone(), x_bg.clone(),
-            Some((site(16, 1), FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12), x_neg.clone(), x_bg.clone(), wd)),
-            Some(8), true,
-        ).unwrap()
+            ExoChannel::Fold,
+            &pairs,
+            site(23, 0),
+            FullStackSiteDisposition::Coda,
+            wd.clone(),
+            x_bg.clone(),
+            Some((
+                site(16, 1),
+                FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
+                x_neg.clone(),
+                x_bg.clone(),
+                wd,
+            )),
+            Some(8),
+            true,
+        )
+        .unwrap(),
     );
     let mut base_rb = vec![-0.045_f64; 128];
     base_rb[10..26].fill(-0.0020);
@@ -1282,37 +1909,97 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
         for _ in 0..128 {
             rw_d.extend_from_slice(&rng.randn_vec(d, 0.08));
         }
-        routers.insert(l_idx, (StateMatrix::try_new("rw", 128, d, rw_d).unwrap(), base_rb.clone()));
+        routers.insert(
+            l_idx,
+            (
+                StateMatrix::try_new("rw", 128, d, rw_d).unwrap(),
+                base_rb.clone(),
+            ),
+        );
     }
-    let fs_compiled = compile_inkling_full_stack_exo_manifest(&InklingFullStackExoRecipe::new(d, 64, obligations), Vec::new(), Some(&routers)).unwrap();
-    assert_eq!(fs_compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Coordinator))][&site(15, 0)][0].pass_scale, PASS_SCALE_TELEGRAPH_P12);
-    assert_eq!(fs_compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Implementer))][&site(17, 2)][0].pass_scale, PASS_SCALE_READOUT_P3);
-    assert!(fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::ExoPlan(ExoChannel::Fold))));
-    assert!(fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Fold))));
-    assert!(!fs_compiled.manifest.banks.contains_key(&WireBankKey(CartridgeBank::OrientTrunk)));
-    assert_eq!(WireSiteCartridgeManifestJson::from_json_str(&fs_compiled.manifest.to_json_pretty().unwrap()).unwrap(), fs_compiled.manifest);
+    let fs_compiled = compile_inkling_full_stack_exo_manifest(
+        &InklingFullStackExoRecipe::new(d, 64, obligations),
+        Vec::new(),
+        Some(&routers),
+    )
+    .unwrap();
+    assert_eq!(
+        fs_compiled.manifest.banks
+            [&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Coordinator))][&site(15, 0)][0]
+            .pass_scale,
+        PASS_SCALE_TELEGRAPH_P12
+    );
+    assert_eq!(
+        fs_compiled.manifest.banks
+            [&WireBankKey(CartridgeBank::ExoRole(ExoRoleStance::Implementer))][&site(17, 2)][0]
+            .pass_scale,
+        PASS_SCALE_READOUT_P3
+    );
+    assert!(
+        fs_compiled
+            .manifest
+            .banks
+            .contains_key(&WireBankKey(CartridgeBank::ExoPlan(ExoChannel::Fold)))
+    );
+    assert!(
+        fs_compiled
+            .manifest
+            .banks
+            .contains_key(&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Fold)))
+    );
+    assert!(
+        !fs_compiled
+            .manifest
+            .banks
+            .contains_key(&WireBankKey(CartridgeBank::OrientTrunk))
+    );
+    assert_eq!(
+        WireSiteCartridgeManifestJson::from_json_str(
+            &fs_compiled.manifest.to_json_pretty().unwrap()
+        )
+        .unwrap(),
+        fs_compiled.manifest
+    );
 
     // Law-7 `L23.{4, 39, 56, 122}` Biorthogonal Quartet + `L22.e113` `MXFP8` roundtrip (`tensor_byte_delta == 0`):
     let (base_rw, _) = &routers[&23];
     let x_green = make_cluster(&mut rng, 32, 1);
-    let safe_coords: Vec<usize> = (10..d).filter(|c| !EMPIRICAL_OUTLIER_COORDS.contains(c)).collect();
+    let safe_coords: Vec<usize> = (10..d)
+        .filter(|c| !EMPIRICAL_OUTLIER_COORDS.contains(c))
+        .collect();
     let quartet_rooms: [AlcoveRoomObligation; 4] = std::array::from_fn(|q_idx| {
         let mut wdq = vec![0.0_f64; d];
         wdq[safe_coords[q_idx]] = 1.5;
-        AlcoveRoomObligation::from_verified_alcove(L23_LAW7_QUARTET_ALCOVES[q_idx], make_cluster(&mut rng, 28, 2 + q_idx), wdq)
+        AlcoveRoomObligation::from_verified_alcove(
+            L23_LAW7_QUARTET_ALCOVES[q_idx],
+            make_cluster(&mut rng, 28, 2 + q_idx),
+            wdq,
+        )
     });
     let mut bad_q = quartet_rooms.clone();
     bad_q[0].expert_index = ExpertIndex::try_from(5).unwrap();
     assert!(compile_law7_l23_quartet(&bad_q, &x_green, &x_bg, base_rw, &base_rb).is_err());
-    let quartet = compile_law7_l23_quartet(&quartet_rooms, &x_green, &x_bg, base_rw, &base_rb).unwrap();
+    let quartet =
+        compile_law7_l23_quartet(&quartet_rooms, &x_green, &x_bg, base_rw, &base_rb).unwrap();
     assert!(quartet.audit.law7_passed && quartet.audit.max_off_diagonal_crosstalk_rate == 0.0);
 
     let mut wd_creek = vec![0.0_f64; d];
     wd_creek[safe_coords[4]] = 1.4;
     let creek = compile_biorthogonal_layer_alcoves(
-        LayerIndex::new(22), 64, &[AlcoveRoomObligation::from_verified_alcove(VerifiedQuietAlcove::L22Expert113, make_cluster(&mut rng, 28, 7), wd_creek)],
-        &x_green, &x_bg, base_rw, &base_rb, &StaticRouterOptions::default(),
-    ).unwrap();
+        LayerIndex::new(22),
+        64,
+        &[AlcoveRoomObligation::from_verified_alcove(
+            VerifiedQuietAlcove::L22Expert113,
+            make_cluster(&mut rng, 28, 7),
+            wd_creek,
+        )],
+        &x_green,
+        &x_bg,
+        base_rw,
+        &base_rb,
+        &StaticRouterOptions::default(),
+    )
+    .unwrap();
     let mut all_alcoves = creek.alcoves;
     all_alcoves.extend(quartet.alcoves);
     let alcove_plan = build_inkling_alcove_patch_plan(d, all_alcoves, &[]).unwrap();
@@ -1325,38 +2012,95 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
     let mut raw_tensors = Vec::new();
     for l in [22usize, 23] {
         raw_tensors.extend([
-            (format!("model.llm.layers.{l}.mlp.gate.weight"), Dtype::BF16, vec![128, d], bf16_bytes(base_rw.as_slice())),
-            (format!("model.llm.layers.{l}.mlp.gate.bias"), Dtype::F32, vec![128], f32_bytes(&base_rb)),
-            (format!("model.llm.layers.{l}.mlp.experts.w13_weight"), Dtype::F8_E4M3, vec![128, 128, d], gu_q.clone()),
-            (format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"), Dtype::U8, vec![128, 128, d / 32], gu_sc.clone()),
-            (format!("model.llm.layers.{l}.mlp.experts.w2_weight"), Dtype::F8_E4M3, vec![128, d, 64], dn_q.clone()),
-            (format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"), Dtype::U8, vec![128, d, 2], dn_sc.clone()),
+            (
+                format!("model.llm.layers.{l}.mlp.gate.weight"),
+                Dtype::BF16,
+                vec![128, d],
+                bf16_bytes(base_rw.as_slice()),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.gate.bias"),
+                Dtype::F32,
+                vec![128],
+                f32_bytes(&base_rb),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+                Dtype::F8_E4M3,
+                vec![128, 128, d],
+                gu_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"),
+                Dtype::U8,
+                vec![128, 128, d / 32],
+                gu_sc.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+                Dtype::F8_E4M3,
+                vec![128, d, 64],
+                dn_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"),
+                Dtype::U8,
+                vec![128, d, 2],
+                dn_sc.clone(),
+            ),
         ]);
     }
     write_safetensors_items(&in_dir.join("model.safetensors"), &raw_tensors);
-    let receipt = apply_checkpoint_patch(&in_dir, &out_dir, &alcove_plan.into_patch_plan(&in_dir).unwrap()).unwrap();
+    let receipt = apply_checkpoint_patch(
+        &in_dir,
+        &out_dir,
+        &alcove_plan.into_patch_plan(&in_dir).unwrap(),
+    )
+    .unwrap();
     assert_eq!(receipt.tensor_byte_delta, 0);
     let st_bytes = std::fs::read(out_dir.join("model.safetensors")).unwrap();
     let st = SafeTensors::deserialize(&st_bytes).unwrap();
     let dn_l23 = dequantize_mxfp8_1x32(
-        st.tensor("model.llm.layers.23.mlp.experts.w2_weight").unwrap().data(),
-        st.tensor("model.llm.layers.23.mlp.experts.w2_weight_scale").unwrap().data(),
-    ).unwrap();
+        st.tensor("model.llm.layers.23.mlp.experts.w2_weight")
+            .unwrap()
+            .data(),
+        st.tensor("model.llm.layers.23.mlp.experts.w2_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
     assert_eq!(dn_l23[4 * d * 64], 0.0);
 }
 
 #[test]
 fn inkling_tml_raw_and_hf_skeleton_extraction_unpadded_f8_vocab_and_simulation() {
-    assert_eq!(canonicalize_skeleton_tensor_key("model.llm.attn_res.attn_queries.0").as_deref(), Some("model.layers.1.attention_input.query"));
-    assert_eq!(canonicalize_skeleton_tensor_key("model.llm.attn_res.output_query").as_deref(), Some("model.final_input.query"));
-    assert_eq!(canonicalize_skeleton_tensor_key("model.llm.layers.5.mlp_sconv.weight").as_deref(), Some("model.layers.5.post_mlp_convolution.conv1d.weight"));
-    assert_eq!(canonicalize_skeleton_tensor_key("model.llm.layers.6.controllers.mlp.gain_weight").as_deref(), Some("model.layers.6.mlp_message_gate.message_gate_proj.weight"));
-    assert_eq!(canonicalize_skeleton_tensor_key("model.visual.backbone.layers.0.ln_1.weight"), None);
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.attn_queries.0").as_deref(),
+        Some("model.layers.1.attention_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.output_query").as_deref(),
+        Some("model.final_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.mlp_sconv.weight").as_deref(),
+        Some("model.layers.5.post_mlp_convolution.conv1d.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.6.controllers.mlp.gain_weight")
+            .as_deref(),
+        Some("model.layers.6.mlp_message_gate.message_gate_proj.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.visual.backbone.layers.0.ln_1.weight"),
+        None
+    );
 
     let tmp = tempfile::tempdir().unwrap();
     let ckpt_dir = tmp.path().join("tml_raw_ckpt");
     std::fs::create_dir_all(&ckpt_dir).unwrap();
-    let (d, base_e, moe_inter, unpadded_vocab, padded_vocab) = (64usize, 16usize, 32usize, 120usize, 160usize);
+    let (d, base_e, moe_inter, unpadded_vocab, padded_vocab) =
+        (64usize, 16usize, 32usize, 120usize, 160usize);
     let mut rng = DetRng::new(0x7A12_A404);
     std::fs::write(
         ckpt_dir.join("config.json"),
@@ -1367,63 +2111,185 @@ fn inkling_tml_raw_and_hf_skeleton_extraction_unpadded_f8_vocab_and_simulation()
                 "n_routed_experts": base_e, "num_experts_per_tok": 8, "conv_kernel_size": 4,
                 "vocab_size": padded_vocab, "unpadded_vocab_size": unpadded_vocab
             }
-        }).to_string(),
-    ).unwrap();
+        })
+        .to_string(),
+    )
+    .unwrap();
 
     let mut unembed_f8 = vec![encode_f8_e4m3fn(0.25); unpadded_vocab * d];
-    unembed_f8.extend(std::iter::repeat_n(0x7fu8, (padded_vocab - unpadded_vocab) * d));
+    unembed_f8.extend(std::iter::repeat_n(
+        0x7fu8,
+        (padded_vocab - unpadded_vocab) * d,
+    ));
     let (q_mlp_vec, kv_vec) = (rng.randn_vec(24 * d, 0.25), rng.randn_vec(24 * d, 0.25));
     let mut shard1: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
-        ("model.llm.embed.weight".into(), Dtype::BF16, vec![padded_vocab, d], bf16_bytes(&rng.randn_vec(padded_vocab * d, 0.2))),
-        ("model.llm.unembed.weight".into(), Dtype::F8_E4M3, vec![padded_vocab, d], unembed_f8),
-        ("model.llm.norm.weight".into(), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])),
-        ("model.llm.embed_norm.weight".into(), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])),
-        ("model.llm.attn_res.output_query".into(), Dtype::F32, vec![d], f32_bytes(&rng.randn_vec(d, 0.3))),
-        ("model.llm.middle_cycle_cross_pass_queries".into(), Dtype::F32, vec![24, d], f32_bytes(&q_mlp_vec)),
-        ("model.llm.middle_cycle_cross_pass_kv_queries".into(), Dtype::F32, vec![24, d], f32_bytes(&kv_vec)),
+        (
+            "model.llm.embed.weight".into(),
+            Dtype::BF16,
+            vec![padded_vocab, d],
+            bf16_bytes(&rng.randn_vec(padded_vocab * d, 0.2)),
+        ),
+        (
+            "model.llm.unembed.weight".into(),
+            Dtype::F8_E4M3,
+            vec![padded_vocab, d],
+            unembed_f8,
+        ),
+        (
+            "model.llm.norm.weight".into(),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ),
+        (
+            "model.llm.embed_norm.weight".into(),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ),
+        (
+            "model.llm.attn_res.output_query".into(),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.3)),
+        ),
+        (
+            "model.llm.middle_cycle_cross_pass_queries".into(),
+            Dtype::F32,
+            vec![24, d],
+            f32_bytes(&q_mlp_vec),
+        ),
+        (
+            "model.llm.middle_cycle_cross_pass_kv_queries".into(),
+            Dtype::F32,
+            vec![24, d],
+            f32_bytes(&kv_vec),
+        ),
     ];
     for l in 0..24usize {
         if l < 23 {
             let qr = if (l + 1) % 6 == 5 { 3 } else { 1 };
-            shard1.push((format!("model.llm.attn_res.attn_queries.{l}"), Dtype::F32, if qr == 1 { vec![d] } else { vec![qr, d] }, f32_bytes(&rng.randn_vec(qr * d, 0.3))));
+            shard1.push((
+                format!("model.llm.attn_res.attn_queries.{l}"),
+                Dtype::F32,
+                if qr == 1 { vec![d] } else { vec![qr, d] },
+                f32_bytes(&rng.randn_vec(qr * d, 0.3)),
+            ));
         }
-        shard1.push((format!("model.llm.attn_res.mlp_queries.{l}"), Dtype::F32, vec![d], f32_bytes(&rng.randn_vec(d, 0.3))));
-        shard1.push((format!("model.llm.layers.{l}.mlp_norm.weight"), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])));
-        shard1.push((format!("model.llm.layers.{l}.attn_norm.weight"), Dtype::F32, vec![d], f32_bytes(&vec![1.0; d])));
-        shard1.push((format!("model.llm.layers.{l}.attn_sconv.weight"), Dtype::F32, vec![d, 4], f32_bytes(&rng.randn_vec(d * 4, 0.1))));
-        shard1.push((format!("model.llm.layers.{l}.mlp_sconv.weight"), Dtype::F32, vec![d, 4], f32_bytes(&rng.randn_vec(d * 4, 0.1))));
-        shard1.push((format!("model.llm.layers.{l}.mlp.gate.weight"), Dtype::F32, vec![base_e, d], f32_bytes(&rng.randn_vec(base_e * d, 0.25))));
-        shard1.push((format!("model.llm.layers.{l}.mlp.gate.bias"), Dtype::F32, vec![base_e], f32_bytes(&vec![-0.02; base_e])));
+        shard1.push((
+            format!("model.llm.attn_res.mlp_queries.{l}"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.3)),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.mlp_norm.weight"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.attn_norm.weight"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.attn_sconv.weight"),
+            Dtype::F32,
+            vec![d, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.mlp_sconv.weight"),
+            Dtype::F32,
+            vec![d, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.mlp.gate.weight"),
+            Dtype::F32,
+            vec![base_e, d],
+            f32_bytes(&rng.randn_vec(base_e * d, 0.25)),
+        ));
+        shard1.push((
+            format!("model.llm.layers.{l}.mlp.gate.bias"),
+            Dtype::F32,
+            vec![base_e],
+            f32_bytes(&vec![-0.02; base_e]),
+        ));
     }
     write_safetensors_items(&ckpt_dir.join("model-00001-of-00002.safetensors"), &shard1);
 
     let mut weight_map = serde_json::Map::new();
     for (k, _, _, _) in &shard1 {
-        weight_map.insert(k.clone(), serde_json::json!("model-00001-of-00002.safetensors"));
+        weight_map.insert(
+            k.clone(),
+            serde_json::json!("model-00001-of-00002.safetensors"),
+        );
     }
     for l in 0..24usize {
-        weight_map.insert(format!("model.llm.layers.{l}.mlp.experts.w13_weight"), serde_json::json!("model-00002-of-00002.safetensors"));
-        weight_map.insert(format!("model.llm.layers.{l}.mlp.experts.w2_weight"), serde_json::json!("model-00002-of-00002.safetensors"));
+        weight_map.insert(
+            format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+            serde_json::json!("model-00002-of-00002.safetensors"),
+        );
+        weight_map.insert(
+            format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+            serde_json::json!("model-00002-of-00002.safetensors"),
+        );
     }
-    std::fs::write(ckpt_dir.join("model.safetensors.index.json"), serde_json::json!({ "weight_map": weight_map }).to_string()).unwrap();
+    std::fs::write(
+        ckpt_dir.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
 
     let skel_path = tmp.path().join("tml_raw_skeleton.safetensors");
     let receipt = extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
-    assert_eq!(receipt.vocab_metadata.source_key_layout, SkeletonKeyLayout::TmlRaw);
-    assert_eq!(receipt.vocab_metadata.lm_head_shape, vec![unpadded_vocab, d]);
-    assert_eq!((receipt.num_router_layers, receipt.num_shortconv_kernels, receipt.expert_tensors_skipped), (24, 48, 48));
+    assert_eq!(
+        receipt.vocab_metadata.source_key_layout,
+        SkeletonKeyLayout::TmlRaw
+    );
+    assert_eq!(
+        receipt.vocab_metadata.lm_head_shape,
+        vec![unpadded_vocab, d]
+    );
+    assert_eq!(
+        (
+            receipt.num_router_layers,
+            receipt.num_shortconv_kernels,
+            receipt.expert_tensors_skipped
+        ),
+        (24, 48, 48)
+    );
 
     let skeleton = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
-    let msg_bank = skeleton.reader_query_bank.message_input_queries.as_ref().unwrap();
+    let msg_bank = skeleton
+        .reader_query_bank
+        .message_input_queries
+        .as_ref()
+        .unwrap();
     assert_eq!(msg_bank.nrows(), 48);
     assert!((msg_bank.row(0)[0] - f64::from(q_mlp_vec[0] as f32)).abs() < 1e-6);
 
     let site = LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(0));
-    let causal_q = collect_causal_downstream_queries(&skeleton.reader_query_bank, site, true).unwrap().unwrap();
-    let q_vecs: Vec<Vec<f64>> = (0..causal_q.nrows()).map(|r| causal_q.row(r).to_vec()).collect();
-    let ortho_delta = project_orthogonal_two_pass(&rng.randn_vec(d, 1.0), &q_vecs, &EMPIRICAL_OUTLIER_COORDS, 1e-12).unwrap();
+    let causal_q = collect_causal_downstream_queries(&skeleton.reader_query_bank, site, true)
+        .unwrap()
+        .unwrap();
+    let q_vecs: Vec<Vec<f64>> = (0..causal_q.nrows())
+        .map(|r| causal_q.row(r).to_vec())
+        .collect();
+    let ortho_delta = project_orthogonal_two_pass(
+        &rng.randn_vec(d, 1.0),
+        &q_vecs,
+        &EMPIRICAL_OUTLIER_COORDS,
+        1e-12,
+    )
+    .unwrap();
     let sconv17 = &skeleton.post_mlp_sconv[&17];
-    let w_down: Vec<f64> = (0..d).map(|i| ortho_delta[i] / sconv17.cursor_gain_at(i)).collect();
+    let w_down: Vec<f64> = (0..d)
+        .map(|i| ortho_delta[i] / sconv17.cursor_gain_at(i))
+        .collect();
     let sim_spec = SkeletonSurgerySpec {
         sites: vec![SkeletonSiteAuditSpec {
             label: "L17_p0_tml_raw".into(),
@@ -1451,15 +2317,23 @@ fn inkling_tml_raw_and_hf_skeleton_extraction_unpadded_f8_vocab_and_simulation()
     bad_spec.sites[0].router_bias = Some(-8.0);
     bad_spec.sites[0].w_down = skeleton.reader_query_bank.final_input_query.row(0).to_vec();
     let bad_rep = simulate_surgery_against_skeleton(&skeleton, &bad_spec).unwrap();
-    assert!(!bad_rep.passed && !bad_rep.sites[0].causal_nullspace_passed && bad_rep.sites[0].router_bias_audit.as_ref().unwrap().is_deadlocked);
+    assert!(
+        !bad_rep.passed
+            && !bad_rep.sites[0].causal_nullspace_passed
+            && bad_rep.sites[0]
+                .router_bias_audit
+                .as_ref()
+                .unwrap()
+                .is_deadlocked
+    );
 }
 
 #[test]
 fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append() {
     use portia_compiler_inkling::d1_bundle::merge_episode_d1_bundle_into_root;
     use portia_compiler_inkling::{
-        append_or_upsert_d1_bundle, load_hydrated_d1_bundle, D1AppendBundleRequest,
-        D1IncomingAnchor, D1StatesTensors,
+        D1AppendBundleRequest, D1IncomingAnchor, D1StatesTensors, append_or_upsert_d1_bundle,
+        load_hydrated_d1_bundle,
     };
     use portia_core::exo::{
         D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind, TrajectoryRole,
@@ -1497,11 +2371,11 @@ fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append
     let all_vecs = [
         v_pass.clone(),         // 0: Root single-row KDiv pass
         v_fail.clone(),         // 1: Root single-row KDiv fail
-        v_pass.clone(),         // 2: KDivPreCursor with cloned `v_pass` (must be excluded from bg_idxs!)
-        v_pass.clone(),         // 3: KDiv pass
+        v_pass.clone(), // 2: KDivPreCursor with cloned `v_pass` (must be excluded from bg_idxs!)
+        v_pass.clone(), // 3: KDiv pass
         v_distinct_pre.clone(), // 4: KDivPreCursor with distinct vector
-        v_fail.clone(),         // 5: KDiv fail
-        v_open_bg.clone(),      // 6: TurnOpenThink background
+        v_fail.clone(), // 5: KDiv fail
+        v_open_bg.clone(), // 6: TurnOpenThink background
     ];
     let flat_mlp: Vec<f32> = all_vecs.iter().flat_map(|r| r.iter().copied()).collect();
     let flat_res = flat_mlp.clone();
@@ -1866,8 +2740,8 @@ fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() 
         read_d1_anchors_parquet, read_d1_states_safetensors, validate_d1_bundle_dir,
     };
     use portia_compiler_inkling::{
-        load_hydrated_d1_bundle, resolve_d1_bundle_read_paths, write_d1_bundle, D1AnchorRecord,
-        D1StatesTensors,
+        D1AnchorRecord, D1StatesTensors, load_hydrated_d1_bundle, resolve_d1_bundle_read_paths,
+        write_d1_bundle,
     };
     use portia_core::exo::{D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind};
     use portia_core::{AnchorId, AnchorParent, ExoRoleStance};
@@ -1922,14 +2796,22 @@ fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() 
     // Reading pinned Gen-1 paths after Gen-2 rotation yields self-consistent Gen-1 data:
     let g1_anchors = read_d1_anchors_parquet(&pinned1.anchors_parquet).unwrap();
     let g1_states = read_d1_states_safetensors(&pinned1.states_safetensors).unwrap();
-    assert!(g1_anchors.iter().all(|r| r.effective_h0_pass() == Some(false)));
+    assert!(
+        g1_anchors
+            .iter()
+            .all(|r| r.effective_h0_pass() == Some(false))
+    );
     assert_eq!(g1_states.mlp_in_bf16, s1.mlp_in_bf16);
 
     // Current bundle validates and hydrates Gen-2:
     let rep2 = validate_d1_bundle_dir(&bdir).unwrap();
     assert_eq!(rep2.n_anchors, 4);
     let (g2_anchors, g2_hyd) = load_hydrated_d1_bundle(&bdir).unwrap();
-    assert!(g2_anchors.iter().all(|r| r.effective_h0_pass() == Some(true)));
+    assert!(
+        g2_anchors
+            .iter()
+            .all(|r| r.effective_h0_pass() == Some(true))
+    );
     assert!((g2_hyd.mlp_in_flat[0] - 90.0).abs() < 1e-2);
 
     // Tampering 1 byte in Gen-2 `states.safetensors` fails closed on SHA-256 mismatch:
@@ -1958,19 +2840,19 @@ fn d1_bundle_suite_pinned_generation_manifest_sha256_and_zero_leak_lock_table() 
 #[test]
 fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab_guards() {
     use portia_compiler_inkling::{
-        compile_biorthogonal_layer_alcoves, compile_quiet_alcoves_from_d1_bundle, D1AlcoveOptions, D1AlcoveSelection,
+        AlcoveRoomObligation, D1AlcoveOptions, D1AlcoveSelection, D1AnchorRecord,
+        D1BundleCompileOptions, D1ReadoutCertificate, DiodeTargets, FullStackSiteDisposition,
+        HydratedInklingSkeleton, HydratedLabStatesBundle, InklingFullStackExoRecipe,
+        InklingFullStackSiteObligation, SparseVocabTable, StaticRouterOptions, VerifiedQuietAlcove,
+        VocabIsaCompileOptions, VocabRowSource, compile_biorthogonal_layer_alcoves,
         compile_exo_isa_vocab_patches_multidepth, compile_inkling_from_d1_bundle,
-        compile_inkling_full_stack_exo_manifest, extract_inkling_skeleton,
-        project_embed_to_modula_sphere, project_unembed_to_unit_sphere, AlcoveRoomObligation,
-        D1AnchorRecord, D1BundleCompileOptions, D1ReadoutCertificate, DiodeTargets,
-        FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
-        InklingFullStackExoRecipe, InklingFullStackSiteObligation, SparseVocabTable,
-        StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions, VocabRowSource,
+        compile_inkling_full_stack_exo_manifest, compile_quiet_alcoves_from_d1_bundle,
+        extract_inkling_skeleton, project_embed_to_modula_sphere, project_unembed_to_unit_sphere,
     };
     use portia_core::coords::{LayerIndex, LoopSiteCoord, TokenOffset, VisitIndex};
     use portia_core::exo::{
-        D1AnchorKind, EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, TrajectoryRole,
-        INKLING_UNPADDED_VOCAB_SIZE,
+        D1AnchorKind, EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ExoRoleEnvelope,
+        INKLING_UNPADDED_VOCAB_SIZE, TrajectoryRole,
     };
     use portia_core::{AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, TokenId};
     use safetensors::Dtype;
@@ -2007,12 +2889,42 @@ fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab
     }
     let base_rb = vec![0.0_f64; 16];
     let mut ckpt_items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
-        ("model.llm.embed.weight".into(), Dtype::BF16, vec![256, d], bf16_bytes(&rng.randn_vec(256 * d, 0.2))),
-        ("model.llm.unembed.weight".into(), Dtype::BF16, vec![256, d], bf16_bytes(&rng.randn_vec(256 * d, 0.2))),
-        ("model.llm.norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.0; d])),
-        ("model.llm.embed_norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.0; d])),
-        ("model.final_input.norm.weight".into(), Dtype::BF16, vec![d], bf16_bytes(&vec![1.25; d])),
-        ("model.llm.attn_res.output_query".into(), Dtype::BF16, vec![d], bf16_bytes(&rng.randn_vec(d, 0.2))),
+        (
+            "model.llm.embed.weight".into(),
+            Dtype::BF16,
+            vec![256, d],
+            bf16_bytes(&rng.randn_vec(256 * d, 0.2)),
+        ),
+        (
+            "model.llm.unembed.weight".into(),
+            Dtype::BF16,
+            vec![256, d],
+            bf16_bytes(&rng.randn_vec(256 * d, 0.2)),
+        ),
+        (
+            "model.llm.norm.weight".into(),
+            Dtype::BF16,
+            vec![d],
+            bf16_bytes(&vec![1.0; d]),
+        ),
+        (
+            "model.llm.embed_norm.weight".into(),
+            Dtype::BF16,
+            vec![d],
+            bf16_bytes(&vec![1.0; d]),
+        ),
+        (
+            "model.final_input.norm.weight".into(),
+            Dtype::BF16,
+            vec![d],
+            bf16_bytes(&vec![1.25; d]),
+        ),
+        (
+            "model.llm.attn_res.output_query".into(),
+            Dtype::BF16,
+            vec![d],
+            bf16_bytes(&rng.randn_vec(d, 0.2)),
+        ),
     ];
     for l in 0..24usize {
         if l < 23 {
@@ -2024,15 +2936,60 @@ fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab
                 bf16_bytes(&rng.randn_vec(qr * d, 0.2)),
             ));
         }
-        ckpt_items.push((format!("model.llm.attn_res.mlp_queries.{l}"), Dtype::BF16, vec![d], bf16_bytes(&rng.randn_vec(d, 0.2))));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp_sconv.weight"), Dtype::BF16, vec![d, 4], bf16_bytes(&rng.randn_vec(d * 4, 0.1))));
-        ckpt_items.push((format!("model.llm.layers.{l}.attn_sconv.weight"), Dtype::BF16, vec![d, 4], bf16_bytes(&rng.randn_vec(d * 4, 0.1))));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.gate.weight"), Dtype::BF16, vec![16, d], bf16_bytes(&base_rw)));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.gate.bias"), Dtype::F32, vec![16], f32_bytes(&base_rb)));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w13_weight"), Dtype::F8_E4M3, vec![16, 64, d], gu_q.clone()));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"), Dtype::U8, vec![16, 64, d / 32], gu_sc.clone()));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w2_weight"), Dtype::F8_E4M3, vec![16, d, 32], dn_q.clone()));
-        ckpt_items.push((format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"), Dtype::U8, vec![16, d, 1], dn_sc.clone()));
+        ckpt_items.push((
+            format!("model.llm.attn_res.mlp_queries.{l}"),
+            Dtype::BF16,
+            vec![d],
+            bf16_bytes(&rng.randn_vec(d, 0.2)),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp_sconv.weight"),
+            Dtype::BF16,
+            vec![d, 4],
+            bf16_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.attn_sconv.weight"),
+            Dtype::BF16,
+            vec![d, 4],
+            bf16_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.gate.weight"),
+            Dtype::BF16,
+            vec![16, d],
+            bf16_bytes(&base_rw),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.gate.bias"),
+            Dtype::F32,
+            vec![16],
+            f32_bytes(&base_rb),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+            Dtype::F8_E4M3,
+            vec![16, 64, d],
+            gu_q.clone(),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"),
+            Dtype::U8,
+            vec![16, 64, d / 32],
+            gu_sc.clone(),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+            Dtype::F8_E4M3,
+            vec![16, d, 32],
+            dn_q.clone(),
+        ));
+        ckpt_items.push((
+            format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"),
+            Dtype::U8,
+            vec![16, d, 1],
+            dn_sc.clone(),
+        ));
     }
     write_safetensors_items(&ckpt_dir.join("model.safetensors"), &ckpt_items);
     let skel_path = tmp.path().join("b13_skel.safetensors");
@@ -2416,12 +3373,24 @@ fn astra_b13_strict_predecision_orient_measured_coda_emitted_slot_and_law7_vocab
     let mut se_map = BTreeMap::new();
     let mut su_map = BTreeMap::new();
     for tid in 0..80u32 {
-        se_map.insert(tid, project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap());
-        su_map.insert(tid, project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+        se_map.insert(
+            tid,
+            project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap(),
+        );
+        su_map.insert(
+            tid,
+            project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap(),
+        );
     }
     for tid in 199_998..(INKLING_UNPADDED_VOCAB_SIZE as u32) {
-        se_map.insert(tid, project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap());
-        su_map.insert(tid, project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap());
+        se_map.insert(
+            tid,
+            project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap(),
+        );
+        su_map.insert(
+            tid,
+            project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap(),
+        );
     }
     let sparse_e = SparseVocabTable::try_new(d, INKLING_UNPADDED_VOCAB_SIZE, se_map).unwrap();
     let sparse_u = SparseVocabTable::try_new(d, INKLING_UNPADDED_VOCAB_SIZE, su_map).unwrap();
@@ -2622,14 +3591,14 @@ fn exo_isa_reserved_slots_and_wire_profile_embed_donors() {
 #[test]
 fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_w2_polish_suite() {
     use portia_compiler_inkling::{
+        AlcoveHabitatPolicy, D1AlcoveOptions, D1AlcoveReadout, D1AlcoveSelection,
+        DEFAULT_BEHAVIORAL_QUIET_ALCOVES, DEFAULT_ZENER_FISHER_GATE_POS, HydratedLabStatesBundle,
+        InklingDormantAlcoveSpec, MAX_ZENER_FISHER_GATE_POS, MIN_ZENER_FISHER_GATE_POS,
+        MarginDeficitFit, MarginDeficitSolution, QuietAlcoveObligation, RUNG1_MXFP8_QUIET_ALCOVES,
         compile_quiet_alcoves_from_d1_bundle, compile_upstream_quiet_alcoves,
         fit_two_slot_zener_margin_deficit, quantize_and_polish_mxfp8_w2,
         roundtrip_mxfp8_1x32_row_f32, site_feeds_cross_loop_messages,
-        verify_zener_slot_entry_monotonic_ramp, AlcoveHabitatPolicy, D1AlcoveOptions,
-        D1AlcoveReadout, D1AlcoveSelection, HydratedLabStatesBundle, InklingDormantAlcoveSpec,
-        MarginDeficitFit, MarginDeficitSolution, QuietAlcoveObligation, DEFAULT_BEHAVIORAL_QUIET_ALCOVES,
-        DEFAULT_ZENER_FISHER_GATE_POS, MAX_ZENER_FISHER_GATE_POS, MIN_ZENER_FISHER_GATE_POS,
-        RUNG1_MXFP8_QUIET_ALCOVES,
+        verify_zener_slot_entry_monotonic_ramp,
     };
     use portia_core::exo::{D1AnchorKind, EpisodeH0Verdict, ExoAnchorKind, TrajectoryRole};
     use portia_core::{AnchorId, AnchorParent, TokenOffset};
@@ -2638,7 +3607,11 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
     let def_diode = DiodeTargets::default();
     assert!((def_diode.gate_pos - 3.4).abs() < 1e-12);
     assert_eq!(
-        (MIN_ZENER_FISHER_GATE_POS, DEFAULT_ZENER_FISHER_GATE_POS, MAX_ZENER_FISHER_GATE_POS),
+        (
+            MIN_ZENER_FISHER_GATE_POS,
+            DEFAULT_ZENER_FISHER_GATE_POS,
+            MAX_ZENER_FISHER_GATE_POS
+        ),
         (0.8, 3.4, 4.2)
     );
     assert!(def_diode.verify().is_ok());
@@ -2648,7 +3621,10 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
             min_pos_gate_cv: 0.8_f64.min(ok_g),
             ..DiodeTargets::default()
         };
-        assert!(dt.verify().is_ok(), "gate_pos={ok_g} inside [0.8, 4.2] must verify");
+        assert!(
+            dt.verify().is_ok(),
+            "gate_pos={ok_g} inside [0.8, 4.2] must verify"
+        );
     }
     for bad_g in [0.0, 0.79, 4.21, 7.0, 8.0, f64::NAN] {
         let dt = DiodeTargets {
@@ -2752,13 +3728,48 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
         base_rb[qe] = -0.45;
     }
     let mut items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
-        ("model.embed_tokens.weight".into(), Dtype::BF16, vec![128, d_s], bf16_bytes(&rng.randn_vec(128 * d_s, 0.2))),
-        ("lm_head.weight".into(), Dtype::BF16, vec![128, d_s], bf16_bytes(&rng.randn_vec(128 * d_s, 0.2))),
-        ("model.norm.weight".into(), Dtype::F32, vec![d_s], f32_bytes(&vec![1.0; d_s])),
-        ("model.final_input.query".into(), Dtype::F32, vec![d_s], f32_bytes(&rng.randn_vec(d_s, 0.3))),
-        ("model.message_input.query".into(), Dtype::F32, vec![12, 4, d_s], f32_bytes(&rng.randn_vec(48 * d_s, 0.25))),
-        ("model.layers.23.self_attn.sink_proj.weight".into(), Dtype::F32, vec![16, d_s], f32_bytes(&rng.randn_vec(16 * d_s, 0.2))),
-        ("model.layers.23.self_attn.o_proj.gate_proj.weight".into(), Dtype::F32, vec![64, d_s], f32_bytes(&rng.randn_vec(64 * d_s, 0.2))),
+        (
+            "model.embed_tokens.weight".into(),
+            Dtype::BF16,
+            vec![128, d_s],
+            bf16_bytes(&rng.randn_vec(128 * d_s, 0.2)),
+        ),
+        (
+            "lm_head.weight".into(),
+            Dtype::BF16,
+            vec![128, d_s],
+            bf16_bytes(&rng.randn_vec(128 * d_s, 0.2)),
+        ),
+        (
+            "model.norm.weight".into(),
+            Dtype::F32,
+            vec![d_s],
+            f32_bytes(&vec![1.0; d_s]),
+        ),
+        (
+            "model.final_input.query".into(),
+            Dtype::F32,
+            vec![d_s],
+            f32_bytes(&rng.randn_vec(d_s, 0.3)),
+        ),
+        (
+            "model.message_input.query".into(),
+            Dtype::F32,
+            vec![12, 4, d_s],
+            f32_bytes(&rng.randn_vec(48 * d_s, 0.25)),
+        ),
+        (
+            "model.layers.23.self_attn.sink_proj.weight".into(),
+            Dtype::F32,
+            vec![16, d_s],
+            f32_bytes(&rng.randn_vec(16 * d_s, 0.2)),
+        ),
+        (
+            "model.layers.23.self_attn.o_proj.gate_proj.weight".into(),
+            Dtype::F32,
+            vec![64, d_s],
+            f32_bytes(&rng.randn_vec(64 * d_s, 0.2)),
+        ),
     ];
     for l in 0..24usize {
         if l > 0 {
@@ -2770,12 +3781,39 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
                 f32_bytes(&rng.randn_vec(qr * d_s, 0.25)),
             ));
         }
-        items.push((format!("model.layers.{l}.mlp_input.query"), Dtype::F32, vec![d_s], f32_bytes(&rng.randn_vec(d_s, 0.25))));
-        items.push((format!("model.layers.{l}.post_attention_convolution.conv1d.weight"), Dtype::F32, vec![d_s, 1, 4], f32_bytes(&rng.randn_vec(d_s * 4, 0.1))));
-        let sconv_unit: Vec<f64> = (0..d_s).flat_map(|_| [0.0, 0.0, 0.0, 5.0_f64.sqrt() - 1.0]).collect();
-        items.push((format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"), Dtype::F32, vec![d_s, 1, 4], f32_bytes(&sconv_unit)));
-        items.push((format!("model.layers.{l}.mlp.gate.weight"), Dtype::F32, vec![base_e, d_s], f32_bytes(&rng.randn_vec(base_e * d_s, 0.15))));
-        items.push((format!("model.layers.{l}.mlp.gate.e_score_correction_bias"), Dtype::F32, vec![base_e], f32_bytes(&base_rb)));
+        items.push((
+            format!("model.layers.{l}.mlp_input.query"),
+            Dtype::F32,
+            vec![d_s],
+            f32_bytes(&rng.randn_vec(d_s, 0.25)),
+        ));
+        items.push((
+            format!("model.layers.{l}.post_attention_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d_s, 1, 4],
+            f32_bytes(&rng.randn_vec(d_s * 4, 0.1)),
+        ));
+        let sconv_unit: Vec<f64> = (0..d_s)
+            .flat_map(|_| [0.0, 0.0, 0.0, 5.0_f64.sqrt() - 1.0])
+            .collect();
+        items.push((
+            format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d_s, 1, 4],
+            f32_bytes(&sconv_unit),
+        ));
+        items.push((
+            format!("model.layers.{l}.mlp.gate.weight"),
+            Dtype::F32,
+            vec![base_e, d_s],
+            f32_bytes(&rng.randn_vec(base_e * d_s, 0.15)),
+        ));
+        items.push((
+            format!("model.layers.{l}.mlp.gate.e_score_correction_bias"),
+            Dtype::F32,
+            vec![base_e],
+            f32_bytes(&base_rb),
+        ));
     }
     write_safetensors_items(&ckpt_dir.join("model.safetensors"), &items);
     let skel_path = tmp.path().join("q3_q4_skel.safetensors");
@@ -2830,7 +3868,10 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
 
     // Reject NVFP4 `L18.{e4, e78}` (`layer < 20`) up front across planning, alcove fitting, and D1 bundle selection:
     let dummy_x = StateMatrix::from_rows("dx", &vec![vec![0.2; d_s]; 8]).unwrap();
-    for nvfp4_alcove in [VerifiedQuietAlcove::L18Expert4, VerifiedQuietAlcove::L18Expert78] {
+    for nvfp4_alcove in [
+        VerifiedQuietAlcove::L18Expert4,
+        VerifiedQuietAlcove::L18Expert78,
+    ] {
         let qob = QuietAlcoveObligation::new(nvfp4_alcove, dummy_x.clone(), vec![0.1; d_s]);
         assert!(
             compile_upstream_quiet_alcoves(
@@ -2966,7 +4007,10 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
     .unwrap();
     assert_eq!(default_alcove_out.plan.alcoves.len(), 1);
     assert_eq!(default_alcove_out.plan.alcoves[0].layer_index.get(), 20);
-    assert_eq!(default_alcove_out.plan.alcoves[0].expert_index.as_usize(), 33);
+    assert_eq!(
+        default_alcove_out.plan.alcoves[0].expert_index.as_usize(),
+        33
+    );
     assert!(default_alcove_out.skeleton_simulation.passed);
 
     // Full-width `d = 2304` `quantize_and_polish_mxfp8_w2` test:
@@ -3015,7 +4059,10 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
     );
     let w2_deq = &polish_rec.dequantized_w2_cols[0];
     for &c in &EMPIRICAL_OUTLIER_COORDS {
-        assert_eq!(w2_deq[c], 0.0, "outlier coordinate {c} (incl. d_2027) must remain exact 0.0");
+        assert_eq!(
+            w2_deq[c], 0.0,
+            "outlier coordinate {c} (incl. d_2027) must remain exact 0.0"
+        );
     }
     for r in 0..d_full {
         let rt = roundtrip_mxfp8_1x32_row_f32(&[w2_deq[r]], "test_idempotence").unwrap();
@@ -3025,4 +4072,108 @@ fn rung1_q2_zener_fisher_window_q3_pass_aware_104_reader_nullspace_and_q4_mxfp8_
             "polished w2[{r}] must round-trip bit-identically through safetensors_surgeon 1x32 MXFP8"
         );
     }
+}
+
+#[test]
+fn w0_gadget_linker_public_surface_composes_into_alcove_patch_plan() {
+    use portia_compiler_inkling::{
+        SWA_EXIT_ANTITILT_LAYERS, W0AlcoveTarget, W0AttentionValveMode,
+        W0DirectGeodesicAntitiltOptions, W0JopRouterRepointOptions, W0TwoPortAndOptions,
+        W0VoronoiFrameOptions, build_inkling_alcove_patch_plan_with_l23_antitilt,
+        compile_w0_direct_geodesic_head_antitilt, compile_w0_jop_router_repoint,
+        compile_w0_two_port_and_alcove, synthesize_w0_router_voronoi_frame,
+    };
+    use std::collections::BTreeSet;
+
+    let d = 64usize;
+    let mut rng = DetRng::new(0x7061_D6E7);
+    let rw = rng.randn_mat(128, d, 1.0 / (d as f64).sqrt());
+    let mut rb: Vec<f64> = (0..128)
+        .map(|e| -0.06 + 0.12 * (e as f64 / 128.0))
+        .collect();
+    rb[61] = -0.38;
+
+    let g = rng.unit_vec(d);
+    let u_raw = rng.unit_vec(d);
+    let u = project_orthogonal_two_pass(&u_raw, std::slice::from_ref(&g), &[], 1e-12).unwrap();
+    let u = normalize_unit_vec(&u).unwrap();
+    let readout = rng.unit_vec(d);
+    let antenna = rng.unit_vec(d);
+    let readers: Vec<Vec<f64>> = (0..3).map(|_| rng.unit_vec(d)).collect();
+
+    let (alcove_spec, alcove_audit) = compile_w0_two_port_and_alcove(
+        W0AlcoveTarget::CertifiedDeepVault {
+            layer_index: LayerIndex::new(20),
+            expert_index: ExpertIndex::try_new(61).unwrap(),
+            max_base_bias: -0.25,
+        },
+        &g,
+        &u,
+        &readout,
+        1.5,
+        &rw,
+        &rb,
+        None,
+        &readers,
+        None,
+        Some(&antenna),
+        &W0TwoPortAndOptions::default(),
+    )
+    .expect("2-port AND Species-A vault");
+    assert!(alcove_audit.truth_table_certified);
+    assert!(alcove_audit.target_antenna_dot.unwrap() >= 0.0);
+
+    let (x_bg, vor_rec) = synthesize_w0_router_voronoi_frame(
+        &rw,
+        &rb,
+        &BTreeSet::new(),
+        &[],
+        &W0VoronoiFrameOptions::default(),
+    )
+    .expect("voronoi");
+    assert_eq!(vor_rec.excluded_vault_count, 1);
+
+    let sink_proj = rng.randn_mat(8, d, 0.25);
+    let o_gate_proj = rng.randn_mat(64, d, 0.25);
+    assert_eq!(SWA_EXIT_ANTITILT_LAYERS, [5, 11, 17, 23]);
+    let (l23_valve, l23_rec) = compile_w0_direct_geodesic_head_antitilt(
+        &sink_proj,
+        &o_gate_proj,
+        &rng.unit_vec(d),
+        &x_bg,
+        &[],
+        &W0DirectGeodesicAntitiltOptions {
+            layer_index: 23,
+            target_heads: vec![1, 3],
+            valve_mode: W0AttentionValveMode::CoupledBoth,
+            sink_angle_deg: 2.0,
+            o_gate_angle_deg: 2.0,
+            enforce_unit_sphere: true,
+        },
+    )
+    .expect("L23 valve");
+    assert_eq!(l23_rec.qk_perturbation_l2, 0.0);
+
+    let plan = build_inkling_alcove_patch_plan_with_l23_antitilt(
+        d,
+        vec![alcove_spec],
+        &[],
+        Some(l23_valve.into_surgeon_spec()),
+    )
+    .expect("patch plan");
+    assert_eq!(plan.alcoves.len(), 1);
+    assert!(plan.l23_attention_patch.is_some());
+
+    let (jop_spec, jop_audit) = compile_w0_jop_router_repoint(
+        LayerIndex::new(17),
+        ExpertIndex::try_new(61).unwrap(),
+        &g,
+        Some(&u),
+        &rw,
+        &rb,
+        &W0JopRouterRepointOptions::default(),
+    )
+    .expect("L17 JOP repoint");
+    assert_eq!(jop_spec.layer_index.get(), 17);
+    assert!(jop_audit.jop_certified);
 }

@@ -404,6 +404,28 @@ class _SiblingsRadixStep:
         b_act = len(active_sibs)
         if b_act == 0:
             return [], []
+        eff_model = self.eff_sb.effective_model(self.eng.model, bank=resolved_banks[0])
+        if b_act > 1:
+            groups: dict[int, list[int]] = {}
+            for local_i, b_key in enumerate(resolved_banks):
+                groups.setdefault(id(self.eff_sb.effective_model(self.eng.model, bank=b_key)), []).append(local_i)
+            if len(groups) > 1:
+                caps_out: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(b_act)]
+                ancs_out: list[_CapturedAnchorPayload | None] = [None] * b_act
+                for idxs in groups.values():
+                    sub_caps, sub_ancs = self._step_radix_1tok(
+                        [active_sibs[i] for i in idxs],
+                        [token_ids[i] for i in idxs],
+                        [resolved_banks[i] for i in idxs],
+                        active_steppers=[active_steppers[i] for i in idxs] if active_steppers is not None else None,
+                        passive_steppers=[passive_steppers[i] for i in idxs] if passive_steppers is not None else None,
+                        want_site_capture=want_site_capture,
+                        anchor_mask=[anchor_mask[i] for i in idxs] if anchor_mask is not None else None,
+                    )
+                    for out_i, sc, sa in zip(idxs, sub_caps, sub_ancs, strict=True):
+                        caps_out[out_i] = sc
+                        ancs_out[out_i] = sa
+                return caps_out, ancs_out
         cancel_fn = getattr(self.eng, "_check_slot_cancelled", None)
         if cancel_fn is not None:
             cancel_fn(self.slot_id)
@@ -583,7 +605,7 @@ class _SiblingsRadixStep:
             return v_res
 
         out_pass = _pkg.run_48_visit_pass(
-            self.eff_sb.effective_model(self.eng.model),
+            eff_model,
             inp_batch,
             cache=self.radix_cache,
             use_cache=True,

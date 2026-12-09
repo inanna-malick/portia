@@ -1713,6 +1713,498 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         )
         self.assertIsNotNone(sb_nudge._brakes)
 
+    def test_decoupled_valves_router_repoints_deep_vault_alcoves_and_phase_brakes(self) -> None:
+        from inkling_worker.batching.step_batcher import BatchStepCursor, _SiblingTurn
+        from inkling_worker.sidecar_banks.brakes import _FurnishedExperts, bind_brakes
+
+        model, hf_tok, ll_tok = build_miniature_inkling_components(build_ll_tok=True)
+        d = int(model.config.hidden_size)
+        base_m = int(model.config.intermediate_size)
+        num_exp = int(model.model.layers[20].mlp.gate.weight.shape[0])
+
+        with torch.no_grad():
+            model.model.layers[20].mlp.gate.e_score_correction_bias[1] = -0.25  # exact boundary <= -0.25 (admitted)
+            model.model.layers[21].mlp.gate.e_score_correction_bias[2] = -0.60  # deep vault <= -0.25 (admitted)
+            model.model.layers[22].mlp.gate.e_score_correction_bias[3] = -0.45  # deep vault <= -0.25 (admitted)
+            model.model.layers[20].mlp.gate.e_score_correction_bias[4] = -0.24  # > -0.25 live expert (rejected!)
+            model.model.layers[19].mlp.gate.e_score_correction_bias[1] = -0.80  # L19 outside L20..22 (rejected!)
+            model.model.layers[23].mlp.gate.e_score_correction_bias[1] = -0.80  # L23 outside L20..22 (rejected!)
+
+        stock_state = {
+            k: v.detach().clone()
+            for k, v in list(model.named_parameters()) + list(model.named_buffers())
+        }
+        toks = torch.tensor([[14, 25, 36, 47, 58]], dtype=torch.long)
+        with torch.no_grad():
+            stock_logits = run_48_visit_pass(model, toks).logits
+        assert stock_logits is not None
+
+        # 1a. Decoupled Dual Attention Valves (`SinkOnly` on L02/L05/L07/L11, `OutputGateOnly` on L17/L23):
+        attn2 = model.model.layers[2].self_attn
+        attn5 = model.model.layers[5].self_attn
+        attn7 = model.model.layers[7].self_attn
+        attn23 = model.model.layers[23].self_attn
+        sink_only_braked = bind_brakes(
+            model,
+            {
+                "antitilts": [
+                    {
+                        "layer_index": 2,
+                        "valve_mode": "sink_only",
+                        "sink_proj_rows": {"0": [0.21] * d},
+                    },
+                    {
+                        "layer_index": 5,
+                        "valve_mode": "sink_only",
+                        "sink_proj_rows": {"0": [0.18] * d, "2": [-0.14] * d},
+                    },
+                    {
+                        "layer_index": 7,
+                        "sink_proj_rows": {"1": [-0.17] * d},
+                    },
+                    {
+                        "layer_index": 11,
+                        "sink_proj_rows": {"1": [0.15] * d},
+                        "o_gate_proj_rows": None,
+                    },
+                ]
+            },
+        )
+        self.assertIsNot(sink_only_braked.text_model.layers[2].self_attn.sink_proj, attn2.sink_proj)
+        self.assertIs(sink_only_braked.text_model.layers[2].self_attn.o_proj, attn2.o_proj)
+        self.assertIs(sink_only_braked.text_model.layers[2].self_attn.o_proj.gate_proj, attn2.o_proj.gate_proj)
+        self.assertIsNot(sink_only_braked.text_model.layers[7].self_attn.sink_proj, attn7.sink_proj)
+        self.assertIs(sink_only_braked.text_model.layers[7].self_attn.o_proj.gate_proj, attn7.o_proj.gate_proj)
+        self.assertIsNot(sink_only_braked.text_model.layers[5].self_attn.sink_proj, attn5.sink_proj)
+        self.assertIs(sink_only_braked.text_model.layers[5].self_attn.o_proj, attn5.o_proj)
+        self.assertIs(sink_only_braked.text_model.layers[5].self_attn.o_proj.gate_proj, attn5.o_proj.gate_proj)
+        with torch.no_grad():
+            sink_only_logits = run_48_visit_pass(sink_only_braked, toks).logits
+            l2_only_logits = run_48_visit_pass(
+                bind_brakes(
+                    model,
+                    {"antitilts": [{"layer_index": 2, "valve_mode": "sink_only", "sink_proj_rows": {"0": [0.21] * d}}]},
+                ),
+                toks,
+            ).logits
+        assert sink_only_logits is not None and l2_only_logits is not None
+        self.assertGreater(float((sink_only_logits - stock_logits).abs().max().item()), 1e-6)
+        self.assertGreater(float((l2_only_logits - stock_logits).abs().max().item()), 1e-6)
+
+        gate_only_rows_23 = {
+            str(h * attn23.head_dim + k): [-0.16] * d
+            for h in (1, 3)
+            if h < attn23.num_heads
+            for k in range(attn23.head_dim)
+        }
+        gate_only_braked = bind_brakes(
+            model,
+            {
+                "antitilts": [
+                    {
+                        "layer_index": 23,
+                        "valve_mode": "output_gate_only",
+                        "o_gate_proj_rows": gate_only_rows_23,
+                    },
+                    {
+                        "layer_index": 17,
+                        "sink_proj_rows": None,
+                        "o_gate_proj_rows": {
+                            str(0 * attn23.head_dim + k): [-0.11] * d for k in range(attn23.head_dim)
+                        },
+                    },
+                ]
+            },
+        )
+        self.assertIs(gate_only_braked.text_model.layers[23].self_attn.sink_proj, attn23.sink_proj)
+        self.assertIsNot(gate_only_braked.text_model.layers[23].self_attn.o_proj.gate_proj, attn23.o_proj.gate_proj)
+        with torch.no_grad():
+            gate_only_logits = run_48_visit_pass(gate_only_braked, toks).logits
+        assert gate_only_logits is not None
+        self.assertGreater(float((gate_only_logits - stock_logits).abs().max().item()), 1e-6)
+
+        # 1b. Geodesic SO(d) `geodesic_heads` (`sink_only` on L02, `output_gate_only` on L23, unit sphere & norm-preserving):
+        tangent_vec = [math.sin(0.37 * (i + 1)) for i in range(d)]
+        geo_braked = bind_brakes(
+            model,
+            {
+                "antitilts": [
+                    {
+                        "layer_index": 2,
+                        "valve_mode": "sink_only",
+                        "geodesic_heads": [
+                            {
+                                "head": 0,
+                                "tangent_dir": tangent_vec,
+                                "sink_angle_deg": 2.4,
+                                "enforce_unit_sphere": True,
+                            },
+                            {
+                                "head": 1,
+                                "tangent_dir": tangent_vec,
+                                "sink_angle_deg": 2.1,
+                                "enforce_unit_sphere": False,
+                            },
+                        ],
+                    },
+                    {
+                        "layer_index": 23,
+                        "valve_mode": "output_gate_only",
+                        "geodesic_heads": [
+                            {
+                                "head": 1,
+                                "tangent_dir": tangent_vec,
+                                "o_gate_angle_deg": 2.7,
+                                "enforce_unit_sphere": True,
+                            }
+                        ],
+                    },
+                ]
+            },
+        )
+        geo_l2_attn = geo_braked.text_model.layers[2].self_attn
+        geo_l23_attn = geo_braked.text_model.layers[23].self_attn
+        self.assertIs(geo_l2_attn.o_proj.gate_proj, attn2.o_proj.gate_proj)
+        self.assertIs(geo_l23_attn.sink_proj, attn23.sink_proj)
+        l2_h0_norm = float(torch.linalg.vector_norm(geo_l2_attn.sink_proj.weight[0].double()).item())
+        self.assertAlmostEqual(l2_h0_norm, 1.0, places=6)
+        orig_h1_norm = float(torch.linalg.vector_norm(attn2.sink_proj.weight[1].double()).item())
+        l2_h1_norm = float(torch.linalg.vector_norm(geo_l2_attn.sink_proj.weight[1].double()).item())
+        self.assertAlmostEqual(l2_h1_norm, orig_h1_norm, places=5)
+        t_unit = torch.tensor(tangent_vec, dtype=torch.float64)
+        t_unit = t_unit / torch.linalg.vector_norm(t_unit)
+        # Verify +tangent_dir alignment increased on L02 sink_proj[0] and -tangent_dir alignment increased on L23 gate_proj:
+        orig_s0_hat = attn2.sink_proj.weight[0].double() / torch.linalg.vector_norm(attn2.sink_proj.weight[0].double())
+        new_s0_hat = geo_l2_attn.sink_proj.weight[0].double()
+        self.assertGreater(float(torch.dot(new_s0_hat, t_unit).item()), float(torch.dot(orig_s0_hat, t_unit).item()))
+        lo_23, hi_23 = 1 * attn23.head_dim, 2 * attn23.head_dim
+        gate_norms_23 = torch.linalg.vector_norm(geo_l23_attn.o_proj.gate_proj.weight[lo_23:hi_23].double(), dim=-1)
+        self.assertTrue(torch.allclose(gate_norms_23, torch.ones_like(gate_norms_23), atol=1e-6))
+        orig_g0_hat = attn23.o_proj.gate_proj.weight[lo_23].double() / torch.linalg.vector_norm(
+            attn23.o_proj.gate_proj.weight[lo_23].double()
+        )
+        self.assertLess(
+            float(torch.dot(geo_l23_attn.o_proj.gate_proj.weight[lo_23].double(), t_unit).item()),
+            float(torch.dot(orig_g0_hat, t_unit).item()),
+        )
+        with torch.no_grad():
+            geo_logits = run_48_visit_pass(geo_braked, toks).logits
+        assert geo_logits is not None
+        self.assertGreater(float((geo_logits - stock_logits).abs().max().item()), 1e-6)
+
+        for bad_valve in (
+            {"layer_index": 5},
+            {"layer_index": 5, "sink_proj_rows": None, "o_gate_proj_rows": None},
+            {"layer_index": 5, "sink_proj_rows": {}, "o_gate_proj_rows": None},
+            {"layer_index": 5, "sink_proj_rows": None, "o_gate_proj_rows": {}},
+            {"layer_index": 5, "valve_mode": "unknown_mode", "sink_proj_rows": {"0": [0.1] * d}},
+            {"layer_index": 5, "valve_mode": "output_gate_only", "sink_proj_rows": {"0": [0.1] * d}},
+            {"layer_index": 5, "valve_mode": "coupled_both", "sink_proj_rows": {"0": [0.1] * d}},
+            {
+                "layer_index": 23,
+                "valve_mode": "sink_only",
+                "sink_proj_rows": {"1": [0.1] * d},
+                "o_gate_proj_rows": gate_only_rows_23,
+            },
+            {
+                "layer_index": 23,
+                "valve_mode": "output_gate_only",
+                "o_gate_proj_rows": {"0": [-0.1] * d},  # incomplete head_dim block
+            },
+            {"layer_index": 2, "geodesic_heads": []},
+            {
+                "layer_index": 2,
+                "geodesic_heads": [{"head": 0, "tangent_dir": [0.0] * d, "sink_angle_deg": 2.0}],
+            },
+            {
+                "layer_index": 2,
+                "geodesic_heads": [{"head": 0, "tangent_dir": tangent_vec, "sink_angle_deg": 2.0, "o_gate_angle_deg": 2.0}],
+            },
+            {
+                "layer_index": 2,
+                "valve_mode": "output_gate_only",
+                "geodesic_heads": [{"head": 0, "tangent_dir": tangent_vec, "sink_angle_deg": 2.0}],
+            },
+        ):
+            with self.assertRaises(ValueError):
+                bind_brakes(model, {"antitilts": [bad_valve]})
+
+        # 2. Full-Precision Jump-Table `router_repoints` (`L00..L23`, `0` `_FurnishedExperts` wrapper):
+        repoint_braked = bind_brakes(
+            model,
+            {
+                "router_repoints": [
+                    {"layer_index": 0, "expert_index": 1, "router_row": [0.22] * d},
+                    {
+                        "layer_index": 23,
+                        "expert_index": min(5, num_exp - 1),
+                        "router_row": [-0.19] * d,
+                        "router_bias": -4.5,
+                    },
+                ]
+            },
+        )
+        self.assertIs(repoint_braked.text_model.layers[0].mlp.experts, model.model.layers[0].mlp.experts)
+        self.assertIs(repoint_braked.text_model.layers[23].mlp.experts, model.model.layers[23].mlp.experts)
+        self.assertNotIsInstance(repoint_braked.text_model.layers[0].mlp.experts, _FurnishedExperts)
+        self.assertIs(
+            repoint_braked.text_model.layers[0].mlp.gate.e_score_correction_bias,
+            model.model.layers[0].mlp.gate.e_score_correction_bias,
+        )
+        self.assertAlmostEqual(
+            float(repoint_braked.text_model.layers[23].mlp.gate.e_score_correction_bias[min(5, num_exp - 1)].item()),
+            -4.5,
+            places=5,
+        )
+        with torch.no_grad():
+            repoint_logits = run_48_visit_pass(repoint_braked, toks).logits
+        assert repoint_logits is not None
+        self.assertGreater(float((repoint_logits - stock_logits).abs().max().item()), 1e-6)
+
+        for bad_repoint_spec in (
+            {"router_repoints": [{"layer_index": 24, "expert_index": 0, "router_row": [0.1] * d}]},
+            {"router_repoints": [{"layer_index": -1, "expert_index": 0, "router_row": [0.1] * d}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": num_exp, "router_row": [0.1] * d}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [0.1] * (d - 1)}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [float("nan")] * d}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [True] * d}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [0.1] * d, "router_bias": True}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [0.1] * d, "router_bias": 10.1}]},
+            {"router_repoints": [{"layer_index": 0, "expert_index": 0, "router_row": [0.1] * d, "router_bias": float("inf")}]},
+            {
+                "router_repoints": [
+                    {"layer_index": 3, "expert_index": 1, "router_row": [0.1] * d},
+                    {"layer_index": 3, "expert_index": 1, "router_row": [0.2] * d},
+                ]
+            },
+            {
+                "router_nudges": [{"layer_index": 3, "expert_index": 1, "bias_delta": 0.2}],
+                "router_repoints": [{"layer_index": 3, "expert_index": 1, "router_row": [0.1] * d}],
+            },
+        ):
+            with self.assertRaises(ValueError):
+                bind_brakes(model, bad_repoint_spec)
+
+        # 3. Certified Deep-Vault `MXFP8` Alcoves (`L20..22`, stock `bias <= -0.25`) vs Rejected Live/L19/L23:
+        alc_payload = {"SingleSlot": {"w_gate": [0.12] * d, "w_up": [0.15] * d, "w_down": [0.05] * d}}
+        vault_braked = bind_brakes(
+            model,
+            {
+                "alcoves": [
+                    {"layer_index": 18, "expert_index": 4, "router_row": [0.2] * d, "router_bias": -0.1, "payload": alc_payload},
+                    {"layer_index": 20, "expert_index": 1, "router_row": [0.2] * d, "router_bias": -0.05, "payload": alc_payload},
+                    {"layer_index": 21, "expert_index": 2, "router_row": [0.2] * d, "router_bias": 0.0, "payload": alc_payload},
+                    {"layer_index": 22, "expert_index": 3, "router_row": [0.2] * d, "router_bias": 0.05, "payload": alc_payload},
+                ]
+            },
+        )
+        for l_v in (18, 20, 21, 22):
+            self.assertIsInstance(vault_braked.text_model.layers[l_v].mlp.experts, _FurnishedExperts)
+        with torch.no_grad():
+            vault_logits = run_48_visit_pass(vault_braked, toks).logits
+        assert vault_logits is not None
+        self.assertGreater(float((vault_logits - stock_logits).abs().max().item()), 1e-6)
+
+        for bad_alcove_habitat in ((20, 4), (19, 1), (23, 1)):
+            with self.assertRaisesRegex(ValueError, "unsupported quiet alcove"):
+                bind_brakes(
+                    model,
+                    {
+                        "alcoves": [
+                            {
+                                "layer_index": bad_alcove_habitat[0],
+                                "expert_index": bad_alcove_habitat[1],
+                                "router_row": [0.2] * d,
+                                "router_bias": 0.0,
+                                "payload": alc_payload,
+                            }
+                        ]
+                    },
+                )
+        with self.assertRaises(ValueError):
+            bind_brakes(
+                model,
+                {
+                    "alcoves": [
+                        {"layer_index": 20, "expert_index": 1, "router_row": [0.2] * d, "router_bias": 0.0, "payload": alc_payload}
+                    ],
+                    "router_repoints": [{"layer_index": 20, "expert_index": 1, "router_row": [0.1] * d}],
+                },
+            )
+
+        # 4. Zero-Copy Per-Phase Brake Views (`phase_brakes`) across bank, decode, batch_loop, and radix:
+        with self.assertRaisesRegex(ValueError, "Base"):
+            VisitStepSidecarBank.from_cartridge_manifest(
+                {
+                    "model_id": "thinkingmachines/Inkling-2-Mini",
+                    "base_intermediate_size": base_m,
+                    "widened_slots": 0,
+                    "inkling_brakes": {
+                        "phase_brakes": {
+                            "Base": {"router_nudges": [{"layer_index": 0, "expert_index": 0, "bias_delta": 0.1}]}
+                        }
+                    },
+                },
+                d_model=d,
+                base_m=base_m,
+            )
+
+        phase_cartridge = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": base_m,
+            "widened_slots": 0,
+            "inkling_brakes": {
+                "router_nudges": [{"layer_index": 12, "expert_index": 0, "bias_delta": 0.85}],
+                "phase_brakes": {
+                    "Prefill:ToolObsError": {
+                        "antitilts": [
+                            {
+                                "layer_index": 2,
+                                "valve_mode": "sink_only",
+                                "geodesic_heads": [
+                                    {"head": 0, "tangent_dir": tangent_vec, "sink_angle_deg": 2.5}
+                                ],
+                            }
+                        ]
+                    },
+                    "OrientTrunk": {
+                        "router_repoints": [
+                            {"layer_index": 17, "expert_index": 2, "router_row": [0.31] * d, "router_bias": 0.75}
+                        ]
+                    },
+                    "ExoPayload:edit": {
+                        "antitilts": [
+                            {
+                                "layer_index": 23,
+                                "valve_mode": "output_gate_only",
+                                "geodesic_heads": [
+                                    {"head": 1, "tangent_dir": tangent_vec, "o_gate_angle_deg": 2.6}
+                                ],
+                            }
+                        ]
+                    },
+                    "ModePayload:Write": {
+                        "alcoves": [
+                            {
+                                "layer_index": 20,
+                                "expert_index": 1,
+                                "router_row": [0.28] * d,
+                                "router_bias": 0.25,
+                                "payload": alc_payload,
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+
+        eng = LiveInkling2LoopEngine.from_model_and_tokenizer(
+            model, hf_tok, ll_tokenizer=ll_tok, cartridge_bundle=phase_cartridge, use_compile=False
+        )
+        try:
+            sb = eng.sidecar_bank
+            for b_expect in ("Prefill:ToolObsError", "OrientTrunk", "ExoPayload:edit", "ModePayload:Write"):
+                self.assertEqual(sb.resolve_bank_key(b_expect), b_expect)
+                self.assertIn(b_expect, sb.available_banks)
+            self.assertEqual(sb.resolve_bank_key("Prefill:User"), "Base")
+            self.assertTrue(sb.banks_have_identical_weights("Base", "Prefill:User"))
+
+            phase_keys = ("Base", "Prefill:ToolObsError", "OrientTrunk", "ExoPayload:edit", "ModePayload:Write")
+            eff_models = [sb.effective_model(model, bank=bk) for bk in phase_keys]
+            self.assertIs(sb.effective_model(model), eff_models[0])
+            self.assertEqual(len({id(m) for m in eff_models}), len(phase_keys))
+            for i, bk_a in enumerate(phase_keys):
+                for j, bk_b in enumerate(phase_keys):
+                    self.assertEqual(sb.banks_have_identical_weights(bk_a, bk_b), i == j)
+
+            base_b0 = float(stock_state["model.layers.12.mlp.gate.e_score_correction_bias"][0].item())
+            for eff_m in eff_models:
+                self.assertAlmostEqual(
+                    float(eff_m.text_model.layers[12].mlp.gate.e_score_correction_bias[0].item()),
+                    base_b0 + 0.85,
+                    places=5,
+                )
+
+            prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 31, 32, 33, TOK_END_MESSAGE]
+            prompt_t = torch.tensor([prompt_ids], dtype=torch.long)
+            prefill_logits_by_phase: dict[str, torch.Tensor] = {}
+            consume_logits_by_phase: dict[str, torch.Tensor] = {}
+            for bk in phase_keys:
+                s_ref = f"ref_{bk}"
+                s_bat = f"bat_{bk}"
+                eng.prefill(bk, token_batches=[prompt_ids], slot_id=s_ref, reset_kv=True)
+                with torch.no_grad():
+                    direct_pf = run_48_visit_pass(sb.effective_model(model, bank=bk), prompt_t).logits
+                assert direct_pf is not None
+                pf_l = eng._kv_slots[s_ref].last_logits
+                assert pf_l is not None
+                self.assertLess(float((pf_l - direct_pf[0, -1].float()).abs().max().item()), 1e-5)
+                prefill_logits_by_phase[bk] = pf_l.clone()
+
+                eng.prefill("Base", token_batches=[prompt_ids], slot_id=s_bat, reset_kv=True)
+                eng.prefill("Base", token_batches=[prompt_ids], slot_id=s_ref, reset_kv=True)
+                eng.consume_token(bk, 61, slot_id=s_ref)
+                c_l = eng._kv_slots[s_ref].last_logits
+                assert c_l is not None
+                consume_logits_by_phase[bk] = c_l.clone()
+
+            for bk_other in ("Prefill:ToolObsError", "OrientTrunk", "ExoPayload:edit", "ModePayload:Write"):
+                self.assertGreater(
+                    float((prefill_logits_by_phase[bk_other] - prefill_logits_by_phase["Base"]).abs().max().item()),
+                    1e-6,
+                )
+                self.assertGreater(
+                    float((consume_logits_by_phase[bk_other] - consume_logits_by_phase["Base"]).abs().max().item()),
+                    1e-6,
+                )
+
+            bat_results = eng.step_batcher.step_decode_batch(
+                [
+                    BatchStepCursor(slot=eng._kv_slots[f"bat_{bk}"], token_id=61, resolved_bank=bk)
+                    for bk in phase_keys
+                ]
+            )
+            for idx_b, bk in enumerate(phase_keys):
+                self.assertLess(
+                    float((bat_results[idx_b].logits_1d - consume_logits_by_phase[bk]).abs().max().item()),
+                    1e-5,
+                )
+
+            eng.prefill("Base", token_batches=[prompt_ids], slot_id="radix_base", reset_kv=True)
+            turn = _SiblingTurn()
+            turn.batcher = eng.step_batcher
+            turn.req = {
+                "k_siblings": 2,
+                "stem_tokens": 4,
+                "effort": 0.5,
+                "base_turn": {
+                    "kv_slot": "radix_base",
+                    "effort": 0.5,
+                    "allow_unpatched_exo_isa": True,
+                    "branches": [
+                        {"channel": "edit", "payload_bank": "ExoPayload:edit"},
+                        {"channel": "read", "payload_bank": "ExoPayload:read"},
+                    ],
+                },
+            }
+            turn.default_kv_slot = "radix_base"
+            turn.prepare()
+            turn.open_radix()
+            turn._step_radix_1tok([0, 1], [61, 61], ["OrientTrunk", "ExoPayload:edit"])
+            self.assertLess(
+                float((turn.cur_logits[0] - consume_logits_by_phase["OrientTrunk"]).abs().max().item()),
+                1e-5,
+            )
+            self.assertLess(
+                float((turn.cur_logits[1] - consume_logits_by_phase["ExoPayload:edit"]).abs().max().item()),
+                1e-5,
+            )
+        finally:
+            eng.close()
+
+        for k, v in list(model.named_parameters()) + list(model.named_buffers()):
+            self.assertTrue(torch.equal(v, stock_state[k]), f"stock drift in {k}")
+
 
 if __name__ == "__main__":
     unittest.main()

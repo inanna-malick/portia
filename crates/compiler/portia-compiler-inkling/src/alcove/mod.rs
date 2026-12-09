@@ -5,26 +5,26 @@
 //! `.safetensors` export (`CLEAN_WINS_LEDGER.md`, `Plates 36–41`).
 
 use super::jacobian::{
+    InklingReaderQueryBank, MIN_STATIC_SCONV_CURSOR_GAIN, ShortConvWeights,
     collect_causal_downstream_queries, merge_outlier_coords_with_empirical,
     project_orthogonal_two_pass, sigmoid_f64, site_feeds_cross_loop_messages, softcapped_swiglu,
-    InklingReaderQueryBank, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 use super::router_and_diode::{
-    effective_bg_logit_ceiling_against_tau8, kth_largest, select_strict_open_window_bias,
-    simulate_inkling_topk_router, slice_rows, solve_shrinkage_fisher_gate, solve_up_vector,
-    split_spherical_subcones, DeadlockedRouterBiasError, DiodeTargets, RouterSlotDisposition,
-    StaticRouterOptions, QUIET_ALCOVE_BG_LOGIT_CEILING,
+    DeadlockedRouterBiasError, DiodeTargets, QUIET_ALCOVE_BG_LOGIT_CEILING, RouterSlotDisposition,
+    StaticRouterOptions, effective_bg_logit_ceiling_against_tau8, kth_largest,
+    select_strict_open_window_bias, simulate_inkling_topk_router, slice_rows,
+    solve_shrinkage_fisher_gate, solve_up_vector, split_spherical_subcones,
 };
-use super::{InklingCompilerError, INKLING_MOE_INTERMEDIATE_SIZE};
+use super::{INKLING_MOE_INTERMEDIATE_SIZE, InklingCompilerError};
 use portia_arch::wire::WireVocabChannelPatchJson;
 use portia_core::{ExpertIndex, LayerIndex, LoopSiteCoord};
-use portia_numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-pub use safetensors_surgeon::inkling::{
-    verify_modula_vocab_patch_norms, AlcoveRouterBiasGate, InklingAlcovePatchPlan,
-    InklingAlcovePayload, InklingDormantAlcoveSpec, L23AttentionGeodesicPatchSpec,
-    VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES, UPSTREAM_QUIET_ALCOVES,
-};
+use portia_numerics::{StateMatrix, dot_f64, l2_norm, normalize_unit_vec};
 use safetensors_surgeon::VocabRowPatchSpec;
+pub use safetensors_surgeon::inkling::{
+    AlcoveRouterBiasGate, InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
+    L23_LAW7_QUARTET_ALCOVES, L23AttentionGeodesicPatchSpec, UPSTREAM_QUIET_ALCOVES,
+    VerifiedQuietAlcove, verify_modula_vocab_patch_norms,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -167,22 +167,24 @@ pub struct CompiledBiorthogonalLayerAlcoves {
 
 mod mxfp8;
 pub use mxfp8::{
-    dequantize_mxfp8_alcove_payload_cols, extract_skeleton_protected_unembed_rows,
-    is_mxfp8_expert_layer, is_nvfp4_expert_layer, mxfp8_dequant_nullspace_tol,
-    quantize_and_polish_mxfp8_w2, roundtrip_mxfp8_1x32_row_f32, Mxfp8W2PolishReceipt,
     DEFAULT_MXFP8_W2_POLISH_SWEEPS, INKLING_MXFP8_CODA_END_LAYER, INKLING_MXFP8_EXPERT_START_LAYER,
+    Mxfp8W2PolishReceipt, dequantize_mxfp8_alcove_payload_cols,
+    extract_skeleton_protected_unembed_rows, is_mxfp8_expert_layer, is_nvfp4_expert_layer,
+    mxfp8_dequant_nullspace_tol, quantize_and_polish_mxfp8_w2, roundtrip_mxfp8_1x32_row_f32,
 };
 mod router;
 use router::compile_in_place_alcove_router_row;
 mod biorthogonal;
 pub use biorthogonal::{compile_biorthogonal_layer_alcoves, compile_law7_l23_quartet};
 mod quiet;
-pub use quiet::{compile_upstream_quiet_alcoves, QuietAlcoveObligation};
+pub use quiet::{QuietAlcoveObligation, compile_upstream_quiet_alcoves};
 mod antitilt;
 pub use antitilt::{
-    compile_l23_geodesic_copy_head_antitilt, L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt,
+    L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt, compile_l23_geodesic_copy_head_antitilt,
 };
 mod patch_plan;
 pub use patch_plan::{
     build_inkling_alcove_patch_plan, build_inkling_alcove_patch_plan_with_l23_antitilt,
 };
+mod w0_gadget;
+pub use w0_gadget::*;
