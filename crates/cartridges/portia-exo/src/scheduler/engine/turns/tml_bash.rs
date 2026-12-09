@@ -15,7 +15,6 @@ pub(super) struct TmlNativeBashDispatched {
     pub(super) termination: portia_core::exo::ExoTurnTerminationKind,
     pub(super) parsed_call_opt: Option<ExoToolCall>,
     pub(super) tool_outcome: ExoToolOutcome,
-    pub(super) splice_for_tape: Option<(SpliceKvSlotDemand, SpliceKvSlotReply)>,
     pub(super) obs_tokens_for_tape: Option<Vec<u32>>,
 }
 
@@ -264,7 +263,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     termination,
                     parsed_call_opt: None,
                     tool_outcome,
-                    splice_for_tape: None,
                     obs_tokens_for_tape,
                 })
             }
@@ -390,7 +388,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             termination,
                             parsed_call_opt: Some(call_val),
                             tool_outcome,
-                            splice_for_tape: None,
                             obs_tokens_for_tape: None,
                         })
                     }
@@ -464,7 +461,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             termination,
                             parsed_call_opt: Some(call_val),
                             tool_outcome,
-                            splice_for_tape: None,
                             obs_tokens_for_tape: Some(obs_tokens.as_slice().to_vec()),
                         })
                     }

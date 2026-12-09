@@ -36,12 +36,6 @@ def _is_commit_snapshot_id(snapshot_id: str) -> bool:
     )
 
 
-def _is_watermark_snapshot_id(snapshot_id: str) -> bool:
-    """Auto-detect single moving watermark snapshots (`watermark_*`, `*_watermark_*`)."""
-    low = str(snapshot_id).strip().lower()
-    return low.startswith("watermark_") or "_watermark_" in low
-
-
 def create_inkling_loop_cache(
     text_config: Any,
     *,
@@ -362,11 +356,9 @@ class TurnBoundarySnapshotStore:
         )
         self.pin_memory = bool(pin_memory)
         self._snapshots: OrderedDict[str, TurnBoundarySnapshot] = OrderedDict()
-        self._watermark_snapshot_id: str | None = None
 
     def clear(self) -> None:
         self._snapshots.clear()
-        self._watermark_snapshot_id = None
 
     def __len__(self) -> int:
         return len(self._snapshots)
@@ -491,7 +483,6 @@ class TurnBoundarySnapshotStore:
                 omit_kv=bool(snap.omit_kv),
                 pinned=bool(snap.pinned),
             )
-        out._watermark_snapshot_id = self._watermark_snapshot_id
         return out
 
     def pin_snapshot(self, snapshot_id: str) -> bool:
@@ -691,15 +682,7 @@ class TurnBoundarySnapshotStore:
         sid = str(snapshot_id).strip()
         if not sid:
             raise ValueError("snapshot_id must be non-empty")
-        if _is_watermark_snapshot_id(sid):
-            eff_pinned = True if pinned is None else bool(pinned)
-            if eff_pinned:
-                prev_wm = self._watermark_snapshot_id
-                if prev_wm is not None and prev_wm != sid and not _is_commit_snapshot_id(prev_wm):
-                    self.unpin_snapshot(prev_wm)
-                self._watermark_snapshot_id = sid
-        else:
-            eff_pinned = _is_commit_snapshot_id(sid) if pinned is None else bool(pinned)
+        eff_pinned = _is_commit_snapshot_id(sid) if pinned is None else bool(pinned)
         snap = self._build_snapshot_object(
             sid,
             cache_state,

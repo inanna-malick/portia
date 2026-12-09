@@ -181,7 +181,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 tml_disp.scheduler_turn_outcome,
                 None,
                 None,
-                tml_disp.splice_for_tape,
+                None,
                 None,
                 tml_disp.parsed_call_opt,
                 tml_disp.tool_outcome,

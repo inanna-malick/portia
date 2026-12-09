@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from .. import engine as _pkg
-from ..kv_snapshots import _is_watermark_snapshot_id
 
 from typing import Any
 
@@ -487,17 +486,9 @@ class _SnapshotReplay:
             else:
                 post_prefix_rep = rep_pairs
 
-            has_explicit_new_suffix = "new_suffix_start_token" in raw_splice
             if new_suffix_start >= prefix_unchanged and len(post_prefix_rep) == expected_mid_len:
                 middle_pairs = post_prefix_rep
                 tail_pairs = old_pairs[old_suffix_start:]
-            elif (
-                has_explicit_new_suffix
-                and new_suffix_start >= prefix_unchanged
-                and len(post_prefix_rep) > expected_mid_len
-            ):
-                middle_pairs = post_prefix_rep[:expected_mid_len]
-                tail_pairs = post_prefix_rep[expected_mid_len:]
             else:
                 old_cand_tail = old_pairs[old_suffix_start:]
                 common_tail = sum(
@@ -517,27 +508,13 @@ class _SnapshotReplay:
             tail_len = len(tail_pairs)
             collar_eff = collar_req if collar_req > 0 else _pkg.INKLING_COLLAR_TOKENS
             prefix_recomputed = _restore_prefix(prefix_unchanged)
+            for b_key, c_ids in _pkg.coalesce_bank_token_pairs([*middle_pairs, *tail_pairs]):
+                self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
+
+            self._save_auto_boundary_snapshot(slot)
             post_snap = req.get("save_post_splice_snapshot")
-            post_snap_id = str(post_snap).strip() if post_snap is not None else ""
-            is_wm_check = getattr(_pkg, "_is_watermark_snapshot_id", _is_watermark_snapshot_id)
-            if post_snap_id and is_wm_check(post_snap_id):
-                for b_key, c_ids in _pkg.coalesce_bank_token_pairs(middle_pairs):
-                    self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
-                if tail_pairs:
-                    slot.snapshots.save_snapshot(f"{post_snap_id}__pre_tail", slot)
-                    for b_key, c_ids in _pkg.coalesce_bank_token_pairs(tail_pairs):
-                        self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
-                    self._save_auto_boundary_snapshot(slot)
-                    slot.snapshots.save_snapshot(post_snap_id, slot, pinned=False)
-                else:
-                    self._save_auto_boundary_snapshot(slot)
-                    slot.snapshots.save_snapshot(post_snap_id, slot)
-            else:
-                for b_key, c_ids in _pkg.coalesce_bank_token_pairs([*middle_pairs, *tail_pairs]):
-                    self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
-                self._save_auto_boundary_snapshot(slot)
-                if post_snap_id:
-                    slot.snapshots.save_snapshot(post_snap_id, slot)
+            if post_snap is not None and str(post_snap).strip():
+                slot.snapshots.save_snapshot(str(post_snap), slot)
 
             seq_after = int(slot.cache.get_seq_length()) if slot.cache is not None else 0
             collar_recomputed = min(collar_eff, tail_len) if tail_len > 0 else min(collar_eff, prefix_unchanged)

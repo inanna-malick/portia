@@ -1416,16 +1416,17 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
                         cloned_lyr.conv_states[s_idx].data_ptr(), donor_lyr.conv_states[s_idx].data_ptr()
                     )
 
-        # Run a `6`-pass (`84`-visit) step via `PORTIA_INKLING_LOOP_PASSES=6` env override:
+        # Run a `6`-pass (`84`-visit) step via explicit `topology=topo_6`:
         visits_6p: list[int] = []
         cache_slots_6p: list[int] = []
         step_2tok = torch.tensor([[51, 62]], dtype=torch.long)
-        with mock.patch.dict(os.environ, {"PORTIA_INKLING_LOOP_PASSES": "6"}), torch.no_grad():
+        with torch.no_grad():
             out_6p = run_48_visit_pass(
                 model,
                 step_2tok,
                 cache=cache,
                 use_cache=True,
+                topology=topo_6,
                 visit_observer=lambda v_i, _h, tr: (visits_6p.append(v_i), cache_slots_6p.append(tr.cache_layer_idx)),
             )
         assert out_6p.logits is not None

@@ -9,10 +9,6 @@ from typing import Any
 import torch
 
 from ..gpu_deflator import GpuVisit41DeflationStepper
-from ..tml_native_tools import (
-    apply_read_echopraxia_spring_inplace,
-    resolve_active_read_echopraxia_spring,
-)
 from .batch_loop import BatchStepResult
 from .capture import _CapturedAnchorPayload
 from worker_common.banks import LoopSiteKey
@@ -299,14 +295,8 @@ class _OptionCOrient:
             think_pieces: list[str] = []
             saw_end_orient = self.max_orient_tokens == 0
             want_mid_anchor = self.need_anchors and "cot_mid_realization" in self.parsed_anchor_kinds
-            read_spring = resolve_active_read_echopraxia_spring(
-                self.eng, self.req, self.slot.session_token_ids[: self.seq_len_before]
-            )
-            for step_idx in range(self.max_orient_tokens):
+            for _ in range(self.max_orient_tokens):
                 t_logits = self.slot.last_logits.detach().float().clone()
-                apply_read_echopraxia_spring_inplace(
-                    t_logits, step_idx=step_idx, spring=read_spring, tok_end_message=TOK_END_MESSAGE
-                )
                 t_tid = _sample_markdown_token(
                     self.eng, self.thinking_matcher, t_logits, self.slot.bitmask_slot_idx,
                     self.generator, self.temperature, self.min_p, TOK_END_MESSAGE,
@@ -445,9 +435,6 @@ class _SiblingsOrient:
                 if self.is_tml_native_bash
                 else [self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK) for _ in self.all_sibs]
             )
-            sib_read_spring = resolve_active_read_echopraxia_spring(
-                self.eng, self, self.slot.session_token_ids[: self.shared_prefix_seq_len]
-            )
             # Forward `TOK_MESSAGE_MODEL` once across all `K` siblings (`[K, 1, D]`):
             self._step_radix_1tok(
                 self.all_sibs,
@@ -514,11 +501,8 @@ class _SiblingsOrient:
                     if self.want_digest_anchor:
                         self.captured_anchors_per_sib[k][_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open_list[0]
 
-                for step_idx in range(eff_stem):
+                for _ in range(eff_stem):
                     t_logits = self.cur_logits[k].clone()
-                    apply_read_echopraxia_spring_inplace(
-                        t_logits, step_idx=step_idx, spring=sib_read_spring, tok_end_message=TOK_END_MESSAGE
-                    )
                     t_tid = _sample_markdown_token(
                         self.eng, self.thinking_matchers[k], t_logits, k,
                         self.generators[k], self.temperature, self.min_p, TOK_END_MESSAGE,
@@ -557,7 +541,7 @@ class _SiblingsOrient:
                     )
 
             # ── Stage B Part 1: Batched `[B <= K, 1, D]` remaining OrientThinking + Beat 2 Lookahead ──
-            for step_idx in range(eff_stem, self.max_orient_tokens):
+            for _ in range(eff_stem, self.max_orient_tokens):
                 active_orient = [k for k in range(self.k_siblings) if not saw_end_orient[k]]
                 if not active_orient:
                     break
@@ -565,9 +549,6 @@ class _SiblingsOrient:
                 fwd_tids: list[int] = []
                 for k in active_orient:
                     t_logits = self.cur_logits[k].clone()
-                    apply_read_echopraxia_spring_inplace(
-                        t_logits, step_idx=step_idx, spring=sib_read_spring, tok_end_message=TOK_END_MESSAGE
-                    )
                     t_tid = _sample_markdown_token(
                         self.eng, self.thinking_matchers[k], t_logits, k,
                         self.generators[k], self.temperature, self.min_p, TOK_END_MESSAGE,

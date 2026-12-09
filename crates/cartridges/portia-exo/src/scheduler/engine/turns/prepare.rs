@@ -63,20 +63,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
             })?;
             spec.kv_slot = Some(node.kv_slot.clone());
-            let eff_notebook = node.episode.tml_notebook.effective();
-            let use_moving_watermark = node.episode.wire_profile
-                == portia_core::exo::ExoWireProfile::TmlNativeTools
-                && eff_notebook.decay_aged_reads_to_skeleton
-                && !super::tml_notebook::tree_has_unfolded_eligible_read(
-                    &node.episode.context_tree,
-                    &eff_notebook,
-                );
-            let pre_snap_name = if use_moving_watermark {
-                format!("{}_watermark_pre_t{t_u32}", node.kv_slot)
-            } else {
-                format!("{}_pre_t{t_u32}", node.kv_slot)
-            };
-            spec.save_pre_turn_snapshot = Some(SnapshotId::new(pre_snap_name));
+            spec.save_pre_turn_snapshot =
+                Some(SnapshotId::new(format!("{}_pre_t{t_u32}", node.kv_slot)));
             spec.save_post_turn_snapshot = None;
             let mut pre_ep = node.episode.clone();
             pre_ep.pending_turn_actuation = None;

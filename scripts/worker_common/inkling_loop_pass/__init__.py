@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 import copy
-import dataclasses
 from dataclasses import dataclass
 import importlib.util
 import math

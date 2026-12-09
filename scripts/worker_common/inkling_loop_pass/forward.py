@@ -11,9 +11,7 @@ from . import (
     SimpleNamespace,
     VisitCallContext,
     VisitStepTrace,
-    dataclasses,
     math,
-    os,
     torch,
 )
 
@@ -108,17 +106,7 @@ def run_48_visit_pass(
     backbone = _pkg.unwrap_inkling_text_backbone(model_or_backbone)
     text_model = backbone.text_model
     text_config = backbone.text_config
-    if topology is not None:
-        topo = topology
-    else:
-        topo = _pkg.RecurrentLoopTopology.from_text_config(text_config)
-        env_passes = os.environ.get("PORTIA_INKLING_LOOP_PASSES", "").strip()
-        if env_passes:
-            if not env_passes.isascii() or not env_passes.isdigit() or int(env_passes) not in (1, 3, 6):
-                raise ValueError(
-                    f"PORTIA_INKLING_LOOP_PASSES must be '1', '3', or '6', got {env_passes!r}"
-                )
-            topo = dataclasses.replace(topo, loop_passes=int(env_passes))
+    topo = topology if topology is not None else _pkg.RecurrentLoopTopology.from_text_config(text_config)
 
     if inputs_embeds is None:
         assert input_ids is not None

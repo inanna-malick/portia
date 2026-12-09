@@ -189,7 +189,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     termination,
                     parsed_call_opt: None,
                     tool_outcome,
-                    splice_for_tape: None,
                     obs_tokens_for_tape,
                 })
             }
@@ -202,7 +201,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 let tool_name = tool_kind.as_tool_name();
                 let exo_channel = call.exo_channel();
 
-                let (parsed_call_opt, mut tool_outcome) = if !legal_now.contains(exo_channel) {
+                let (parsed_call_opt, tool_outcome) = if !legal_now.contains(exo_channel) {
                     (
                         None,
                         ExoToolOutcome::ModelError {
@@ -331,29 +330,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     }
                 };
 
-                let eff_notebook = self
-                    .nodes
-                    .get(actor_id)
-                    .map(|n| n.episode.tml_notebook.effective())
-                    .unwrap_or_default();
-
-                if eff_notebook.trim_crash_tracebacks
-                    && matches!(parsed_call_opt, Some(ExoToolCall::Bash(_)))
-                {
-                    if let ExoToolOutcome::Ok {
-                        ref mut rendered_wire_body,
-                        exit_code: Some(code),
-                        ..
-                    } = tool_outcome
-                    {
-                        if code != 0 {
-                            let norm = normalize_exo_wire_body(rendered_wire_body);
-                            *rendered_wire_body =
-                                super::tml_notebook::trim_crash_traceback_observation(&norm);
-                        }
-                    }
-                }
-
                 let obs_body = match &tool_outcome {
                     ExoToolOutcome::Ok {
                         rendered_wire_body, ..
@@ -390,82 +366,28 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     obs_tokens.clone(),
                     obs_bank,
                 )?;
-
-                let planned_decay = if eff_notebook.decay_aged_reads_to_skeleton {
-                    let before_tree = self
-                        .nodes
-                        .get(actor_id)
-                        .map(|n| n.episode.context_tree.clone())
-                        .ok_or_else(|| SchedulerError::UnknownActor {
-                            actor: actor_id.clone(),
-                        })?;
-                    super::tml_notebook::try_plan_aged_read_batch_decay(
-                        &before_tree,
-                        &rec,
-                        kv_slot,
-                        turn_id,
-                        &eff_notebook,
-                        self.bpe_encoder.as_ref(),
-                    )?
+                if let Some(node) = self.nodes.get_mut(actor_id) {
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                    node.episode.consecutive_format_errors = 0;
+                    node.episode.tml_bash_terminal = false;
                 } else {
-                    None
-                };
+                    return Err(SchedulerError::UnknownActor {
+                        actor: actor_id.clone(),
+                    });
+                }
 
-                let (splice_for_tape, obs_tokens_for_tape) = if let Some(decay) = planned_decay {
-                    worker.select_kv_slot(kv_slot.as_str());
-                    let splice_out = worker.splice_kv_slot(
-                        decay.splice_plan.wire_spec,
-                        decay.splice_plan.replacement_spans.clone(),
-                        Some(decay.fold_snap.clone()),
-                    )?;
-                    if let Some(node) = self.nodes.get_mut(actor_id) {
-                        node.episode.context_tree = decay.after_tree;
-                        node.episode.consecutive_format_errors = 0;
-                        node.episode.tml_bash_terminal = false;
-                    } else {
-                        return Err(SchedulerError::UnknownActor {
-                            actor: actor_id.clone(),
-                        });
-                    }
-                    (
-                        Some((
-                            SpliceKvSlotDemand {
-                                splice: decay.splice_plan.wire_spec,
-                                replacement_spans: decay.splice_plan.replacement_spans,
-                                save_post_splice_snapshot: Some(decay.fold_snap),
-                            },
-                            SpliceKvSlotReply {
-                                receipt: splice_out.receipt,
-                                seq_len_after: splice_out.seq_len_after,
-                            },
-                        )),
-                        None,
-                    )
-                } else {
-                    if let Some(node) = self.nodes.get_mut(actor_id) {
-                        node.episode.context_tree.children.push(RoseTree {
-                            label: ContextNode::TurnRecord(Box::new(rec)),
-                            children: Vec::new(),
-                        });
-                        node.episode.consecutive_format_errors = 0;
-                        node.episode.tml_bash_terminal = false;
-                    } else {
-                        return Err(SchedulerError::UnknownActor {
-                            actor: actor_id.clone(),
-                        });
-                    }
-
-                    worker.select_kv_slot(kv_slot.as_str());
-                    prefill_framed_tokens_or_fallback(
-                        worker,
-                        obs_bank,
-                        PenOwner::HarnessPen,
-                        &obs_tokens,
-                        fallback_wire,
-                        KvPrefillDisposition::AppendIntraTurnKv,
-                    )?;
-                    (None, Some(obs_tokens.as_slice().to_vec()))
-                };
+                worker.select_kv_slot(kv_slot.as_str());
+                prefill_framed_tokens_or_fallback(
+                    worker,
+                    obs_bank,
+                    PenOwner::HarnessPen,
+                    &obs_tokens,
+                    fallback_wire,
+                    KvPrefillDisposition::AppendIntraTurnKv,
+                )?;
 
                 let termination = if thinking_budget_forced {
                     ExoTurnTerminationKind::ThinkingBudgetForced
@@ -480,8 +402,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     termination,
                     parsed_call_opt,
                     tool_outcome,
-                    splice_for_tape,
-                    obs_tokens_for_tape,
+                    obs_tokens_for_tape: Some(obs_tokens.as_slice().to_vec()),
                 })
             }
             ClassifiedTmlNativeToolsTurn::FinalTextResponse {
@@ -560,7 +481,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         termination,
                         parsed_call_opt: None,
                         tool_outcome,
-                        splice_for_tape: None,
                         obs_tokens_for_tape: Some(obs_tokens.as_slice().to_vec()),
                     });
                 }
@@ -630,7 +550,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     termination,
                     parsed_call_opt: Some(call_val),
                     tool_outcome,
-                    splice_for_tape: None,
                     obs_tokens_for_tape: None,
                 })
             }

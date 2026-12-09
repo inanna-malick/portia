@@ -21,8 +21,8 @@ pub use automaton::{
     encode_channel_payload, format_fold_kv_hud, legal_channels, outcome_to_transition_event,
     parse_channel_payload, ContextPressure, ExoActorRole, ExoBranchOptions, ExoEpisodeState,
     ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, GuidedTurnValidationError,
-    LegalExoChannelSet, SessionAccessMode, TmlNotebookConfig, VerifiedExoTurnActuation,
-    VerifiedGuidedExoTurn, VerifiedSeededThink, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
+    LegalExoChannelSet, SessionAccessMode, VerifiedExoTurnActuation, VerifiedGuidedExoTurn,
+    VerifiedSeededThink, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
