@@ -794,14 +794,16 @@ class MmapLazyCompressedExperts(nn.Module):
         n_tok, d_model = int(x_slice.shape[0]), int(x_slice.shape[1])
         dev = x_slice.device
         gu_w = self._dequantize_proj_tensor(safe_idx_slice, is_down=False, device=dev)
-        dn_w = self._dequantize_proj_tensor(safe_idx_slice, is_down=True, device=dev)
         if gu_w.data_ptr() % 16 != 0:
             gu_w = gu_w.clone()
-        if dn_w.data_ptr() % 16 != 0:
-            dn_w = dn_w.clone()
         x_rep = x_slice.to(dtype=gu_w.dtype).unsqueeze(1).expand(n_tok, top_k, d_model).reshape(n_tok * top_k, 1, d_model)
         activated = self._apply_gate(torch.bmm(x_rep, gu_w.transpose(1, 2)).squeeze(1))
+        del gu_w, x_rep
+        dn_w = self._dequantize_proj_tensor(safe_idx_slice, is_down=True, device=dev)
+        if dn_w.data_ptr() % 16 != 0:
+            dn_w = dn_w.clone()
         down = torch.bmm(activated.to(dtype=dn_w.dtype).unsqueeze(1), dn_w.transpose(1, 2)).squeeze(1)
+        del dn_w, activated
         flat_weights = w_slice.reshape(n_tok * top_k, 1).float() * valid_slice.unsqueeze(1).float()
         return (down.float() * flat_weights).view(n_tok, top_k, d_model).sum(dim=1).to(dtype=out_dtype)
 
@@ -822,7 +824,7 @@ class MmapLazyCompressedExperts(nn.Module):
         flat_w_raw = top_k_weights.reshape(-1)
 
         if self._can_run_pinned_zero_sync(dev):
-            if n_tokens * top_k <= _DEQUANT_EXPERT_TILE:
+            if n_tokens <= _BMM_TOKEN_CHUNK:
                 return self._forward_pinned_bmm_slice(x_2d, safe_idx, valid, flat_w_raw, top_k=top_k, out_dtype=hidden_states.dtype).reshape(orig_shape)
             if self._can_use_grouped_mm(dev, self.target_dtype):
                 out_fp32 = torch.zeros((n_tokens, d_model), dtype=torch.float32, device=dev)

@@ -573,6 +573,7 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
                 {
                     "PORTIA_LAZY_EXPERTS": "1",
                     "PORTIA_PIN_COMPRESSED_GPU": pin_env,
+                    "PORTIA_PIN_VRAM_FLOOR_MB": "512",
                     "PORTIA_EXPERT_GPU_CACHE_MB": "0",
                     "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
                 },
@@ -1791,6 +1792,55 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
                     self.assertEqual(float((zero_cap_out.float() - eager_out.float()).abs().max().item()), 0.0)
             finally:
                 lazy_mdl._portia_lazy_shard_pool.close()
+
+    def test_pinned_batched_decode_b3_to_b16_uses_bmm_slice_without_full_expert_sweep(self) -> None:
+        """Regression for `n_tokens <= _BMM_TOKEN_CHUNK` (`B = 4, 8, 16` with `top_k = 8`):
+        pinned decode batches must take `_forward_pinned_bmm_slice` (`0` full-layer `_accumulate_grouped_mm_tile`
+        sweeps across all experts) while wide prefills (`n_tokens = 20 > 16`) still use tiled `_grouped_mm`."""
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_bmm_batch8"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=36, num_experts_per_tok=8)
+
+            with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}):
+                eager_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_PIN_COMPRESSED_GPU": "force",
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "0",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                pinned_mdl, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir, device="cpu", dtype=torch.bfloat16, local_files_only=True, require_causal_conv1d=False
+                )
+
+            try:
+                p_exp: MmapLazyCompressedExperts = pinned_mdl.model.layers[0].mlp.experts
+                e_exp = eager_mdl.model.layers[0].mlp.experts
+                self.assertTrue(p_exp.is_pinned)
+
+                for b_toks in (4, 8, 16):
+                    x_b = torch.randn(b_toks, p_exp.hidden_dim, dtype=torch.bfloat16)
+                    idx_b = torch.randint(0, 36, (b_toks, 8), dtype=torch.long)
+                    w_b = torch.softmax(torch.randn(b_toks, 8), dim=-1).to(torch.bfloat16)
+                    with (
+                        patch.object(
+                            MmapLazyCompressedExperts,
+                            "_accumulate_grouped_mm_tile",
+                            side_effect=AssertionError(f"unexpected full-expert tile sweep at B={b_toks}"),
+                        ),
+                        torch.no_grad(),
+                    ):
+                        out_p = p_exp.forward(x_b, idx_b, w_b)
+                        out_e = e_exp(x_b, idx_b, w_b)
+                    self.assertEqual(float((out_p.float() - out_e.float()).abs().max().item()), 0.0)
+            finally:
+                pinned_mdl._portia_lazy_shard_pool.close()
 
 
 if __name__ == "__main__":
