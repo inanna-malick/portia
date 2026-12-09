@@ -32,6 +32,8 @@ pub(super) struct ResumeProbeWorker {
     snapshots: BTreeMap<(String, SnapshotId), ProbeSnapshot>,
     pub(super) scripted_turns: Vec<ExoIsaTurnOutput>,
     pub(super) bank_policy_override: Option<BankResolutionPolicy>,
+    pub(super) splice_calls: usize,
+    pub(super) observed_pre_turn_snapshots: Vec<Option<SnapshotId>>,
 }
 
 impl ResumeProbeWorker {
@@ -58,6 +60,7 @@ impl WorkerTransport for ResumeProbeWorker {
         suffix: Vec<ReplaySuffixSpan>,
         save: Option<SnapshotId>,
     ) -> portia_runtime::Result<portia_runtime::SplicedKvSlotOutcome> {
+        self.splice_calls += 1;
         let spans = self.slot_spans.get_mut(&self.active_slot).unwrap();
         let old_len = self.slot_tokens[&self.active_slot].len();
         let mut keep = splice.prefix_unchanged_tokens - splice.collar_tokens;
@@ -314,6 +317,8 @@ impl WorkerTransport for ResumeProbeWorker {
         spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> portia_runtime::Result<ExoIsaTurnOutput> {
+        self.observed_pre_turn_snapshots
+            .push(spec.save_pre_turn_snapshot.clone());
         if self.abort_thinking {
             return Err(RuntimeError::ThinkingBudgetAborted {
                 phase: portia_core::exo::ExoThinkingPhase::ThinkingBody,
@@ -1199,7 +1204,8 @@ fn build_tml_native_tools_turn_output(
         owned_body_toks.push(encoder.encode_plain(body).unwrap().as_slice().to_vec());
     }
 
-    let span_blocks: Vec<(&str, &[u32], CartridgeBank, &str, &[u32])> = blocks
+    type ScriptedTmlBlock<'a> = (&'a str, &'a [u32], CartridgeBank, &'a str, &'a [u32]);
+    let span_blocks: Vec<ScriptedTmlBlock<'_>> = blocks
         .iter()
         .enumerate()
         .map(|(idx, &(_hdr, ch, body))| {
@@ -1790,4 +1796,483 @@ async fn tml_native_tools_bash_new_untracked_file_responds_with_zero_bounce_and_
     )
     .expect("clean CPU replay of cache-only 1-bounce trajectory");
     assert_eq!(cache_replayed, cache_root.episode);
+}
+
+fn build_synthetic_80_line_pytest_crash() -> String {
+    let mut lines = vec![
+        "============================= test session starts ==============================".to_string(),
+        "platform linux -- Python 3.11.9, pytest-8.2.0, pluggy-1.5.0".to_string(),
+        "=================================== FAILURES ===================================".to_string(),
+        "_____________________________ test_pipeline_crash ______________________________".to_string(),
+    ];
+    for i in 0..16 {
+        lines.push(format!(
+            "  File \"/opt/venv/lib/python3.11/site-packages/_pytest/runner.py\", line {}, in hook_{i}",
+            100 + i
+        ));
+        lines.push(format!("    return pluggy_call_{i}(item)"));
+        lines.push("_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ".to_string());
+    }
+    for i in 0..10 {
+        lines.push(format!(
+            "  File \"/app/src/pipeline_stage_{i}.py\", line {}, in run_stage_{i}",
+            40 + i
+        ));
+        lines.push(format!("    out_{i} = transform_stage_{i}(batch)"));
+    }
+    for i in 0..10 {
+        lines.push(format!("E   detail_tail_line_{i}: ValueError('bad tensor rank at axis {i}')"));
+    }
+    lines.join("\n")
+}
+
+fn build_synthetic_python_module(name: &str, num_funcs: usize) -> String {
+    let mut lines = vec![format!("class {name}Controller:")];
+    for i in 0..num_funcs {
+        lines.push(format!("    def step_{name}_{i}(self, x: int) -> int:"));
+        lines.push(format!("        val = x + {i} * 17 + 12345"));
+        lines.push("        if val > 1000:".to_string());
+        lines.push("            return val - 500".to_string());
+        lines.push("        return val".to_string());
+    }
+    lines.join("\n") + "\n"
+}
+
+#[tokio::test]
+async fn tml_notebook_default_false_preserves_byte_identical_json_and_untrimmed_observations() {
+    use crate::TmlNotebookConfig;
+    use portia_core::exo::{ExoWireProfile, ParsedTmlNativeToolCall};
+
+    let ep_default = ExoEpisodeState::new(
+        crate::ExoEpistemicState::default(),
+        RoseTree {
+            label: ContextNode::RootSession,
+            children: Vec::new(),
+        },
+    );
+    assert!(ep_default.tml_notebook.is_default_off());
+    assert_eq!(ep_default.tml_notebook, TmlNotebookConfig::default());
+    let serialized = serde_json::to_string(&ep_default).unwrap();
+    assert!(
+        !serialized.contains("tml_notebook"),
+        "default-off TmlNotebookConfig must be omitted from serialized ExoEpisodeState JSON"
+    );
+    let roundtrip: ExoEpisodeState = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip, ep_default);
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    let big_py = build_synthetic_python_module("Alpha", 16);
+    let crash_txt = build_synthetic_80_line_pytest_crash();
+    std::fs::write(tmp.path().join("alpha.py"), &big_py).unwrap();
+    std::fs::write(tmp.path().join("crash.txt"), &crash_txt).unwrap();
+
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+    let read_a = ParsedTmlNativeToolCall::Read {
+        path: "alpha.py".to_string(),
+        start_line: None,
+        end_line: None,
+    };
+    let bash_crash = ParsedTmlNativeToolCall::Bash {
+        command: "cat crash.txt && exit 1".to_string(),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Read alpha.py.\n",
+        &[("read", ExoChannel::Read, &read_a.encode_invoke_json())],
+    ));
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Run failing pytest.\n",
+        &[("bash", ExoChannel::Bash, &bash_crash.encode_invoke_json())],
+    ));
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Inspect alpha.py and run tests.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        23,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+
+    scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+    scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+
+    assert_eq!(worker.splice_calls, 0);
+    assert_eq!(
+        worker.observed_pre_turn_snapshots,
+        vec![
+            Some(SnapshotId::new("root_pre_t0")),
+            Some(SnapshotId::new("root_pre_t1")),
+        ]
+    );
+    let root = scheduler.node(scheduler.root_id()).unwrap();
+    let ContextNode::TurnRecord(ref t0) = root.episode.context_tree.children[2].label else {
+        panic!("expected Turn 0 record");
+    };
+    assert!(!t0.obs_wire_text.contains("[aged read skeleton:"));
+    let ContextNode::TurnRecord(ref t1) = root.episode.context_tree.children[3].label else {
+        panic!("expected Turn 1 record");
+    };
+    assert!(t1.obs_wire_text.contains("_pytest/runner.py"));
+    assert!(!t1.obs_wire_text.contains("internal framework / middle lines omitted"));
+}
+
+#[tokio::test]
+async fn tml_notebook_lever_1a_trims_80_line_pytest_crash_preserving_top3_bottom5_repo_frames_and_tail() {
+    use super::turns::tml_notebook::trim_crash_traceback_observation;
+    use portia_core::exo::{ExoWireProfile, ParsedTmlNativeToolCall};
+
+    let crash_txt = build_synthetic_80_line_pytest_crash();
+    let raw_lines: Vec<&str> = crash_txt.lines().collect();
+    assert!(raw_lines.len() >= 80);
+
+    let trimmed = trim_crash_traceback_observation(&crash_txt);
+    let trimmed_lines: Vec<&str> = trimmed.lines().collect();
+    assert!(trimmed.len() < crash_txt.len());
+    assert!(trimmed_lines.len() < 45, "got {} lines", trimmed_lines.len());
+    // Leading 3 lines verbatim:
+    assert_eq!(&trimmed_lines[..3], &raw_lines[..3]);
+    // Trailing 10 lines verbatim:
+    assert_eq!(
+        &trimmed_lines[trimmed_lines.len() - 10..],
+        &raw_lines[raw_lines.len() - 10..]
+    );
+    // Top-3 (`0, 1, 2`) and bottom-5 (`5, 6, 7, 8, 9`) repo frames preserved; middle (`3, 4`) & `_pytest` omitted:
+    for kept_idx in [0, 1, 2, 5, 6, 7, 8, 9] {
+        assert!(
+            trimmed.contains(&format!("pipeline_stage_{kept_idx}.py")),
+            "missing kept repo frame {kept_idx}"
+        );
+    }
+    for omitted_idx in [3, 4] {
+        assert!(
+            !trimmed.contains(&format!("pipeline_stage_{omitted_idx}.py")),
+            "middle repo frame {omitted_idx} should be omitted"
+        );
+    }
+    assert!(!trimmed.contains("_pytest/runner.py"));
+    assert!(trimmed.contains("internal framework / middle lines omitted] ..."));
+
+    // Falsifiers: <= 24 lines or 60-line non-traceback output stays 100% unchanged:
+    let short_crash = "line1\nline2\nValueError: boom\n";
+    assert_eq!(trim_crash_traceback_observation(short_crash), short_crash);
+    let plain_60 = (0..60)
+        .map(|i| format!("compiler warning {i}: unused variable x_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(trim_crash_traceback_observation(&plain_60), plain_60);
+
+    // End-to-end through `TmlNativeTools` (`rc != 0` trims; `rc == 0` stays untouched):
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    std::fs::write(tmp.path().join("crash.txt"), &crash_txt).unwrap();
+
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+    let bash_ok = ParsedTmlNativeToolCall::Bash {
+        command: "cat crash.txt".to_string(),
+    };
+    let bash_fail = ParsedTmlNativeToolCall::Bash {
+        command: "cat crash.txt && exit 2".to_string(),
+    };
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Cat crash.txt with rc=0.\n",
+        &[("bash", ExoChannel::Bash, &bash_ok.encode_invoke_json())],
+    ));
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Run failing command with rc=2.\n",
+        &[("bash", ExoChannel::Bash, &bash_fail.encode_invoke_json())],
+    ));
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Diagnose test failure.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        29,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+    let root_id = scheduler.root_id().clone();
+    scheduler.initial_root_episode_state.tml_notebook.trim_crash_tracebacks = true;
+    scheduler
+        .nodes
+        .get_mut(&root_id)
+        .unwrap()
+        .episode
+        .tml_notebook
+        .trim_crash_tracebacks = true;
+
+    scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+    scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+
+    let root = scheduler.node(&root_id).unwrap();
+    let ContextNode::TurnRecord(ref t0_ok) = root.episode.context_tree.children[2].label else {
+        panic!("expected Turn 0");
+    };
+    assert!(
+        t0_ok.obs_wire_text.contains("_pytest/runner.py"),
+        "exit_code == 0 bash observation must NOT be trimmed"
+    );
+    let ContextNode::TurnRecord(ref t1_fail) = root.episode.context_tree.children[3].label else {
+        panic!("expected Turn 1");
+    };
+    assert!(!t1_fail.obs_wire_text.contains("_pytest/runner.py"));
+    assert!(t1_fail.obs_wire_text.contains("internal framework / middle lines omitted"));
+    assert!(t1_fail.obs_wire_text.contains("detail_tail_line_9"));
+
+    let (replayed, _, _) = replay_episode_tape_on_cpu(
+        &scheduler.initial_root_episode_state,
+        &root.replay_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("CPU replay of Lever 1A trajectory");
+    assert_eq!(replayed, root.episode);
+}
+
+#[tokio::test]
+async fn tml_notebook_lever_1b_aged_read_batch_decay_protects_swa_and_replays_tape_under_2ms() {
+    use super::turns::tml_notebook::build_read_structural_skeleton;
+    use portia_core::exo::{ExoWireProfile, ParsedTmlNativeToolCall};
+
+    // 1. Direct unit checks on `build_read_structural_skeleton` (interior offset, landmarks, footer, idempotency):
+    let mut raw_page =
+        vec!["# src/engine.py:50-95 (of 200) | in: class Engine".to_string()];
+    for i in 0..46 {
+        if i == 0 {
+            raw_page.push("    def execute_step(self, payload: dict) -> bool:".to_string());
+        } else if i == 20 {
+            raw_page.push("        if payload.get('urgent'):".to_string());
+        } else if i == 40 {
+            raw_page.push("        except RuntimeError as exc:".to_string());
+        } else {
+            raw_page.push(format!("            work_unit_{i} = {i} + 1"));
+        }
+    }
+    raw_page.push("[continuation: path=src/engine.py next_lo=96 total_lines=200]".to_string());
+    let page_str = raw_page.join("\n");
+
+    let skel = build_read_structural_skeleton(&page_str, 40, 16).expect("eligible 46-line page");
+    assert!(skel.starts_with(
+        "# src/engine.py:50-95 (of 200) | in: class Engine [aged read skeleton: 3 landmarks]"
+    ));
+    assert!(skel.contains("L50: def execute_step(self, payload: dict) -> bool:"));
+    assert!(skel.contains("L70: if payload.get('urgent'):"));
+    assert!(skel.contains("L90: except RuntimeError as exc:"));
+    assert!(skel.ends_with("[continuation: path=src/engine.py next_lo=96 total_lines=200]"));
+    // Idempotent: re-running on an already-decayed skeleton returns `None`!
+    assert!(build_read_structural_skeleton(&skel, 40, 16).is_none());
+    // Below `min_lines` returns `None`:
+    assert!(build_read_structural_skeleton(&page_str, 50, 16).is_none());
+
+    // 2. Multi-turn `TmlNativeTools` batch decay with SWA protection (`1,024` tok) + hysteresis (`1,800` tok):
+    let tmp = tempfile::tempdir().unwrap();
+    init_tiny_git_repo(tmp.path());
+    // With `BytePlusOneBpeEncoder` (1 byte == 1 token), 9 functions (~46 lines, ~1,400 bytes/tokens)
+    // stays below `1,800` individually on Turn 3 while `mod_a + mod_b` (~2,800 tokens >= `1,800`)
+    // triggers a 2-read batch splice on Turn 4 and `mod_swa` (8 functions, ~1,250 tokens >= `1,024`)
+    // covers the `1,024`-token SWA window.
+    std::fs::write(
+        tmp.path().join("mod_a.py"),
+        build_synthetic_python_module("ModA", 9),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("mod_b.py"),
+        build_synthetic_python_module("ModB", 9),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("mod_swa.py"),
+        build_synthetic_python_module("ModSwa", 8),
+    )
+    .unwrap();
+
+    let enc = BytePlusOneBpeEncoder;
+    let mut worker = ResumeProbeWorker::default();
+
+    let bash_echo = ParsedTmlNativeToolCall::Bash {
+        command: "printf 'warmup\\n'".to_string(),
+    };
+    let read_a = ParsedTmlNativeToolCall::Read {
+        path: "mod_a.py".to_string(),
+        start_line: None,
+        end_line: None,
+    };
+    let read_b = ParsedTmlNativeToolCall::Read {
+        path: "mod_b.py".to_string(),
+        start_line: None,
+        end_line: None,
+    };
+    let read_swa = ParsedTmlNativeToolCall::Read {
+        path: "mod_swa.py".to_string(),
+        start_line: None,
+        end_line: None,
+    };
+    let bash_probe = ParsedTmlNativeToolCall::Bash {
+        command: "printf 'post_swa_turn\\n'".to_string(),
+    };
+
+    // Turn 0: Bash warmup (`0` eligible reads in tree -> `root_watermark_pre_t0`)
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Warmup.\n",
+        &[("bash", ExoChannel::Bash, &bash_echo.encode_invoke_json())],
+    ));
+    // Turn 1: Read `mod_a.py` (`0` eligible reads before Turn 1 -> `root_watermark_pre_t1`)
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Read mod_a.\n",
+        &[("read", ExoChannel::Read, &read_a.encode_invoke_json())],
+    ));
+    // Turn 2: Read `mod_b.py` (`mod_a` unfolded -> `root_pre_t2`, `mod_a` still inside trailing SWA -> 0 splices)
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Read mod_b.\n",
+        &[("read", ExoChannel::Read, &read_b.encode_invoke_json())],
+    ));
+    // Turn 3: Read `mod_swa.py` (`mod_a` older than SWA, ~1,650 tok < 1,800 hysteresis -> 0 splices)
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Read mod_swa.\n",
+        &[("read", ExoChannel::Read, &read_swa.encode_invoke_json())],
+    ));
+    // Turn 4: Bash probe (`mod_swa` ~1,450 tok >= 1,024 SWA protects `mod_swa`, while `mod_a + mod_b` > 3,000 >= 1,800 -> BATCH SPLICE!)
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Trigger batch fold of aged reads.\n",
+        &[("bash", ExoChannel::Bash, &bash_probe.encode_invoke_json())],
+    ));
+    // Turn 5 + Turn 6: empty-ws bounce + final confirm response so trajectory closes cleanly
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "First summary.\n",
+        &[("<|content_text|>", ExoChannel::Respond, "Inspected modules.")],
+    ));
+    worker.scripted_turns.push(build_tml_native_tools_turn_output(
+        &enc,
+        "Confirm no edits.\n",
+        &[("<|content_text|>", ExoChannel::Respond, "Confirmed inspection complete.")],
+    ));
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        attach_test_sandbox(&tmp).await,
+        "Audit mod_a, mod_b, and mod_swa.",
+        TmlReasoningEffort::HIGH,
+        ActorSchedulerConfig {
+            wire_profile: ExoWireProfile::TmlNativeTools,
+            ..Default::default()
+        },
+        31,
+        Arc::new(enc),
+    )
+    .await
+    .unwrap();
+    let root_id = scheduler.root_id().clone();
+    scheduler
+        .initial_root_episode_state
+        .tml_notebook
+        .decay_aged_reads_to_skeleton = true;
+    scheduler
+        .nodes
+        .get_mut(&root_id)
+        .unwrap()
+        .episode
+        .tml_notebook
+        .decay_aged_reads_to_skeleton = true;
+
+    // Step Turns 0..=3: verify 0 splices before hysteresis is crossed!
+    for step in 0..4 {
+        let out = scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+        assert!(matches!(out, ActorTurnOutcome::Continued { .. }), "step {step}");
+        assert_eq!(worker.splice_calls, 0, "no splice expected at step {step}");
+    }
+
+    // Step Turn 4: batch decay fires in a single `SpliceKvSlot` RPC!
+    let t4_out = scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+    assert!(matches!(t4_out, ActorTurnOutcome::Continued { .. }));
+    assert_eq!(worker.splice_calls, 1, "batch hysteresis must fire exactly 1 SpliceKvSlot on Turn 4");
+
+    assert_eq!(
+        &worker.observed_pre_turn_snapshots[..5],
+        &[
+            Some(SnapshotId::new("root_watermark_pre_t0")),
+            Some(SnapshotId::new("root_watermark_pre_t1")),
+            Some(SnapshotId::new("root_pre_t2")),
+            Some(SnapshotId::new("root_pre_t3")),
+            Some(SnapshotId::new("root_pre_t4")),
+        ]
+    );
+
+    let root_after_t4 = scheduler.node(&root_id).unwrap();
+    let children = &root_after_t4.episode.context_tree.children;
+    // children[0]=Byte0, [1]=Goal, [2]=T0(bash), [3]=T1(mod_a), [4]=T2(mod_b), [5]=T3(mod_swa), [6]=T4(bash)
+    let ContextNode::TurnRecord(ref rec_a) = children[3].label else { panic!() };
+    let ContextNode::TurnRecord(ref rec_b) = children[4].label else { panic!() };
+    let ContextNode::TurnRecord(ref rec_swa) = children[5].label else { panic!() };
+    let ContextNode::TurnRecord(ref rec_t4) = children[6].label else { panic!() };
+
+    assert!(rec_a.obs_wire_text.contains("[aged read skeleton:"));
+    assert!(rec_a.obs_wire_text.contains("L1: class ModAController:"));
+    assert!(rec_b.obs_wire_text.contains("[aged read skeleton:"));
+    assert!(rec_b.obs_wire_text.contains("L1: class ModBController:"));
+    // Recent `< 1,024`-tok SWA read MUST stay 100% verbatim:
+    assert!(!rec_swa.obs_wire_text.contains("[aged read skeleton:"));
+    assert!(rec_swa.obs_wire_text.contains("val = x + 0 * 17 + 12345"));
+    assert_eq!(rec_t4.pre_turn_snapshot, None);
+    assert_eq!(
+        rec_t4.post_turn_snapshot,
+        Some(SnapshotId::new("root_watermark_fold_t4"))
+    );
+
+    // Worker KV token tape MUST match flattened `after_tree` bit-for-bit:
+    let expected_flat: Vec<u32> = flatten_token_tape(&root_after_t4.episode.context_tree)
+        .spans
+        .into_iter()
+        .flat_map(|s| s.token_ids)
+        .collect();
+    assert_eq!(worker.slot_tokens["root"], expected_flat);
+
+    // Finish Turns 5 & 6 and verify `< 2 ms` pure-CPU `EpisodeReplayTape` parity:
+    scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+    let t6 = scheduler.step_next_turn(&mut worker).await.unwrap().unwrap();
+    assert!(matches!(t6, ActorTurnOutcome::Responded { .. }));
+
+    let root_final = scheduler.node(&root_id).unwrap();
+    assert!(root_final
+        .replay_tape
+        .0
+        .iter()
+        .any(|eff| matches!(eff, RecordedEffectReply::SpliceKvSlot(_))));
+
+    let t_start = std::time::Instant::now();
+    let (replayed, _, _) = replay_episode_tape_on_cpu(
+        &scheduler.initial_root_episode_state,
+        &root_final.replay_tape,
+        worker.bank_resolution_policy(),
+    )
+    .expect("clean CPU replay of TmlNativeTools aged-read batch decay");
+    let elapsed = t_start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(2),
+        "expected < 2 ms pure-CPU EpisodeReplayTape replay, took {elapsed:?}"
+    );
+    assert_eq!(replayed, root_final.episode);
 }

@@ -1247,6 +1247,213 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             self.assertTrue(engine._kv_slots["p0_b2"].is_paged_to_cpu)
             self.assertFalse(engine._kv_slots["p0_b3"].is_paged_to_cpu)
 
+    def test_single_moving_watermark_pin_bound_and_overlapping_swa_tail_zero_token0_fallback(self) -> None:
+        from inkling_worker.kv_snapshots import TurnBoundarySnapshotStore, _is_watermark_snapshot_id
+
+        self.assertTrue(_is_watermark_snapshot_id("watermark_pre_t0"))
+        self.assertTrue(_is_watermark_snapshot_id("root_watermark_pre_t3"))
+        self.assertTrue(_is_watermark_snapshot_id("root_watermark_fold_t7"))
+        self.assertFalse(_is_watermark_snapshot_id("root_pre_t3"))
+        self.assertFalse(_is_watermark_snapshot_id("commit_t1"))
+
+        _, _, engine = fresh_mini_engine()
+
+        # 1. Verify `<= 1` pinned watermark across 12+ turns while preserving `commit*` pins:
+        store = TurnBoundarySnapshotStore(max_snapshots=4, topology=engine.topology)
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_unit", "bank": "Base", "token_batches": [[41, 42, 43, 44]], "reset_kv": True},
+        )
+        wm_unit_slot = engine._kv_slots["wm_unit"]
+        store.save_snapshot("commit_sealed_t0", wm_unit_slot)
+        for t in range(12):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "wm_unit", "bank": "Base", "token_batches": [[50 + (t % 20), 60 + (t % 20)]]},
+            )
+            if t in (0, 1, 5, 9):
+                store.save_snapshot(f"root_watermark_pre_t{t}", wm_unit_slot)
+            else:
+                store.save_snapshot(f"root_pre_t{t}", wm_unit_slot)
+            pinned = store.pinned_snapshot_ids()
+            wm_pinned = [sid for sid in pinned if _is_watermark_snapshot_id(sid)]
+            self.assertEqual(len(wm_pinned), 1, f"turn {t}: expected exactly 1 pinned watermark, got {pinned}")
+            self.assertIn("commit_sealed_t0", pinned)
+            self.assertLessEqual(len(store), 4)
+
+        # 2. Verify overlapping SWA `tail_pairs` reads across two batch-decay folds save the single
+        #    watermark at `new_suffix_start` (right BEFORE `tail_pairs`) with `0` token-`0` fallbacks:
+        header_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, 44, 45, 46, TOK_END_MESSAGE]
+        read_a_act = [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 50, 51, TOK_END_MESSAGE]
+        read_a_raw = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *range(60, 80), TOK_END_MESSAGE]
+        read_a_skel = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 60, 79, TOK_END_MESSAGE]
+
+        read_b_act = [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 52, 53, TOK_END_MESSAGE]
+        read_b_raw = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *range(80, 100), TOK_END_MESSAGE]
+        read_b_skel = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 80, 99, TOK_END_MESSAGE]
+
+        turn3_act = [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 54, 55, TOK_END_MESSAGE]
+        turn3_obs = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 101, 102, TOK_END_MESSAGE]
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_live", "bank": "Base", "token_batches": [header_ids], "reset_kv": True},
+        )
+        slot = engine._kv_slots["wm_live"]
+        # Turn 1 pre-turn watermark saved right before `read_a`:
+        slot.snapshots.save_snapshot("wm_live_watermark_pre_t1", slot)
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_live", "bank": "Base", "token_batches": [read_a_act, read_a_raw]},
+        )
+        # Push 6 non-watermark pre-turn snapshots + `read_b` + `turn3_act` to overflow `max_snapshots=4`
+        # and evict `auto_snapshots` (`max_snapshots=2`), proving only the pinned watermark rescues prefix:
+        slot.snapshots.save_snapshot("wm_live_pre_t2", slot)
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_live", "bank": "Base", "token_batches": [read_b_act, read_b_raw]},
+        )
+        for extra_t in range(3, 8):
+            slot.snapshots.save_snapshot(f"wm_live_pre_t{extra_t}", slot)
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_live", "bank": "Base", "token_batches": [turn3_act]},
+        )
+        slot.auto_snapshots.clear()
+        self.assertEqual(
+            [sid for sid in slot.snapshots.pinned_snapshot_ids() if _is_watermark_snapshot_id(sid)],
+            ["wm_live_watermark_pre_t1"],
+        )
+
+        # Cycle 1 batch fold: decay `read_a_raw -> read_a_skel`, keep `[read_b_act, read_b_raw]` in SWA tail,
+        # AND prefill `turn3_obs` in the same `splice_kv_slot` RPC!
+        prefix_1 = len(header_ids) + len(read_a_act)
+        old_suffix_1 = prefix_1 + len(read_a_raw)
+        new_suffix_1 = prefix_1 + len(read_a_skel)
+        collar_1 = min(INKLING_COLLAR_TOKENS, prefix_1)
+        after_1 = [*header_ids, *read_a_act, *read_a_skel, *read_b_act, *read_b_raw, *turn3_act, *turn3_obs]
+        rep_1 = after_1[prefix_1 - collar_1 :]
+
+        rcpt_1 = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "splice_kv_slot",
+                "kv_slot": "wm_live",
+                "splice": {
+                    "regime": "interior_collared_splice",
+                    "prefix_unchanged_tokens": prefix_1,
+                    "old_suffix_start_token": old_suffix_1,
+                    "new_suffix_start_token": new_suffix_1,
+                    "collar_tokens": collar_1,
+                },
+                "replacement_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": rep_1}],
+                "save_post_splice_snapshot": "wm_live_watermark_fold_t3",
+            },
+        )
+        self.assertEqual(rcpt_1["seq_len_after"], len(after_1))
+        self.assertEqual(rcpt_1["tokens_saved"], len(header_ids), "Cycle 1 must restore pinned watermark with 0 token-0 fallback")
+        self.assertEqual(slot.session_token_ids, after_1)
+        # Watermark MUST be saved at `new_suffix_1` (`__pre_tail`, right BEFORE `read_b_act`!) as the sole
+        # pinned watermark, while `wm_live_watermark_fold_t3` itself sits unpinned at `len(after_1)` (`seq_len_after`):
+        self.assertEqual(
+            [sid for sid in slot.snapshots.pinned_snapshot_ids() if _is_watermark_snapshot_id(sid)],
+            ["wm_live_watermark_fold_t3__pre_tail"],
+        )
+        wm_snap_1 = slot.snapshots.get("wm_live_watermark_fold_t3__pre_tail")
+        assert wm_snap_1 is not None
+        self.assertEqual(wm_snap_1.seq_len, new_suffix_1)
+        self.assertEqual(list(wm_snap_1.session_token_ids), after_1[:new_suffix_1])
+        post_fold_1 = slot.snapshots.get("wm_live_watermark_fold_t3")
+        assert post_fold_1 is not None
+        self.assertFalse(post_fold_1.pinned)
+        self.assertEqual(post_fold_1.seq_len, len(after_1))
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_ref_1", "bank": "Base", "token_batches": [after_1], "reset_kv": True},
+        )
+        kv_d1, conv_d1 = max_cache_and_conv_diff(slot.cache, engine._kv_slots["wm_ref_1"].cache)
+        self.assertLess(kv_d1, 1e-5)
+        self.assertLess(conv_d1, 1e-5)
+        self.assertLess(kl_from_logits(engine._kv_slots["wm_ref_1"].last_logits, slot.last_logits), 1e-5)
+
+        # Cycle 2: advance 6 more turns (`read_c` enters SWA while `read_b` ages out of SWA), clear `auto_snapshots`
+        # and churn `slot.snapshots` with unpinned `pre_t*` handles, then fold `read_b_raw -> read_b_skel`:
+        read_c_act = [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 56, 57, TOK_END_MESSAGE]
+        read_c_raw = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *range(105, 120), TOK_END_MESSAGE]
+        turn9_act = [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 58, 59, TOK_END_MESSAGE]
+        turn9_obs = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 121, 122, TOK_END_MESSAGE]
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_live", "bank": "Base", "token_batches": [read_c_act, read_c_raw, turn9_act]},
+        )
+        for extra_t in range(10, 16):
+            slot.snapshots.save_snapshot(f"wm_live_pre_t{extra_t}", slot)
+        slot.auto_snapshots.clear()
+
+        prefix_2 = new_suffix_1 + len(read_b_act)
+        old_suffix_2 = prefix_2 + len(read_b_raw)
+        new_suffix_2 = prefix_2 + len(read_b_skel)
+        collar_2 = min(INKLING_COLLAR_TOKENS, prefix_2)
+        after_2 = [
+            *header_ids,
+            *read_a_act,
+            *read_a_skel,
+            *read_b_act,
+            *read_b_skel,
+            *turn3_act,
+            *turn3_obs,
+            *read_c_act,
+            *read_c_raw,
+            *turn9_act,
+            *turn9_obs,
+        ]
+        rep_2 = after_2[prefix_2 - collar_2 :]
+
+        rcpt_2 = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "splice_kv_slot",
+                "kv_slot": "wm_live",
+                "splice": {
+                    "regime": "interior_collared_splice",
+                    "prefix_unchanged_tokens": prefix_2,
+                    "old_suffix_start_token": old_suffix_2,
+                    "new_suffix_start_token": new_suffix_2,
+                    "collar_tokens": collar_2,
+                },
+                "replacement_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": rep_2}],
+                "save_post_splice_snapshot": "wm_live_watermark_fold_t9",
+            },
+        )
+        self.assertEqual(rcpt_2["seq_len_after"], len(after_2))
+        self.assertEqual(
+            rcpt_2["tokens_saved"],
+            new_suffix_1,
+            "Cycle 2 must restore wm_live_watermark_fold_t3 at new_suffix_1 with 0 token-0 fallback",
+        )
+        self.assertEqual(
+            [sid for sid in slot.snapshots.pinned_snapshot_ids() if _is_watermark_snapshot_id(sid)],
+            ["wm_live_watermark_fold_t9__pre_tail"],
+        )
+        wm_snap_2 = slot.snapshots.get("wm_live_watermark_fold_t9__pre_tail")
+        assert wm_snap_2 is not None
+        self.assertEqual(wm_snap_2.seq_len, new_suffix_2)
+        post_fold_2 = slot.snapshots.get("wm_live_watermark_fold_t9")
+        assert post_fold_2 is not None
+        self.assertFalse(post_fold_2.pinned)
+        self.assertEqual(post_fold_2.seq_len, len(after_2))
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "wm_ref_2", "bank": "Base", "token_batches": [after_2], "reset_kv": True},
+        )
+        kv_d2, conv_d2 = max_cache_and_conv_diff(slot.cache, engine._kv_slots["wm_ref_2"].cache)
+        self.assertLess(kv_d2, 1e-5)
+        self.assertLess(conv_d2, 1e-5)
+        self.assertLess(kl_from_logits(engine._kv_slots["wm_ref_2"].last_logits, slot.last_logits), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

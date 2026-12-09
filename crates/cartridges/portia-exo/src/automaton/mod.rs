@@ -214,11 +214,11 @@ impl ExoEpistemicState {
     pub const fn hylo_phase(&self) -> ExoHyloPhase {
         if matches!(self.posture, WorktreePosture::IntegrationUnverified) {
             ExoHyloPhase::Merge
-        } else if self.active_children > 0 || self.has_suspended_children {
-            ExoHyloPhase::Unfold
-        } else if self.turns_elapsed == 0
-            && matches!(self.actor_role, ExoActorRole::RootSupervisor)
-            && matches!(self.posture, WorktreePosture::Clean)
+        } else if self.active_children > 0
+            || self.has_suspended_children
+            || (self.turns_elapsed == 0
+                && matches!(self.actor_role, ExoActorRole::RootSupervisor)
+                && matches!(self.posture, WorktreePosture::Clean))
         {
             ExoHyloPhase::Unfold
         } else {
@@ -361,6 +361,8 @@ pub struct ExoEpisodeState {
     pub tml_bash_terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tml_tools_empty_ws_bounced: bool,
+    #[serde(default, skip_serializing_if = "TmlNotebookConfig::is_default_off")]
+    pub tml_notebook: TmlNotebookConfig,
 }
 
 const fn is_zero_u32(v: &u32) -> bool {
@@ -381,6 +383,98 @@ const fn default_max_plan_gear_tokens() -> usize {
 
 const fn default_max_tool_payload_tokens() -> usize {
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS
+}
+
+const fn default_tml_swa_protect_tokens() -> usize {
+    1_024
+}
+
+const fn default_tml_batch_hysteresis_tokens() -> usize {
+    1_800
+}
+
+const fn default_tml_min_read_lines_for_skeleton() -> usize {
+    40
+}
+
+const fn default_tml_max_skeleton_lines() -> usize {
+    16
+}
+
+/// Independent opt-in levers for the `TmlNativeTools` Smart Field Notebook (`1A` crash boilerplate
+/// trimmer and `1B` `1`-moving-watermark batch scroll-to-skeleton decay; both default `false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmlNotebookConfig {
+    #[serde(default)]
+    pub trim_crash_tracebacks: bool,
+    #[serde(default)]
+    pub decay_aged_reads_to_skeleton: bool,
+    #[serde(default = "default_tml_swa_protect_tokens")]
+    pub swa_protect_tokens: usize,
+    #[serde(default = "default_tml_batch_hysteresis_tokens")]
+    pub batch_hysteresis_tokens: usize,
+    #[serde(default = "default_tml_min_read_lines_for_skeleton")]
+    pub min_read_lines_for_skeleton: usize,
+    #[serde(default = "default_tml_max_skeleton_lines")]
+    pub max_skeleton_lines: usize,
+}
+
+impl Default for TmlNotebookConfig {
+    fn default() -> Self {
+        Self {
+            trim_crash_tracebacks: false,
+            decay_aged_reads_to_skeleton: false,
+            swa_protect_tokens: default_tml_swa_protect_tokens(),
+            batch_hysteresis_tokens: default_tml_batch_hysteresis_tokens(),
+            min_read_lines_for_skeleton: default_tml_min_read_lines_for_skeleton(),
+            max_skeleton_lines: default_tml_max_skeleton_lines(),
+        }
+    }
+}
+
+impl TmlNotebookConfig {
+    /// True when both Smart Field Notebook levers are disabled so stock serialized episodes stay
+    /// byte-identical.
+    #[must_use]
+    pub const fn is_default_off(&self) -> bool {
+        !self.trim_crash_tracebacks && !self.decay_aged_reads_to_skeleton
+    }
+
+    /// Resolve runtime overrides from `PORTIA_TML_TRIM_CRASH_TRACEBACKS`,
+    /// `PORTIA_TML_DECAY_AGED_READS`, `PORTIA_TML_READ_DECAY_HYSTERESIS_TOKENS`, and
+    /// `PORTIA_TML_SWA_PROTECT_TOKENS` while allowing programmatic tests to configure
+    /// `episode.tml_notebook` directly without env-var races.
+    #[must_use]
+    pub fn effective(&self) -> Self {
+        let mut out = self.clone();
+        if let Ok(val) = std::env::var("PORTIA_TML_TRIM_CRASH_TRACEBACKS") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                out.trim_crash_tracebacks = true;
+            } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                out.trim_crash_tracebacks = false;
+            }
+        }
+        if let Ok(val) = std::env::var("PORTIA_TML_DECAY_AGED_READS") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                out.decay_aged_reads_to_skeleton = true;
+            } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                out.decay_aged_reads_to_skeleton = false;
+            }
+        }
+        if let Ok(val) = std::env::var("PORTIA_TML_READ_DECAY_HYSTERESIS_TOKENS") {
+            if let Ok(parsed) = val.trim().parse::<usize>() {
+                out.batch_hysteresis_tokens = parsed;
+            }
+        }
+        if let Ok(val) = std::env::var("PORTIA_TML_SWA_PROTECT_TOKENS") {
+            if let Ok(parsed) = val.trim().parse::<usize>() {
+                out.swa_protect_tokens = parsed;
+            }
+        }
+        out
+    }
 }
 
 /// Identify 0-based goal-clause indices whose `L23` relative attention mass dropped sharply
@@ -441,6 +535,7 @@ impl ExoEpisodeState {
             consecutive_format_errors: 0,
             tml_bash_terminal: false,
             tml_tools_empty_ws_bounced: false,
+            tml_notebook: TmlNotebookConfig::default(),
         }
     }
 
@@ -749,18 +844,19 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         &mut self,
         observation: &Self::Observation,
     ) -> Option<SpliceKvSlotDemand> {
-        let explicit_rewind = observation.channel() == ExoChannel::Rewind
-            && self.epistemic.pending_kv_splice.is_some();
-        if !observation.is_ok() || (observation.channel() != ExoChannel::Fold && !explicit_rewind) {
+        if observation.is_ok() {
+            if let Some(explicit) = self.epistemic.pending_kv_splice.take() {
+                let _ = std::mem::take(&mut self.epistemic.pending_kv_rollback);
+                if let Some(ref post_snap) = explicit.save_post_splice_snapshot {
+                    stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
+                }
+                return Some(explicit);
+            }
+        }
+        if !observation.is_ok() || observation.channel() != ExoChannel::Fold {
             return None;
         }
         let force_rollback = std::mem::take(&mut self.epistemic.pending_kv_rollback);
-        if let Some(explicit) = self.epistemic.pending_kv_splice.take() {
-            if let Some(ref post_snap) = explicit.save_post_splice_snapshot {
-                stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
-            }
-            return Some(explicit);
-        }
         let plan = pending_collar4_splice_from_tree(&self.context_tree, force_rollback)?;
         let post_snap = SnapshotId::new(format!(
             "post_splice_t{}",
