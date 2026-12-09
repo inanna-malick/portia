@@ -351,6 +351,11 @@ impl FlightSessionState {
         self.run_dir.join("model.patch")
     }
 
+    #[must_use]
+    pub fn specimen_jar_dir(&self) -> PathBuf {
+        self.run_dir.join("specimen_jar")
+    }
+
     pub fn worker_endpoint_spec(&self) -> Result<WorkerEndpointSpec, CoreProtocolError> {
         WorkerEndpointSpec::try_from_cli(self.worker_url.as_deref(), self.worker_cmd.as_deref())
     }
@@ -411,7 +416,7 @@ impl FlightSessionState {
         }
     }
 
-    pub(super) fn root_episode_with_tree(&self, tree: ContextTree) -> ExoEpisodeState {
+    pub(crate) fn root_episode_with_tree(&self, tree: ContextTree) -> ExoEpisodeState {
         let mut episode = ExoEpisodeState::new(self.root_epistemic.clone(), tree);
         episode.effort = self.effort;
         self.scheduler_config().configure_actor(&mut episode, &portia_exo::ActorId::root(), self.seed);
@@ -431,16 +436,12 @@ impl FlightSessionState {
         .resolve_actor_kv_slot(&ActorNodeId::root())
     }
 
-    /// Boundary preflight validating `mode` (`SeededThink` vs `GuidedReplay`) against the target
-    /// actor's persisted [`ExoEpisodeState`] (`legal_channels`, `ExoWireProfile` codec/grammar,
-    /// `MarkdownDoc::GENERATION_LARK`, and active thinking budget) *before* connecting a worker
-    /// or opening a workspace sandbox.
-    pub fn preflight_guided_turn(
+    /// Resolve the next runnable actor (or an explicit `target_actor`) and its configured
+    /// [`ExoEpisodeState`] + [`KvSlotId`] without mutating session state.
+    pub(crate) fn resolve_runnable_actor_episode(
         &self,
         target_actor: Option<&portia_exo::ActorId>,
-        mode: &portia_core::exo::ExoGuidedTurnMode,
-        bpe_encoder: &dyn PlainBpeEncoder,
-    ) -> Result<(ActorNodeId, portia_exo::VerifiedExoTurnActuation), GymError> {
+    ) -> Result<(ActorNodeId, ExoEpisodeState, KvSlotId), GymError> {
         if self.status == FlightStatusKind::Stopped {
             return Err(GymError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -530,10 +531,8 @@ impl FlightSessionState {
                 })?;
             let mut ep = pn.episode.clone();
             sched_cfg.configure_actor(&mut ep, resolved_id.actor_id(), self.seed);
-            let verified =
-                portia_exo::VerifiedExoTurnActuation::verify(mode.clone(), &ep, bpe_encoder)
-                    .map_err(portia_exo::SchedulerError::from)?;
-            return Ok((resolved_id, verified));
+            let slot = sched_cfg.resolve_actor_kv_slot(&resolved_id);
+            return Ok((resolved_id, ep, slot));
         }
 
         let root_id = ActorNodeId::root();
@@ -550,13 +549,35 @@ impl FlightSessionState {
             .clone()
             .unwrap_or_else(|| self.root_episode_with_tree(self.root_context_tree.clone()));
         sched_cfg.configure_actor(&mut ep, root_id.actor_id(), self.seed);
+        let slot = sched_cfg.resolve_actor_kv_slot(&root_id);
+        Ok((root_id, ep, slot))
+    }
+
+    /// Boundary preflight validating `mode` (`SeededThink` vs `GuidedReplay`) against the target
+    /// actor's persisted [`ExoEpisodeState`] (`legal_channels`, `ExoWireProfile` codec/grammar,
+    /// `MarkdownDoc::GENERATION_LARK`, and active thinking budget) *before* connecting a worker
+    /// or opening a workspace sandbox.
+    pub fn preflight_guided_turn(
+        &self,
+        target_actor: Option<&portia_exo::ActorId>,
+        mode: &portia_core::exo::ExoGuidedTurnMode,
+        bpe_encoder: &dyn PlainBpeEncoder,
+    ) -> Result<(ActorNodeId, portia_exo::VerifiedExoTurnActuation), GymError> {
+        let (resolved_id, ep, _slot) = self.resolve_runnable_actor_episode(target_actor)?;
         let verified =
             portia_exo::VerifiedExoTurnActuation::verify(mode.clone(), &ep, bpe_encoder)
                 .map_err(portia_exo::SchedulerError::from)?;
-        Ok((root_id, verified))
+        Ok((resolved_id, verified))
     }
 }
 
+mod specimen_jar;
+pub(crate) use specimen_jar::format_utc_rfc3339;
+pub use specimen_jar::{
+    write_pre_hint_specimen_bookmark, FlightInstructorInterventionMeta, FlightPreHintCursor,
+    FlightPreHintDiffSummary, FlightPreHintSpecimen, FLIGHT_PRE_HINT_SPECIMEN_SCHEMA_VERSION,
+    MAX_PRE_HINT_SPECIMEN_BYTES,
+};
 mod stepping;
 use stepping::{execute_flight_slice, step_scheduler_with_flight_policy_and_history};
 pub use stepping::{

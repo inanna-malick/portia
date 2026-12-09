@@ -575,6 +575,41 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
+        FlightSubcommand::Interview {
+            session_dir,
+            worker_url,
+            worker_cmd,
+            max_thinking_tokens,
+            temperature,
+            out_json,
+        } => {
+            let state = FlightSessionState::load(&session_dir).with_context(|| {
+                format!("failed loading flight in {}", session_dir.display())
+            })?;
+            let bpe_encoder =
+                resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())
+                    .ok()
+                    .map(|(enc, _, _)| enc);
+            let (eff_url, eff_cmd) = resolve_effective_worker_endpoints(
+                &state,
+                worker_url.as_deref(),
+                worker_cmd.as_deref(),
+            )?;
+            let mut worker =
+                connect_flight_worker(&state.model, &state.cartridge, eff_url, eff_cmd)?;
+            let interview_res = interview_flight_session(
+                &state,
+                &mut worker,
+                max_thinking_tokens,
+                temperature,
+                out_json.as_deref(),
+                bpe_encoder.as_deref(),
+            );
+            worker.retain_owned_kv_slots_on_drop();
+            let receipt = interview_res?;
+            println!("{}", render_flight_interview_summary(&receipt));
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
         FlightSubcommand::Stop {
             run_dir,
             verify,

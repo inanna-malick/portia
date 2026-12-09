@@ -67,7 +67,8 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             let banks = manifest.effective_steered_banks();
             let mounted = manifest.bank_release.is_some()
                 || !banks.is_empty()
-                || !manifest.permanent_static.is_empty();
+                || !manifest.permanent_static.is_empty()
+                || manifest.inkling_brakes.is_some();
             provenance.cartridge_mounted = mounted;
             let sha = provenance.cartridge_sha256.clone();
             (mounted, sha, manifest.mode_grammars.clone(), banks)
@@ -80,7 +81,8 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             let mounted = manifest.bank_release.is_some()
                 || !banks.is_empty()
                 || !manifest.permanent_static.is_empty()
-                || !manifest.vocab_patches.is_empty();
+                || !manifest.vocab_patches.is_empty()
+                || manifest.inkling_brakes.is_some();
             provenance.cartridge_mounted = mounted;
             let sha = provenance.cartridge_sha256.clone();
             (mounted, sha, manifest.mode_grammars.clone(), banks)

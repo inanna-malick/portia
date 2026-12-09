@@ -314,5 +314,14 @@ mod deflation;
 pub use deflation::{deflate_flight_at_turn_or_bisect, FlightDeflateReceipt};
 mod xray;
 pub use xray::{xray_flight_at_turn, FlightXrayReceipt, FlightXrayWeights};
+mod interview;
+pub use interview::{
+    build_stereoscopic_interview_specs, format_off_clock_checkin_user_wire,
+    interview_flight_session, render_flight_interview_summary, FlightInterviewReceipt,
+    SomaticInterviewLaneKind, SomaticInterviewLaneReceipt, SomaticInterviewLaneTelemetry,
+    SomaticInterviewStopReason, DEFAULT_INTERVIEW_MAX_THINKING_TOKENS,
+    DEFAULT_INTERVIEW_TEMPERATURE, FLIGHT_INTERVIEW_SCHEMA_VERSION, LANE0_INNER_TASK_SNAG_STEM,
+    LANE1_INNER_SANS_GOAL_SOMATIC_STEM, OFF_CLOCK_CHECKIN_USER_PROMPT,
+};
 mod stop;
 pub use stop::stop_flight_session;

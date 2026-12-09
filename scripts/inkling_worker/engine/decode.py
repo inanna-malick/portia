@@ -7,6 +7,7 @@ from typing import Any
 
 from ..batching.gpu_deflator import GpuVisit41DeflationStepper
 from ..sidecar_banks import VisitStepSidecarBank
+from .edit_hinge import maybe_forward_edit_hinge_tokens
 from .wire import ParsedExoIsaBranchSpec, ParsedPlanGearShiftSpec, _InklingKvSlotState
 from worker_common.banks import LoopSiteKey
 from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
@@ -96,6 +97,8 @@ class _TurnDecode:
         clause_mass_acc: list[float] | Any | None = None,
         anchor_site_steps: list[int] | None = None,
         anchor_out: dict[str, Any] | None = None,
+        _bypass_edit_hinge: bool = False,
+        _logical_record_bank: str | None = None,
     ) -> tuple[dict[str, dict[str, list[float]]], dict[str, dict[str, list[float]]]]:
         if not ids:
             return {}, {}
@@ -109,6 +112,17 @@ class _TurnDecode:
                 else self._effective_sidecar_bank_for_slot(slot)
             )
             resolved_bank = eff_sb.resolve_bank_key(bank)
+            if not _bypass_edit_hinge:
+                hinge_out = maybe_forward_edit_hinge_tokens(
+                    self, slot, eff_slot_id, eff_sb, resolved_bank, ids,
+                    tok_invoke_tool_json=_pkg.TOK_INVOKE_TOOL_JSON, record_tokens=record_tokens,
+                    capture_sites=capture_sites, capture_layers=capture_layers, capture_residual=capture_residual,
+                    active_thinking=active_thinking, deflator=deflator, deflator_last_token_only=deflator_last_token_only,
+                    observe_passive_v41=observe_passive_v41, clause_token_spans=clause_token_spans,
+                    clause_mass_acc=clause_mass_acc, anchor_site_steps=anchor_site_steps, anchor_out=anchor_out,
+                )
+                if hinge_out is not None:
+                    return hinge_out
             eff_chunk_sz = self._effective_prefill_chunk_tokens(slot)
             if len(ids) > eff_chunk_sz and deflator is None:
                 last_cs: dict[str, dict[str, list[float]]] = {}
@@ -137,6 +151,8 @@ class _TurnDecode:
                         clause_mass_acc=clause_mass_acc,
                         anchor_site_steps=anchor_site_steps if is_last_chunk else None,
                         anchor_out=anchor_out if is_last_chunk else None,
+                        _bypass_edit_hinge=_bypass_edit_hinge,
+                        _logical_record_bank=_logical_record_bank,
                     )
                     if is_last_chunk:
                         last_cs, last_cl = cs, cl
@@ -255,7 +271,7 @@ class _TurnDecode:
                     slot.last_logits = out.logits[0, -1, :].detach().float()
                     self._record_slot_overlay_forward(slot, eff_sb, prior_seq_len=past_seen)
                     if record_tokens:
-                        self._record_forwarded_tokens(slot, resolved_bank, ids)
+                        self._record_forwarded_tokens(slot, _logical_record_bank or resolved_bank, ids)
                     return {}, {}
 
                 pos_ids = (
@@ -383,7 +399,7 @@ class _TurnDecode:
                 slot.last_logits = pass_out.logits[0, -1, :].detach().float()
                 self._record_slot_overlay_forward(slot, eff_sb, prior_seq_len=past_seen)
                 if record_tokens:
-                    self._record_forwarded_tokens(slot, resolved_bank, ids)
+                    self._record_forwarded_tokens(slot, _logical_record_bank or resolved_bank, ids)
 
             if anchor_out is not None and anc_z_buf is not None and anc_h_buf is not None:
                 if bool(anchor_out.get("_keep_on_device", False)):
@@ -451,6 +467,7 @@ class _TurnDecode:
         try:
             slot.active_ll_matcher = None
             slot.active_grammar_span_key = None
+            slot.active_edit_hinge = None
             slot.utf8_decoder.reset()
             if do_reset:
                 slot.cache = None

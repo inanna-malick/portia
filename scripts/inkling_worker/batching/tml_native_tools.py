@@ -221,11 +221,20 @@ def decode_tml_native_bash_guided_replay(turn: Any):
                     turn.captured_anchors_by_kind[kind_key] = _bind_anc(anc_cur, emitted_tid)
             cur_start = cursor_pos + 1
         if cur_start < len(turn.payload_token_ids):
-            yield from turn._forward_chunk_on_slot(
-                turn.resolved_payload_bank,
-                turn.payload_token_ids[cur_start:],
-                want_anchor=False,
-            )
+            from ..engine.edit_hinge import EDIT_PAYLOAD_BANK, EditNewStringHingeTracker
+
+            rem_ids = turn.payload_token_ids[cur_start:]
+            if len(rem_ids) == 1 and turn.resolved_payload_bank == EDIT_PAYLOAD_BANK and tool_hdr is not None:
+                phys_b = EditNewStringHingeTracker().step_token_bytes(turn.eng._raw_token_bytes(rem_ids[0]))
+                yield from turn._forward_chunk_on_slot(phys_b, rem_ids, want_anchor=False)
+                if turn.slot.session_token_banks:
+                    turn.slot.session_token_banks[-1] = EDIT_PAYLOAD_BANK
+            else:
+                yield from turn._forward_chunk_on_slot(
+                    turn.resolved_payload_bank,
+                    rem_ids,
+                    want_anchor=False,
+                )
     yield from turn._forward_chunk_on_slot(
         BASE_BANK,
         [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],

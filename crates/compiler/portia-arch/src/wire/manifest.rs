@@ -62,13 +62,91 @@ fn check_qwen3_vocab(vp: &WireVocabChannelPatchJson) -> Result<(), V2CompilerErr
     Ok(())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Geodesic `SO(d)` attention sink / output-gate head rotation specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingGeodesicHeadSpec {
+    pub head: usize,
+    pub tangent_dir: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_angle_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub o_gate_angle_deg: Option<f32>,
+    #[serde(default = "default_true")]
+    pub enforce_unit_sphere: bool,
+}
+
+/// Layer-general attention sink / output-gate valve overlay (`antitilts` entry).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingAntitiltSpec {
+    pub layer_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valve_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_proj_rows: Option<BTreeMap<usize, Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub o_gate_proj_rows: Option<BTreeMap<usize, Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geodesic_heads: Option<Vec<InklingGeodesicHeadSpec>>,
+}
+
+/// Additive post-sigmoid `e_score_correction_bias` delta on `(layer_index, expert_index)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingRouterNudgeSpec {
+    pub layer_index: usize,
+    pub expert_index: usize,
+    pub bias_delta: f32,
+}
+
+/// Native MoE router row replacement (with optional post-sigmoid bias override).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingRouterRepointSpec {
+    pub layer_index: usize,
+    pub expert_index: usize,
+    pub router_row: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_bias: Option<f32>,
+}
+
+/// Per-phase dynamic Inkling native brake overlay mounted under `inkling_brakes.phase_brakes`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InklingPhaseBrakeSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alcoves: Vec<safetensors_surgeon::inkling::InklingDormantAlcoveSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antitilt: Option<safetensors_surgeon::inkling::L23AttentionGeodesicPatchSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antitilts: Vec<InklingAntitiltSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_nudges: Vec<InklingRouterNudgeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_repoints: Vec<InklingRouterRepointSpec>,
+}
+
 /// Zero-width native edits mounted during Inkling stage replay and inference.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InklingBrakes {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alcoves: Vec<safetensors_surgeon::inkling::InklingDormantAlcoveSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antitilt: Option<safetensors_surgeon::inkling::L23AttentionGeodesicPatchSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antitilts: Vec<InklingAntitiltSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_nudges: Vec<InklingRouterNudgeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub router_repoints: Vec<InklingRouterRepointSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_brakes: BTreeMap<WireBankKey, InklingPhaseBrakeSpec>,
 }
 
 /// Parametric executable runtime manifest consumed by `portia_qwen_stdio_worker.py`,
@@ -227,13 +305,20 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
 
     /// Return the deterministic sorted union of non-`Base` dynamic banks steered by this manifest
     /// across `self.banks` (`SwiGLU` slot tables), `self.recurrent_span_gates` (`Gated-DeltaNet`
-    /// span-gate bias tables), and any sealed `bank_release` / `recurrent_shutters` routing.
+    /// span-gate bias tables), `self.inkling_brakes` `phase_brakes`, and any sealed `bank_release`
+    /// / `recurrent_shutters` routing.
     #[must_use]
     pub fn effective_steered_banks(&self) -> BTreeSet<portia_core::CartridgeBank> {
         let mut out: BTreeSet<portia_core::CartridgeBank> = self
             .banks
             .keys()
             .chain(self.recurrent_span_gates.keys())
+            .chain(
+                self.inkling_brakes
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|b| b.phase_brakes.keys()),
+            )
             .map(|k| k.bank())
             .filter(|b| *b != portia_core::CartridgeBank::Base)
             .collect();

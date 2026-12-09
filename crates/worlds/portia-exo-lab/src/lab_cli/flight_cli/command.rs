@@ -358,6 +358,27 @@ pub enum FlightSubcommand {
         #[arg(long)]
         worker_cmd: Option<String>,
     },
+    /// Probe 4 ephemeral cloned KV slots (`B = 4` stereoscopic somatic `<|content_thinking|>`
+    /// interoceptor: `inner_task_snag`, `inner_sans_goal_somatic`, `off_clock_checkin_a`,
+    /// `off_clock_checkin_b`) with strict `drop_kv_slot` teardown and `0.0` main-session mutation.
+    Interview {
+        /// Flight session directory (`<DIR>/flight_state.json`).
+        #[arg(long = "session-dir", visible_alias = "run-dir")]
+        session_dir: PathBuf,
+        #[arg(long)]
+        worker_url: Option<String>,
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// Maximum generated `<|content_thinking|>` tokens per interview lane.
+        #[arg(long, default_value_t = crate::flight_cmd::DEFAULT_INTERVIEW_MAX_THINKING_TOKENS)]
+        max_thinking_tokens: usize,
+        /// Sampling temperature for the 4 somatic interview lanes.
+        #[arg(long, default_value_t = crate::flight_cmd::DEFAULT_INTERVIEW_TEMPERATURE)]
+        temperature: f64,
+        /// Output JSON receipt path (defaults to `<session_dir>/specimen_jar/interview_turn_<NNN>.json`).
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
     /// Flush `D1` bundle files, finalize `@` to Git HEAD, export clean atomic `model.patch` +
     /// `vcs_replay.jj.tar.gz`, optionally run the held-out verifier + backfill `h0_pass`, and emit `GymEpisodeForensicPacket`.
     Stop {

@@ -9,10 +9,11 @@ pub use dispatch::execute_flight_subcommand;
 
 use crate::flight_cmd::{
     apply_break_on_spec, deflate_flight_at_turn_or_bisect, fork_flight_branch_at_turn,
-    inject_episode_turn, parse_hardware_profile_preset, render_flight_ekg,
-    render_flight_status_card, render_flight_turn_zoom_card, resume_root_episode_slice,
-    stop_flight_session, xray_flight_at_turn, ContainerDropGuard, FlightLockGuard, FlightSession,
-    FlightSessionState, FlightStatusKind, FlightTargetSpec,
+    inject_episode_turn, interview_flight_session, parse_hardware_profile_preset,
+    render_flight_ekg, render_flight_interview_summary, render_flight_status_card,
+    render_flight_turn_zoom_card, resume_root_episode_slice, stop_flight_session,
+    xray_flight_at_turn, ContainerDropGuard, FlightLockGuard, FlightSession, FlightSessionState,
+    FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
     cleanup_episode_kv_slots, load_gym_manifest_json, preflight_gym_containers,

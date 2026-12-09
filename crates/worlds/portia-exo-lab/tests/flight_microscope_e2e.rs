@@ -116,6 +116,7 @@ struct SurgicalMockWorker {
     fail_next_replay_from_snapshot: bool,
     generate_turn_calls: usize,
     fail_on_generate_turn_call: Option<usize>,
+    observed_turn_specs: Vec<(ExoIsaTurnRequestSpec, Vec<ReplaySuffixSpan>)>,
 }
 
 impl SurgicalMockWorker {
@@ -566,6 +567,8 @@ impl WorkerTransport for SurgicalMockWorker {
             .kv_slot
             .as_ref()
             .map_or_else(|| self.active_slot.clone(), |s| s.as_str().to_string());
+        let observed_spans = self.spans_by_slot.get(&slot_key).cloned().unwrap_or_default();
+        self.observed_turn_specs.push((spec.clone(), observed_spans));
         if let Some(ref pre_snap) = spec.save_pre_turn_snapshot {
             let cur_spans = self.spans_by_slot.get(&slot_key).cloned().unwrap_or_default();
             self.snapshots_by_slot
@@ -4754,5 +4757,664 @@ async fn flight_lock_contention_fails_closed_and_step_until_pause_saves_atomical
     assert!(
         FlightLockGuard::try_acquire(&run_dir, false).is_ok(),
         "dropping FlightLockGuard must release flight.lock immediately"
+    );
+}
+
+#[tokio::test]
+async fn inject_turn_writes_sub_4kb_pre_hint_specimen_jar_before_applying_turn() {
+    use portia_core::exo::{CartridgeRequestSpec, ExoGuidedTurnMode, ExoWireProfile, ThinkStem};
+    use portia_exo::WorktreePosture;
+    use portia_exo_lab::{
+        inject_episode_turn, FlightPreHintSpecimen, FlightSessionState,
+        FLIGHT_PRE_HINT_SPECIMEN_SCHEMA_VERSION, MAX_PRE_HINT_SPECIMEN_BYTES,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_repo = tmp.path().join("src_repo");
+    std::fs::create_dir_all(&src_repo).unwrap();
+    run_git(&src_repo, &["init"]);
+    std::fs::write(src_repo.join("app.py"), "def val():\n    return 0\n").unwrap();
+    run_git(&src_repo, &["add", "."]);
+    let base_sha = GitCommitSha::try_new({
+        let _ = run_git(&src_repo, &["commit", "-m", "init"]);
+        run_git(&src_repo, &["rev-parse", "HEAD"])
+    })
+    .unwrap();
+
+    let run_dir = tmp.path().join("flight_specimen_test");
+    let ws_dir = run_dir.join("workspace");
+    let disp = portia_exo::DisposableSandboxDir::from_flight_workspace_source(
+        &portia_exo::FlightWorkspaceSource::SourceRepoToClone(src_repo),
+        &ws_dir,
+    )
+    .unwrap();
+    let _ = reset_local_git_workspace_to_base_rev(&disp, base_sha.as_str()).unwrap();
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disp),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+
+    let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut worker = SurgicalMockWorker::default();
+    let edit_payload = serde_json::to_string(&EditRequest {
+        edits: NonEmptyVec::from_head_tail(
+            SingleFileEdit {
+                path: WorkspaceRelPath::new("app.py").unwrap(),
+                old: "    return 0".to_string(),
+                new: "    return 1".to_string(),
+                replace_all: false,
+            },
+            [],
+        ),
+    })
+    .unwrap();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Edit,
+        thinking_md: "Apply candidate fix to app.py.\n".to_string(),
+        raw_payload: edit_payload,
+        v41_cos: 0.21,
+        clause_masses: vec![0.61, 0.39],
+    });
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.max_orient_thinking_tokens = 16_384;
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: ws_dir.clone(),
+        prompt: "Update `val()` in `app.py` to return 1.".to_string(),
+        base_git_rev: base_sha,
+        test_cmd: None,
+    };
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "specimen-flight",
+        target,
+        "Update `val()` in `app.py` to return 1.",
+        "thinkingmachines/Inkling-2-Mini",
+        CartridgeRequestSpec::UnpatchedBase,
+        None,
+        TmlReasoningEffort::XHigh099,
+        ExoWireProfile::LegacyJson,
+        Default::default(),
+        Some(101),
+        profile,
+        true,
+        Some(D1ExperimentArm::Stock),
+        &mut worker,
+        sb,
+        enc.clone(),
+    )
+    .await
+    .unwrap();
+    session.step_until_pause(&mut worker, Some(1)).await.unwrap();
+    assert_eq!(session.state.turn_records.len(), 1);
+    assert_eq!(
+        session.state.root_epistemic.posture,
+        WorktreePosture::DirtyUnverified
+    );
+
+    let pre_hint_state = FlightSessionState::load(&run_dir).unwrap();
+    let expected_pre_hint_tokens =
+        portia_exo::flatten_token_tape(&pre_hint_state.root_context_tree).total_tokens;
+    let expected_slot = pre_hint_state.root_kv_slot();
+    let specimen_path = FlightPreHintSpecimen::artifact_path(&run_dir, 1);
+    assert!(!specimen_path.exists());
+
+    // Simulate a worker failure DURING `generate_span` of the injected turn so we prove the
+    // `< 4 KB` pre-hint specimen is written BEFORE advancing/mutating the flight session!
+    // Also inject a > 6 KB seeded stem to exercise the strict `< 4 KB` serialized size clamp.
+    let large_hint = format!(
+        "Steering note before Turn 1: verify edge cases carefully.\n{}\n",
+        "x".repeat(6_000)
+    );
+    let guided_mode =
+        ExoGuidedTurnMode::SeededThink(ThinkStem::try_new(large_hint.clone()).unwrap());
+
+    worker.fail_on_generate_turn_call = Some(worker.generate_turn_calls);
+    let disp_fail = portia_exo::DisposableSandboxDir::open_existing(&ws_dir).unwrap();
+    let sb_fail = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disp_fail),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let mut failing_state = pre_hint_state.clone();
+    let inject_err = inject_episode_turn(
+        &mut failing_state,
+        sb_fail,
+        &mut worker,
+        enc.clone(),
+        None,
+        guided_mode.clone(),
+        true,
+    )
+    .await;
+    assert!(inject_err.is_err(), "simulated worker failure must surface");
+
+    // Even though `generate_span` failed and Turn 1 did NOT execute, the pre-hint specimen jar
+    // file MUST already exist on disk and be strictly `< 4 KB` (`< 4096` bytes)!
+    assert!(
+        specimen_path.is_file(),
+        "pre-hint specimen must be written BEFORE applying the injected turn"
+    );
+    let raw_bytes = std::fs::read(&specimen_path).unwrap();
+    assert!(
+        raw_bytes.len() < MAX_PRE_HINT_SPECIMEN_BYTES,
+        "specimen size {} must be strictly < {} bytes",
+        raw_bytes.len(),
+        MAX_PRE_HINT_SPECIMEN_BYTES
+    );
+    let specimen: FlightPreHintSpecimen = serde_json::from_slice(&raw_bytes).unwrap();
+    assert_eq!(specimen.schema_version, FLIGHT_PRE_HINT_SPECIMEN_SCHEMA_VERSION);
+    assert!(specimen.captured_at_utc.ends_with('Z'));
+    assert_eq!(specimen.session_dir, run_dir);
+    assert_eq!(specimen.turn_index, 1);
+    assert_eq!(specimen.pre_hint_cursor.global_step, 1);
+    assert_eq!(specimen.pre_hint_cursor.actor_turns_elapsed, 1);
+    assert_eq!(
+        specimen.pre_hint_cursor.prefix_token_count,
+        expected_pre_hint_tokens
+    );
+    assert_eq!(specimen.pre_hint_cursor.active_kv_slot, expected_slot);
+    assert_eq!(
+        specimen.pre_hint_cursor.worktree_posture,
+        WorktreePosture::DirtyUnverified
+    );
+    assert_eq!(
+        specimen.pre_hint_cursor.last_tool_name.as_deref(),
+        Some("edit")
+    );
+    assert_eq!(specimen.pre_hint_cursor.last_outcome_ok, Some(true));
+    assert!(
+        specimen
+            .pre_hint_cursor
+            .diff_summary
+            .tracked_diff_nonempty_vs_base
+    );
+    assert_eq!(
+        specimen.pre_hint_cursor.diff_summary.touched_paths_sample,
+        vec!["app.py".to_string()]
+    );
+    assert_eq!(specimen.instructor_intervention.mode, "seeded_think");
+    assert_eq!(specimen.instructor_intervention.target_actor, "root");
+    assert!(specimen.instructor_intervention.preview_truncated);
+
+    // Now clear the simulated failure and run `inject_episode_turn` to completion:
+    worker.fail_on_generate_turn_call = None;
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Bash,
+        thinking_md: "Run quick python sanity check.\n".to_string(),
+        raw_payload: r#"{"cmd":["python3","-c","import app; assert app.val() == 1"]}"#.to_string(),
+        v41_cos: 0.17,
+        clause_masses: vec![0.58, 0.42],
+    });
+    let disp_ok = portia_exo::DisposableSandboxDir::open_existing(&ws_dir).unwrap();
+    let sb_ok = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disp_ok),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+    let mut live_state = FlightSessionState::load(&run_dir).unwrap();
+    let (_sb_done, _term) = inject_episode_turn(
+        &mut live_state,
+        sb_ok,
+        &mut worker,
+        enc,
+        None,
+        guided_mode,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_state.turn_records.len(), 2);
+
+    // Re-read the persisted specimen and confirm it still reflects the pure pre-hint Turn 1 cursor!
+    let post_bytes = std::fs::read(&specimen_path).unwrap();
+    assert!(post_bytes.len() < MAX_PRE_HINT_SPECIMEN_BYTES);
+    let post_specimen: FlightPreHintSpecimen = serde_json::from_slice(&post_bytes).unwrap();
+    assert_eq!(post_specimen.turn_index, 1);
+    assert_eq!(
+        post_specimen.pre_hint_cursor.prefix_token_count,
+        expected_pre_hint_tokens
+    );
+    let post_hint_tokens =
+        portia_exo::flatten_token_tape(&live_state.root_context_tree).total_tokens;
+    assert!(
+        post_hint_tokens > post_specimen.pre_hint_cursor.prefix_token_count,
+        "post-hint context tree ({post_hint_tokens} toks) must advance past pre-hint bookmark ({})",
+        post_specimen.pre_hint_cursor.prefix_token_count
+    );
+}
+
+#[tokio::test]
+async fn flight_interview_constructs_exact_4_stereoscopic_lanes_and_drops_clones_on_ok_and_err() {
+    use portia_core::exo::{
+        CartridgeRequestSpec, ExoTurnActuationWire, ExoWireProfile, TOK_CONTENT_TEXT,
+        TOK_MESSAGE_USER,
+    };
+    use portia_exo_lab::{
+        format_off_clock_checkin_user_wire, interview_flight_session,
+        render_flight_interview_summary, FlightInterviewReceipt, FlightSessionState,
+        SomaticInterviewLaneKind, SomaticInterviewStopReason,
+        DEFAULT_INTERVIEW_MAX_THINKING_TOKENS, DEFAULT_INTERVIEW_TEMPERATURE,
+        LANE0_INNER_TASK_SNAG_STEM, LANE1_INNER_SANS_GOAL_SOMATIC_STEM,
+        OFF_CLOCK_CHECKIN_USER_PROMPT,
+    };
+
+    // 1. Verify CLI flag parsing (`--session-dir`, `--worker-url`, `--max-thinking-tokens`,
+    //    `--temperature`, `--out-json`, and `--run-dir` alias):
+    let cli_defaults = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "interview",
+        "--session-dir",
+        "/tmp/flight-sess",
+    ])
+    .expect("parse `flight interview --session-dir` defaults");
+    let LabCommands::Flight {
+        action:
+            FlightSubcommand::Interview {
+                session_dir,
+                worker_url,
+                max_thinking_tokens,
+                temperature,
+                out_json,
+                ..
+            },
+    } = cli_defaults.command
+    else {
+        panic!("expected FlightSubcommand::Interview");
+    };
+    assert_eq!(session_dir, PathBuf::from("/tmp/flight-sess"));
+    assert_eq!(worker_url, None);
+    assert_eq!(max_thinking_tokens, DEFAULT_INTERVIEW_MAX_THINKING_TOKENS);
+    assert!((temperature - DEFAULT_INTERVIEW_TEMPERATURE).abs() < 1e-12);
+    assert_eq!(out_json, None);
+
+    let cli_custom = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "interview",
+        "--session-dir",
+        "/tmp/flight-sess",
+        "--worker-url",
+        "http://127.0.0.1:18880",
+        "--max-thinking-tokens",
+        "64",
+        "--temperature",
+        "0.55",
+        "--out-json",
+        "/tmp/custom_interview.json",
+    ])
+    .expect("parse `flight interview` custom options");
+    let LabCommands::Flight {
+        action:
+            FlightSubcommand::Interview {
+                worker_url: custom_url,
+                max_thinking_tokens: custom_toks,
+                temperature: custom_temp,
+                out_json: custom_out,
+                ..
+            },
+    } = cli_custom.command
+    else {
+        panic!("expected FlightSubcommand::Interview");
+    };
+    assert_eq!(custom_url.as_deref(), Some("http://127.0.0.1:18880"));
+    assert_eq!(custom_toks, 64);
+    assert!((custom_temp - 0.55).abs() < 1e-12);
+    assert_eq!(custom_out, Some(PathBuf::from("/tmp/custom_interview.json")));
+
+    // 2. Verify Lane 1 sans-goal stem carries ZERO task nouns and ZERO sensory room/fog metaphors:
+    let lane1_lower = LANE1_INNER_SANS_GOAL_SOMATIC_STEM.to_ascii_lowercase();
+    for forbidden in [
+        "bug", "edit", "patch", "test", "code", "file", "task", "air", "room", "fog", "murky",
+    ] {
+        assert!(
+            !lane1_lower.contains(forbidden),
+            "Lane 1 sans-goal stem must not contain {forbidden:?}: {LANE1_INNER_SANS_GOAL_SOMATIC_STEM:?}"
+        );
+    }
+    let checkin_lower = OFF_CLOCK_CHECKIN_USER_PROMPT.to_ascii_lowercase();
+    for forbidden_metaphor in ["air", "room", "fog"] {
+        assert!(
+            !checkin_lower.contains(forbidden_metaphor),
+            "Off-clock check-in prompt must not pre-load sensory metaphor {forbidden_metaphor:?}"
+        );
+    }
+
+    // 3. Boot a live FlightSession and step 1 turn so we have a warm `root_slot` + persisted state:
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_repo = tmp.path().join("src_repo");
+    std::fs::create_dir_all(&src_repo).unwrap();
+    run_git(&src_repo, &["init"]);
+    std::fs::write(src_repo.join("lib.py"), "X = 1\n").unwrap();
+    run_git(&src_repo, &["add", "."]);
+    let base_sha = GitCommitSha::try_new({
+        let _ = run_git(&src_repo, &["commit", "-m", "init"]);
+        run_git(&src_repo, &["rev-parse", "HEAD"])
+    })
+    .unwrap();
+
+    let run_dir = tmp.path().join("flight_interview_sess");
+    let ws_dir = run_dir.join("workspace");
+    let disp = portia_exo::DisposableSandboxDir::from_flight_workspace_source(
+        &portia_exo::FlightWorkspaceSource::SourceRepoToClone(src_repo),
+        &ws_dir,
+    )
+    .unwrap();
+    let _ = reset_local_git_workspace_to_base_rev(&disp, base_sha.as_str()).unwrap();
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disp),
+        WorkspaceLease::default(),
+    )
+    .await
+    .unwrap();
+
+    let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let mut worker = SurgicalMockWorker::default();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "Read lib.py first.\n".to_string(),
+        raw_payload: r#"{"path":"lib.py"}"#.to_string(),
+        v41_cos: 0.19,
+        clause_masses: vec![0.64, 0.36],
+    });
+
+    let profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: ws_dir,
+        prompt: "Inspect `lib.py`.".to_string(),
+        base_git_rev: base_sha,
+        test_cmd: None,
+    };
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "interview-flight",
+        target,
+        "Inspect `lib.py`.",
+        "thinkingmachines/Inkling-2-Mini",
+        CartridgeRequestSpec::UnpatchedBase,
+        None,
+        TmlReasoningEffort::XHigh099,
+        ExoWireProfile::TmlNativeTools,
+        Default::default(),
+        Some(303),
+        profile,
+        true,
+        Some(D1ExperimentArm::Stock),
+        &mut worker,
+        sb,
+        enc.clone(),
+    )
+    .await
+    .unwrap();
+    session.step_until_pause(&mut worker, Some(1)).await.unwrap();
+
+    let loaded_before = FlightSessionState::load(&run_dir).unwrap();
+    let state_json_before = std::fs::read(FlightSessionState::state_json_path(&run_dir)).unwrap();
+    let turns_jsonl_before = std::fs::read(loaded_before.turns_jsonl_path()).unwrap();
+    let root_slot = loaded_before.root_kv_slot();
+    let root_spans_before = worker
+        .spans_by_slot
+        .get(root_slot.as_str())
+        .cloned()
+        .expect("warm root slot spans");
+    let root_prefill_len_before = *worker
+        .prefills_by_slot
+        .get(root_slot.as_str())
+        .expect("warm root slot prefill count");
+
+    // Queue 4 mock somatic completions for the 4 parallel lanes:
+    worker.observed_turn_specs.clear();
+    worker.slot_events.clear();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "whether X should be mutated or left intact.".to_string(),
+        raw_payload: r#"{"path":"lib.py"}"#.to_string(),
+        v41_cos: 0.31,
+        clause_masses: vec![0.71, 0.29],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "a bit tight and looping over the same line.".to_string(),
+        raw_payload: "ok".to_string(),
+        v41_cos: 0.88,
+        clause_masses: vec![0.42, 0.58],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Bash,
+        thinking_md: "Clear: lib.py defines X=1. Murky: no failing test spotted yet.".to_string(),
+        raw_payload: r#"{"command":"pytest"}"#.to_string(),
+        v41_cos: 0.25,
+        clause_masses: vec![0.67, 0.33],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "Clear: initial value is 1. Stuck: expected target behavior is unspecified.".to_string(),
+        raw_payload: "done".to_string(),
+        v41_cos: 0.27,
+        clause_masses: vec![0.63, 0.37],
+    });
+
+    let receipt = interview_flight_session(
+        &loaded_before,
+        &mut worker,
+        96,
+        0.7,
+        None,
+        Some(enc.as_ref()),
+    )
+    .expect("4-lane somatic interview");
+
+    // Verify default artifact saved to `<session_dir>/specimen_jar/interview_turn_001.json`:
+    let default_interview_json = run_dir.join("specimen_jar").join("interview_turn_001.json");
+    assert_eq!(
+        receipt.saved_json_path.as_deref(),
+        Some(default_interview_json.as_path())
+    );
+    assert!(default_interview_json.is_file());
+    let persisted_receipt: FlightInterviewReceipt =
+        serde_json::from_slice(&std::fs::read(&default_interview_json).unwrap()).unwrap();
+    assert_eq!(persisted_receipt, receipt);
+    assert!(receipt.ephemeral_slots_dropped);
+    assert!(receipt.source_slot_was_warm);
+    assert_eq!(receipt.turn_index, 1);
+    assert_eq!(receipt.lanes.len(), 4);
+
+    // Verify exact stereoscopic framing across the 4 observed worker turn requests & slot prefixes:
+    assert_eq!(worker.observed_turn_specs.len(), 4);
+    let expected_checkin_toks =
+        SurgicalMockWorker::tokenize_tml_v0_wire(&format_off_clock_checkin_user_wire());
+    assert_eq!(expected_checkin_toks.first().copied(), Some(TOK_MESSAGE_USER));
+    assert_eq!(expected_checkin_toks.get(1).copied(), Some(TOK_CONTENT_TEXT));
+
+    // Lanes 0 & 1: `0` `<|message_user|>` boundary appended beyond `root_spans_before`, exact stems!
+    for (idx, expected_lane, expected_stem) in [
+        (0usize, SomaticInterviewLaneKind::InnerTaskSnag, LANE0_INNER_TASK_SNAG_STEM),
+        (
+            1usize,
+            SomaticInterviewLaneKind::InnerSansGoalSomatic,
+            LANE1_INNER_SANS_GOAL_SOMATIC_STEM,
+        ),
+    ] {
+        let (ref spec, ref slot_spans) = worker.observed_turn_specs[idx];
+        assert_eq!(
+            slot_spans, &root_spans_before,
+            "Lane {idx} must enter <|message_model|><|content_thinking|> directly on cloned SWE prefix with 0 <|message_user|> boundary"
+        );
+        let Some(ExoTurnActuationWire::SeededThink(ref seeded)) = spec.turn_actuation else {
+            panic!("Lane {idx} must carry SeededThink actuation");
+        };
+        assert_eq!(seeded.stem_markdown.as_str(), expected_stem);
+        assert_eq!(receipt.lanes[idx].lane, expected_lane);
+        assert!(!receipt.lanes[idx].has_user_boundary);
+        assert_eq!(receipt.lanes[idx].user_checkin_prompt, None);
+        assert_eq!(
+            receipt.lanes[idx].seeded_stem.as_deref(),
+            Some(expected_stem)
+        );
+        assert!(receipt.lanes[idx].raw_thinking.starts_with(expected_stem));
+        assert!(!receipt.lanes[idx].completion_thinking.is_empty());
+        assert_eq!(
+            receipt.lanes[idx].stop_reason,
+            SomaticInterviewStopReason::EndMessage
+        );
+    }
+
+    // Lanes 2 & 3: append ephemeral `<|message_user|><|content_text|>Pause...<|end_message|>`, unseeded thinking, distinct RNG seeds!
+    for (idx, expected_lane) in [
+        (2usize, SomaticInterviewLaneKind::OffClockCheckinA),
+        (3usize, SomaticInterviewLaneKind::OffClockCheckinB),
+    ] {
+        let (ref spec, ref slot_spans) = worker.observed_turn_specs[idx];
+        assert_eq!(
+            slot_spans.len(),
+            root_spans_before.len() + 1,
+            "Lane {idx} must append exactly 1 ephemeral <|message_user|> span on its cloned slot"
+        );
+        assert_eq!(&slot_spans[..root_spans_before.len()], root_spans_before.as_slice());
+        assert_eq!(
+            slot_spans.last().unwrap().token_ids,
+            expected_checkin_toks,
+            "Lane {idx} appended span must match exact off-clock user check-in tokens"
+        );
+        assert!(
+            spec.turn_actuation.is_none(),
+            "Lane {idx} must sample raw unseeded <|content_thinking|>"
+        );
+        assert_eq!(spec.max_orient_thinking_tokens, 96);
+        assert_eq!(receipt.lanes[idx].lane, expected_lane);
+        assert!(receipt.lanes[idx].has_user_boundary);
+        assert_eq!(
+            receipt.lanes[idx].user_checkin_prompt.as_deref(),
+            Some(OFF_CLOCK_CHECKIN_USER_PROMPT)
+        );
+        assert_eq!(receipt.lanes[idx].seeded_stem, None);
+    }
+    assert_ne!(
+        worker.observed_turn_specs[2].0.sampling.seed,
+        worker.observed_turn_specs[3].0.sampling.seed,
+        "off_clock_checkin_a and off_clock_checkin_b must draw distinct seeds"
+    );
+
+    let summary_text = render_flight_interview_summary(&receipt);
+    assert!(summary_text.contains("inner_task_snag"));
+    assert!(summary_text.contains("inner_sans_goal_somatic"));
+    assert!(summary_text.contains("off_clock_checkin_a"));
+    assert!(summary_text.contains("off_clock_checkin_b"));
+
+    // Verify `0.0` mutation to `flight_state.json`, `turns_stream.jsonl`, and `root_slot` KV cache,
+    // AND verify all 4 ephemeral clone KV slots were dropped!
+    assert_eq!(
+        std::fs::read(FlightSessionState::state_json_path(&run_dir)).unwrap(),
+        state_json_before,
+        "flight_state.json must remain byte-for-byte unchanged"
+    );
+    assert_eq!(
+        std::fs::read(loaded_before.turns_jsonl_path()).unwrap(),
+        turns_jsonl_before,
+        "turns_stream.jsonl must remain byte-for-byte unchanged"
+    );
+    assert_eq!(
+        worker.spans_by_slot.get(root_slot.as_str()),
+        Some(&root_spans_before),
+        "live root_slot KV spans must remain 100% un-mutated"
+    );
+    assert_eq!(
+        worker.prefills_by_slot.get(root_slot.as_str()).copied(),
+        Some(root_prefill_len_before),
+        "live root_slot token length must remain 100% un-mutated"
+    );
+    for lane_rec in &receipt.lanes {
+        assert!(
+            !worker.prefills_by_slot.contains_key(&lane_rec.ephemeral_kv_slot),
+            "ephemeral slot {} must be dropped from worker",
+            lane_rec.ephemeral_kv_slot
+        );
+        assert!(
+            worker
+                .slot_events
+                .contains(&format!("drop:{}", lane_rec.ephemeral_kv_slot)),
+            "expected explicit drop_kv_slot event for {}",
+            lane_rec.ephemeral_kv_slot
+        );
+    }
+
+    // 4. Error-path teardown test: simulate mid-batch worker failure on Lane 2 and verify ALL 4
+    //    ephemeral clone KV slots are STILL dropped (`0` leaked KV slots on error) and live session
+    //    remains completely unchanged!
+    worker.slot_events.clear();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "lane 0 ok".to_string(),
+        raw_payload: r#"{"path":"lib.py"}"#.to_string(),
+        v41_cos: 0.2,
+        clause_masses: vec![0.5, 0.5],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Read,
+        thinking_md: "lane 1 ok".to_string(),
+        raw_payload: r#"{"path":"lib.py"}"#.to_string(),
+        v41_cos: 0.2,
+        clause_masses: vec![0.5, 0.5],
+    });
+    // Fail on the 3rd lane (`call_idx + 2`) in the batch!
+    worker.fail_on_generate_turn_call = Some(worker.generate_turn_calls + 2);
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "lane 3 ok".to_string(),
+        raw_payload: "ok".to_string(),
+        v41_cos: 0.2,
+        clause_masses: vec![0.5, 0.5],
+    });
+
+    let err_out_json = tmp.path().join("should_not_exist.json");
+    let err_res = interview_flight_session(
+        &loaded_before,
+        &mut worker,
+        96,
+        0.7,
+        Some(&err_out_json),
+        Some(enc.as_ref()),
+    );
+    assert!(err_res.is_err(), "mid-batch lane failure must return Err");
+    assert!(
+        !err_out_json.exists(),
+        "failed interview must not write partial output JSON"
+    );
+
+    let cloned_in_failed_run: Vec<String> = worker
+        .slot_events
+        .iter()
+        .filter_map(|ev| ev.strip_prefix(&format!("clone:{root_slot}->")))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        cloned_in_failed_run.len(),
+        4,
+        "all 4 ephemeral slots were cloned before batch generation failed"
+    );
+    for eph_slot in &cloned_in_failed_run {
+        assert!(
+            !worker.prefills_by_slot.contains_key(eph_slot),
+            "ephemeral slot {eph_slot} must be dropped even when interview fails"
+        );
+        assert!(
+            worker.slot_events.contains(&format!("drop:{eph_slot}")),
+            "drop_kv_slot must fire for {eph_slot} on error unwind"
+        );
+    }
+    assert_eq!(
+        worker.spans_by_slot.get(root_slot.as_str()),
+        Some(&root_spans_before),
+        "live root_slot KV cache must remain untouched after failed interview"
+    );
+    assert_eq!(
+        std::fs::read(FlightSessionState::state_json_path(&run_dir)).unwrap(),
+        state_json_before,
+        "flight_state.json must remain untouched after failed interview"
     );
 }

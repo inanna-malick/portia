@@ -464,6 +464,13 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
+    let _ = state.preflight_guided_turn(target_actor, &mode, bpe_encoder.as_ref())?;
+    let _ = write_pre_hint_specimen_bookmark(
+        state,
+        target_actor,
+        &mode,
+        Some(bpe_encoder.as_ref()),
+    )?;
     let mut session = FlightSession::resume(
         state.clone(),
         sandbox,

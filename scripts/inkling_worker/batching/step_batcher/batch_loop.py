@@ -4,7 +4,7 @@ from __future__ import annotations
 from .. import step_batcher as _pkg
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 from enum import Enum
@@ -12,6 +12,7 @@ from enum import Enum
 import torch
 
 from ...sidecar_banks import SidecarMoEWrapper
+from ...sidecar_banks.batched_gather import resolve_decode_batch_fusion
 from ..gpu_deflator import GpuVisit41DeflationStepper
 from worker_common.banks import AnchorKind, LoopSiteKey
 from worker_common.inkling_loop_pass import LayerVisitResult, VisitCallContext
@@ -341,17 +342,19 @@ class _BatchLoop:
         if not cursors:
             return []
         eng = self.engine
-        groups: dict[int, list[tuple[int, BatchStepCursor]]] = {}
-        for idx, cur in enumerate(cursors):
-            sb = cur.sidecar_bank if cur.sidecar_bank is not None else eng._effective_sidecar_bank_for_slot(cur.slot)
-            model = sb.effective_model(eng.model, bank=cur.resolved_bank)
-            groups.setdefault(id(model), []).append((idx, cur))
-        if len(groups) > 1:
-            # Sharing an MoE forward requires the same physical router/attention parameters.
+        cursor_sbs = [
+            cur.sidecar_bank if cur.sidecar_bank is not None else eng._effective_sidecar_bank_for_slot(cur.slot)
+            for cur in cursors
+        ]
+        group_idxs, fused_pb, model = resolve_decode_batch_fusion(
+            eng.model, cursor_sbs, [cur.resolved_bank for cur in cursors],
+            loop_passes=eng.topology.loop_passes, device=eng.device,
+        )
+        if len(group_idxs) > 1:
             ordered = []
-            for group in groups.values():
-                outputs = self.step_decode_batch([cur for _, cur in group])
-                ordered.extend((idx, item) for (idx, _), item in zip(group, outputs, strict=True))
+            for idxs in group_idxs:
+                outputs = self.step_decode_batch([cursors[i] for i in idxs])
+                ordered.extend(zip(idxs, outputs, strict=True))
             return [item for _, item in sorted(ordered, key=lambda pair: pair[0])]
 
         cfg = eng.text_config
@@ -462,40 +465,56 @@ class _BatchLoop:
                 c_idx = ctx.cache_layer_idx
                 v_step = ctx.visit_idx
                 g_pos = global_visit_pos.get(v_step)
-                attn_parts: list[torch.Tensor] = []
+                if fused_pb is not None:
+                    out_cat = fused_pb.forward_decode_attn_and_post_conv_1tok(
+                        ctx.layer_idx,
+                        c_idx,
+                        q_in,
+                        k_in,
+                        v_in,
+                        pos_ids_per_slot,
+                        [c.slot.cache for c in cursors],
+                        eng.decode_kernels,
+                    )
+                else:
+                    attn_parts = [
+                        eng.decode_kernels.forward_layer_attn_and_post_conv_1tok(
+                            lyr,
+                            q_in[b_i : b_i + 1],
+                            k_in[b_i : b_i + 1],
+                            v_in[b_i : b_i + 1],
+                            pos_ids_per_slot[b_i],
+                            cur.slot.cache,
+                            c_idx,
+                        )
+                        for b_i, cur in enumerate(cursors)
+                    ]
+                    out_cat = attn_parts[0] if b_sz == 1 else _pkg.torch.cat(attn_parts, dim=0)
                 for b_i, cur in enumerate(cursors):
                     q_b = q_in[b_i : b_i + 1]
-                    k_b = k_in[b_i : b_i + 1]
-                    v_b = v_in[b_i : b_i + 1]
-                    ac_b = eng.decode_kernels.forward_layer_attn_and_post_conv_1tok(
-                        lyr, q_b, k_b, v_b, pos_ids_per_slot[b_i], cur.slot.cache, c_idx
+                    attn_mod = (
+                        fused_pb.self_attn_for_row(ctx.layer_idx, b_i) if fused_pb is not None else lyr.self_attn
                     )
-                    if (
-                        v_step == total_steps - 1
-                        and cur.clause_token_spans
-                        and cur.clause_mass_acc is not None
-                    ):
-                        full_k_b = cur.slot.cache.layers[c_idx].keys
+                    if v_step == total_steps - 1 and cur.clause_token_spans and cur.clause_mass_acc is not None:
                         _pkg.compute_l23_post_sink_clause_mass_step(
-                            lyr.self_attn,
+                            attn_mod,
                             q_b,
                             pos_ids_per_slot[b_i],
-                            full_k_b,
+                            cur.slot.cache.layers[c_idx].keys,
                             cur.clause_token_spans,
                             cur.clause_mass_acc,
                         )
                     g_buf = anchor_g_attn_per_slot[b_i]
                     if g_pos is not None and g_buf is not None and cur.anchor_named_spans:
                         _pkg._compute_per_head_global_span_mass_1tok(
-                            lyr.self_attn,
+                            attn_mod,
                             q_b,
                             pos_ids_per_slot[b_i],
                             cur.slot.cache.layers[c_idx].keys,
                             cur.anchor_named_spans,
                             g_buf[g_pos],
                         )
-                    attn_parts.append(ac_b)
-                return attn_parts[0] if b_sz == 1 else _pkg.torch.cat(attn_parts, dim=0)
+                return out_cat
 
             def _post_mlp_conv_batched(ctx: VisitCallContext, mlp_out: torch.Tensor) -> torch.Tensor:
                 post_parts = [
@@ -635,19 +654,20 @@ class _BatchLoop:
                     )
                 )
                 position_ids = pos_ids_per_slot[0] if b_sz == 1 else _pkg.torch.cat(pos_ids_per_slot, dim=0)
-                pass_out = _pkg.run_48_visit_pass(
-                    model,
-                    input_ids,
-                    position_ids=position_ids,
-                    use_cache=False,
-                    logits_to_keep=1,
-                    return_logits=True,
-                    layer_executor=_execute_batched_visit,
-                    build_hf_masks=False,
-                    embed_overlay_fn=_batched_embed_overlay if any_embed_ov else None,
-                    unembed_overlay_fn=_batched_unembed_overlay if any_unembed_ov else None,
-                    topology=topo,
-                )
+                with fused_pb.activate() if fused_pb is not None else nullcontext():
+                    pass_out = _pkg.run_48_visit_pass(
+                        model,
+                        input_ids,
+                        position_ids=position_ids,
+                        use_cache=False,
+                        logits_to_keep=1,
+                        return_logits=True,
+                        layer_executor=_execute_batched_visit,
+                        build_hf_masks=False,
+                        embed_overlay_fn=_batched_embed_overlay if any_embed_ov else None,
+                        unembed_overlay_fn=_batched_unembed_overlay if any_unembed_ov else None,
+                        topology=topo,
+                    )
                 assert pass_out.logits is not None
                 logits_batch = pass_out.logits  # [B, 1, V]
 

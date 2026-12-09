@@ -625,6 +625,7 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     with_native_brakes.inkling_brakes = Some(portia_compiler::wire::InklingBrakes {
         alcoves: alcove_bundle_out.plan.alcoves,
         antitilt: alcove_bundle_out.plan.l23_attention_patch,
+        ..Default::default()
     });
     let error = build_inkling_export_plan(&with_native_brakes, InklingExportOptions {
         geometry: InklingExportGeometry::Skeleton(&skel),

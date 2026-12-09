@@ -288,6 +288,7 @@ def decode_tml_native_bash_turn(turn: Any):
         TOK_MESSAGE_MODEL,
         TOK_MODEL_END_SAMPLING,
     )
+    from ..engine.edit_hinge import EDIT_PAYLOAD_BANK, EditNewStringHingeTracker
     from .step_batcher.batch_loop import BatchStepCursor
 
     turn.resolved_payload_bank = turn.eff_sb.resolve_bank_key(turn.chosen_branch.payload_bank)
@@ -436,6 +437,7 @@ def decode_tml_native_bash_turn(turn: Any):
         if closed_role_opener == TOK_CONTENT_TEXT:
             mode_text = f"{prefix_str}<|content_text|>"
             cmd_scanner: TmlBashCommandAnchorScanner | None = None
+            edit_hinge: EditNewStringHingeTracker | None = None
         else:
             mode_text = f"{prefix_str}{hdr_name}<|content_invoke_tool_json|>"
             if (want_cmd_anchor or want_subcmd_anchor) and not scanned_first_bash_call and hdr_name == "bash":
@@ -443,6 +445,7 @@ def decode_tml_native_bash_turn(turn: Any):
                 cmd_scanner = TmlBashCommandAnchorScanner()
             else:
                 cmd_scanner = None
+            edit_hinge = EditNewStringHingeTracker() if blk_payload_bank == EDIT_PAYLOAD_BANK else None
 
         last_cursor_anchor = opener_close_anchor
         body_tids: list[int] = []
@@ -492,10 +495,11 @@ def decode_tml_native_bash_turn(turn: Any):
                         last_cursor_anchor, p_tid
                     )
                 want_body_anc = cmd_scanner.wants_live_cursor_capture(want_cmd_anchor, want_subcmd_anchor)
+            step_bank = edit_hinge.step_token_bytes(raw_tok_bytes) if edit_hinge is not None else blk_payload_bank
             body_res = yield BatchStepCursor(
                 slot=turn.slot,
                 token_id=p_tid,
-                resolved_bank=blk_payload_bank,
+                resolved_bank=step_bank,
                 record_token=True,
                 sidecar_bank=turn.eff_sb,
                 clause_token_spans=turn.clause_spans,
@@ -503,6 +507,8 @@ def decode_tml_native_bash_turn(turn: Any):
                 anchor_site_steps=turn.anchor_site_steps if want_body_anc else None,
                 anchor_named_spans=turn.anchor_named_spans if want_body_anc else None,
             )
+            if edit_hinge is not None and turn.slot.session_token_banks:
+                turn.slot.session_token_banks[-1] = blk_payload_bank
             if want_body_anc and (packed_body := turn._pack_step_anchor(body_res)) is not None:
                 last_cursor_anchor = packed_body
 
@@ -618,6 +624,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
         TOK_MESSAGE_MODEL,
         TOK_MODEL_END_SAMPLING,
     )
+    from ..engine.edit_hinge import EDIT_PAYLOAD_BANK, EditNewStringHingeTracker
 
     k_sibs = turn.k_siblings
     for k in range(k_sibs):
@@ -658,6 +665,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
     want_subcmd_sib = turn.need_anchors and AnchorKind.SUBCOMMAND_HEAD.value in turn.parsed_anchor_kinds
     scanned_bash_sib: list[bool] = [False for _ in range(k_sibs)]
     cmd_scanners: list[TmlBashCommandAnchorScanner | None] = [None for _ in range(k_sibs)]
+    edit_hinges: list[EditNewStringHingeTracker | None] = [None for _ in range(k_sibs)]
     last_cursor_anc_sib: list[Any] = [None for _ in range(k_sibs)]
     pending_queue: list[deque[tuple[int, str, bool]]] = [deque() for _ in range(k_sibs)]
 
@@ -767,6 +775,11 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                         want_seed_k = True
                     else:
                         cmd_scanners[k] = None
+                    edit_hinges[k] = (
+                        EditNewStringHingeTracker()
+                        if tid == TOK_INVOKE_TOOL_JSON and turn.resolved_payload_banks[k] == EDIT_PAYLOAD_BANK
+                        else None
+                    )
                     last_cursor_anc_sib[k] = None
                     body_tids[k] = []
                     body_utf8s[k] = IncrementalUtf8Decoder()
@@ -828,6 +841,7 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                         )
                     )
                     cmd_scanners[k] = None
+                    edit_hinges[k] = None
                     phase[k] = "boundary"
                     step_sibs.append(k)
                     step_tids.append(TOK_END_MESSAGE)
@@ -862,9 +876,12 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                                 last_cursor_anc_sib[k], p_tid
                             )
                         want_body_k = sc_k.wants_live_cursor_capture(want_cmd_sib, want_subcmd_sib)
+                    eh_k = edit_hinges[k]
                     step_sibs.append(k)
                     step_tids.append(p_tid)
-                    step_banks.append(turn.resolved_payload_banks[k])
+                    step_banks.append(
+                        eh_k.step_token_bytes(raw_b_k) if eh_k is not None else turn.resolved_payload_banks[k]
+                    )
                     step_anc.append(want_body_k)
                     step_anc_roles.append("cursor" if want_body_k else "")
 
