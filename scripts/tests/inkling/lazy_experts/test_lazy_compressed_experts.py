@@ -1107,8 +1107,8 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
     def test_loop_first_pinning_priority_core_loop_before_prelude_before_mxfp8(self) -> None:
         """[Witness vs Control]: On a `6`-layer checkpoint (`L0..L1` prelude `nvfp4`, `L2..L3` core loop `nvfp4`,
         `L4..L5` coda `mxfp8`, `loop_layer_index_start=2, loop_layer_index_end=4`) where free VRAM drops
-        `<= 3.5 GiB` after `3` layers, `mount_lazy_compressed_experts` pins `L2, L3` (Core Loop) and `L0`
-        (`nvfp4` Prelude at `4.4 GiB > 3.5 GiB`) while `L1` and `L4, L5` (`mxfp8` Coda) stay on mmap with `0.0` BF16 bit-drift."""
+        `<= 4.5 GiB` after `3` layers, `mount_lazy_compressed_experts` pins `L2, L3` (Core Loop) and `L0`
+        (`nvfp4` Prelude at `5.2 GiB > 4.5 GiB`) while `L1` and `L4, L5` (`mxfp8` Coda) stay on mmap with `0.0` BF16 bit-drift."""
         gib = 1024**3
         with tempfile.TemporaryDirectory() as td:
             ckpt_dir = Path(td) / "ckpt_6layer_priority"
@@ -1132,13 +1132,13 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
             vram_trace = iter(
                 [
                     (int(16.0 * gib), int(22.5 * gib)),  # initial `should_pin_compressed_experts_on_gpu`
-                    (int(14.0 * gib), int(22.5 * gib)),  # 1st attempt: L2 (Core Loop, > 3.5 GiB -> pins)
-                    (int(10.0 * gib), int(22.5 * gib)),  # 2nd attempt: L3 (Core Loop, > 3.5 GiB -> pins)
-                    (int(4.4 * gib), int(22.5 * gib)),   # 3rd attempt: L0 (Prelude nvfp4, 4.4 > 3.5 GiB -> pins)
-                    (int(3.5 * gib), int(22.5 * gib)),   # 4th attempt: L1 (<= 3.5 GiB -> mmap fallback)
-                    (int(3.4 * gib), int(22.5 * gib)),   # 5th attempt: L4 (mxfp8 Coda, <= 3.5 GiB -> mmap fallback)
-                    (int(3.4 * gib), int(22.5 * gib)),   # 6th attempt: L5 (mxfp8 Coda, <= 3.5 GiB -> mmap fallback)
-                    (int(3.4 * gib), int(22.5 * gib)),   # post-pin `clamp_pinned_lazy_expert_cache_bytes` -> 0
+                    (int(14.0 * gib), int(22.5 * gib)),  # 1st attempt: L2 (Core Loop, > 4.5 GiB -> pins)
+                    (int(10.0 * gib), int(22.5 * gib)),  # 2nd attempt: L3 (Core Loop, > 4.5 GiB -> pins)
+                    (int(5.2 * gib), int(22.5 * gib)),   # 3rd attempt: L0 (Prelude nvfp4, 5.2 > 4.5 GiB -> pins)
+                    (int(4.5 * gib), int(22.5 * gib)),   # 4th attempt: L1 (<= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # 5th attempt: L4 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # 6th attempt: L5 (mxfp8 Coda, <= 4.5 GiB -> mmap fallback)
+                    (int(4.4 * gib), int(22.5 * gib)),   # post-pin `clamp_pinned_lazy_expert_cache_bytes` -> 0
                 ]
             )
             attempted_order: list[int] = []

@@ -1178,6 +1178,75 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             self.assertTrue(Path(st_out).is_file())
             verify_option_c_pen_schedule(res_guided["spans"])
 
+    def test_adaptive_prefill_chunking_and_same_prefix_clone_auto_page(self) -> None:
+        _, _, engine = fresh_mini_engine()
+        dummy_slot = engine._new_slot_state()
+        self.assertEqual(engine._effective_prefill_chunk_tokens(dummy_slot), 512)
+        with mock.patch.object(dummy_slot, "cache", mock.Mock(get_seq_length=mock.Mock(return_value=2048))):
+            self.assertEqual(engine._effective_prefill_chunk_tokens(dummy_slot), 128)
+        with mock.patch.object(dummy_slot, "cache", mock.Mock(get_seq_length=mock.Mock(return_value=8192))):
+            self.assertEqual(engine._effective_prefill_chunk_tokens(dummy_slot), 64)
+
+        prefix_2050 = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *([42, 43, 44, 45] * 512)]
+        tail_300 = [46 + (i % 16) for i in range(300)]
+
+        engine.prefill_chunk_tokens = 4096
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "ref_unchunked", "bank": "Base", "token_batches": [prefix_2050, tail_300], "reset_kv": True},
+        )
+
+        engine.prefill_chunk_tokens = 512
+        yield_lengths: list[int] = []
+        engine._inter_chunk_yield_hook = lambda sid: yield_lengths.append(
+            int(engine._kv_slots[sid].cache.get_seq_length())
+        )
+        try:
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "adapt_chunk", "bank": "Base", "token_batches": [prefix_2050], "reset_kv": True},
+            )
+            self.assertEqual(yield_lengths, [512, 1024, 1536, 2048])
+            yield_lengths.clear()
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "adapt_chunk", "bank": "Base", "token_batches": [tail_300]},
+            )
+            self.assertEqual(yield_lengths, [2050 + 128, 2050 + 256])
+        finally:
+            engine._inter_chunk_yield_hook = None
+
+        slot_adapt = engine._kv_slots["adapt_chunk"]
+        slot_ref = engine._kv_slots["ref_unchunked"]
+        self.assertEqual(slot_adapt.cache.get_seq_length(), 2350)
+        self.assertEqual(slot_ref.cache.get_seq_length(), 2350)
+        self.assertTrue(torch.allclose(slot_adapt.last_logits, slot_ref.last_logits, atol=1e-5, rtol=1e-5))
+        kv_d, conv_d = max_cache_and_conv_diff(slot_adapt.cache, slot_ref.cache)
+        self.assertLess(kv_d, 1e-5)
+        self.assertLess(conv_d, 1e-5)
+
+        short_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "p0_root", "bank": "Base", "token_batches": [short_ids], "reset_kv": True}
+        )
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "p1_other", "bank": "Base", "token_batches": [short_ids], "reset_kv": True}
+        )
+        with mock.patch.object(engine, "device", torch.device("cuda")):
+            engine.clone_kv_slot_with_role("p0_root", "p0_b1")
+            self.assertFalse(engine._kv_slots["p0_root"].is_paged_to_cpu)
+            self.assertFalse(engine._kv_slots["p0_b1"].is_paged_to_cpu)
+
+            engine.clone_kv_slot_with_role("p0_root", "p0_b2")
+            self.assertFalse(engine._kv_slots["p0_root"].is_paged_to_cpu)
+            self.assertTrue(engine._kv_slots["p0_b1"].is_paged_to_cpu)
+            self.assertFalse(engine._kv_slots["p0_b2"].is_paged_to_cpu)
+            self.assertFalse(engine._kv_slots["p1_other"].is_paged_to_cpu)
+
+            engine.clone_kv_slot_with_role("p0_root", "p0_b3")
+            self.assertTrue(engine._kv_slots["p0_b2"].is_paged_to_cpu)
+            self.assertFalse(engine._kv_slots["p0_b3"].is_paged_to_cpu)
+
 
 if __name__ == "__main__":
     unittest.main()

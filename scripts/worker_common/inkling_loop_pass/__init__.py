@@ -35,11 +35,13 @@ from ..checkpoint import (
 )
 
 from .backbone import (
+    FastNormsAndGatesPatchHandle,
     UnwrappedInklingBackbone,
     VISIT_41_COMMITMENT_IDX,
     _CUDA_SM_MAJOR_CACHE,
     _cuda_sm_major,
     lookup_inkling_inputs_embeds,
+    patch_inkling_fast_norms_and_gates,
     unwrap_inkling_text_backbone,
 )
 from .expert_kernels import (
@@ -68,15 +70,22 @@ from .recurrence import (
 from .forward import run_48_visit_pass
 from .triton_dequant import (
     HAS_TRITON,
+    _short_conv_1tok_kernel,
+    can_use_triton_fast_kernels,
     can_use_triton_gather_dequant,
+    triton_dual_rms_norm_cat,
     triton_gather_dequant_mxfp8,
     triton_gather_dequant_nvfp4,
+    triton_message_gate_mix,
+    triton_short_conv_1tok,
+    triton_softcapped_swiglu,
 )
 
 __all__ = [
     "AnchorKind",
     "BASE_BANK",
     "ExpertsSyncFreePatchHandle",
+    "FastNormsAndGatesPatchHandle",
     "HAS_TRITON",
     "INKLING_2_MINI_HIDDEN_SIZE",
     "LayerVisitResult",
@@ -88,6 +97,7 @@ __all__ = [
     "VisitCallContext",
     "VisitStepTrace",
     "_BoundedSlidingLayer",
+    "can_use_triton_fast_kernels",
     "can_use_triton_gather_dequant",
     "clamp_blas_threads_to_one",
     "execute_visit_subblocks",
@@ -96,10 +106,14 @@ __all__ = [
     "load_inkling_text_checkpoint",
     "lookup_inkling_inputs_embeds",
     "patch_inkling_experts_sync_free",
+    "patch_inkling_fast_norms_and_gates",
     "prepare_sync_free_inkling_cache",
     "run_48_visit_pass",
+    "triton_dual_rms_norm_cat",
     "triton_gather_dequant_mxfp8",
     "triton_gather_dequant_nvfp4",
+    "triton_message_gate_mix",
+    "triton_softcapped_swiglu",
     "unwrap_inkling_text_backbone",
     "upgrade_inkling_cache_inplace",
     "verify_cuda_causal_conv1d",

@@ -85,6 +85,39 @@ class _SlotOperations:
         slot.auto_snapshots.target_device = self.device
         slot.is_paged_to_cpu = False
 
+    def _page_slot_to_cpu(self, slot: _InklingKvSlotState) -> None:
+        _pkg.move_cache_to_device(slot.cache, "cpu")
+        if slot.last_logits is not None:
+            slot.last_logits = slot.last_logits.to(device="cpu")
+        slot.snapshots.move_to_device("cpu")
+        slot.auto_snapshots.move_to_device("cpu")
+        slot.is_paged_to_cpu = True
+
+    def _auto_page_excess_prefix_slots(self, src_id: str, dst_id: str, *, max_resident: int = 2) -> list[str]:
+        if str(getattr(self.device, "type", self.device)) != "cuda":
+            return []
+        job_prefix = self._infer_job_slot_prefix({dst_id}) or self._infer_job_slot_prefix({src_id})
+        if job_prefix is None:
+            return []
+        protected = {src_id, dst_id, self._active_kv_slot_id}
+        resident_same_pfx = [
+            (sid, st) for sid, st in self._kv_slots.items()
+            if sid.startswith(job_prefix) and st.phase != _pkg.SlotPhase.POISONED and st.cache is not None and not st.is_paged_to_cpu
+        ]
+        excess = len(resident_same_pfx) - max_resident
+        if excess <= 0:
+            return []
+        paged: list[str] = []
+        for sid, st in resident_same_pfx:
+            if excess <= 0:
+                break
+            if sid in protected or st.phase != _pkg.SlotPhase.IDLE_COMMITTED:
+                continue
+            self._page_slot_to_cpu(st)
+            paged.append(sid)
+            excess -= 1
+        return paged
+
     def _save_auto_boundary_snapshot(self, slot: _InklingKvSlotState) -> None:
         if slot.cache is None:
             return
@@ -323,9 +356,11 @@ class _SlotOperations:
                 phase=_pkg.SlotPhase.LEASED,
             )
             self._commit_slot_lease(cloned_dst, dst_id)
+            self._kv_slots.pop(dst_id, None)
             self._kv_slots[dst_id] = cloned_dst
             self._unbind_unreferenced_overlay(prev_dst_override)
             self._sync_slot_overlay_pins()
+            self._auto_page_excess_prefix_slots(src_id, dst_id)
             return {
                 "status": "kv_slot_cloned",
                 "src_kv_slot": src_id,
@@ -425,9 +460,11 @@ class _SlotOperations:
             self._unbind_unreferenced_overlay(dst_ov)
             raise
 
+        self._kv_slots.pop(dst_id, None)
         self._kv_slots[dst_id] = dst
         self._unbind_unreferenced_overlay(prev_dst_override)
         self._sync_slot_overlay_pins()
+        self._auto_page_excess_prefix_slots(src_id, dst_id)
         seq_len = int(dst.cache.get_seq_length())
         out_reprefill: dict[str, Any] = {
             "status": "kv_slot_cloned",
@@ -467,6 +504,7 @@ class _SlotOperations:
         if self._active_kv_slot_id == slot_id:
             self._active_kv_slot_id = "default"
         if removed is not None:
+            had_gpu_cache = removed.cache is not None and not removed.is_paged_to_cpu
             old_override = removed.sidecar_override
             removed.cache = None
             removed.last_logits = None
@@ -484,6 +522,8 @@ class _SlotOperations:
             removed.visit41_prompt_rows_cpu = None
             self._unbind_unreferenced_overlay(old_override)
             self._sync_slot_overlay_pins()
+            if (had_gpu_cache or not self._kv_slots) and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
+                self.torch.cuda.empty_cache()
             return True
         return False
 
@@ -547,12 +587,7 @@ class _SlotOperations:
                 if not slot.is_paged_to_cpu:
                     resident_gpu.append(slot_id)
                 continue
-            _pkg.move_cache_to_device(slot.cache, "cpu")
-            if slot.last_logits is not None:
-                slot.last_logits = slot.last_logits.to(device="cpu")
-            slot.snapshots.move_to_device("cpu")
-            slot.auto_snapshots.move_to_device("cpu")
-            slot.is_paged_to_cpu = True
+            self._page_slot_to_cpu(slot)
             paged_to_cpu.append(slot_id)
 
         return {

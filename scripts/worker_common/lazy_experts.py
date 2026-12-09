@@ -8,7 +8,7 @@ experts into `49.1 GiB` of dense `BF16` (`51.6 GiB` full model) at checkpoint lo
 `~14.59 GiB` compressed expert slabs (`20` `NVFP4` + `4` `MXFP8`) in VRAM in visit-frequency
 order (`L06..L17` Core Loop -> non-loop `NVFP4` -> `MXFP8`) when `PORTIA_PIN_COMPRESSED_GPU=1`
 (falling back per-layer to zero-copy `.safetensors` CPU `mmap` slices if free VRAM drops
-`<= 3.5 GiB`), runs zero-sync 1-pass SRAM Triton gather-dequantization on pinned layers (`0` `.tolist()`
+`<= 4.5 GiB`), runs zero-sync 1-pass SRAM Triton gather-dequantization on pinned layers (`0` `.tolist()`
 host syncs, `0` `BF16` LRU thrash, `< 260 MiB` prefill scratch), and maintains a bounded `BF16`
 LRU cache (`PORTIA_EXPERT_GPU_CACHE_MB`) for unpinned layers with `0.0` `BF16` bit-drift relative
 to `Inkling2LoopDequantizeExperts` + `Interleave(dim=1)`.
@@ -51,7 +51,7 @@ _EXPERT_SHARD_KEY_RE = re.compile(
 
 _VRAM_EAGER_THRESHOLD_BYTES: int = 62 * (1024**3)
 _PIN_MIN_INITIAL_FREE_VRAM_BYTES: int = int(11.5 * (1024**3))
-_PIN_MIN_LAYER_FREE_VRAM_BYTES: int = int(3.5 * (1024**3))
+_PIN_MIN_LAYER_FREE_VRAM_BYTES: int = int(4.5 * (1024**3))
 _PIN_SUB32G_TOTAL_VRAM_THRESHOLD_BYTES: int = 32 * (1024**3)
 _PIN_SUB32G_HEADROOM_RESERVE_BYTES: int = int(4.5 * (1024**3))
 _DEFAULT_GPU_CACHE_MAX_MB: int = 8192

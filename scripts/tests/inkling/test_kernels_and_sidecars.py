@@ -1029,6 +1029,296 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
                 )
                 self.assertGreater(float((out_full - out_mut_newest).abs().max().item()), 1e-2)
 
+    def test_fast_rms_norm_message_gate_cache_invalidation_and_swa_zero_sink_reuse(self) -> None:
+        """[Witness vs Control]: Verify C++ `F.rms_norm`, fused `MessageGate` (including in-place
+        `forget_gate_proj.weight.data.add_(0.1)` and parameter swap invalidation, exact `float32` return dtype,
+        and activation autograd preservation), `InklingCompiledDecodeKernels` detached weight-pack caching,
+        and `SwaRingAttention` steady-state `zero_sink_kv` reuse (`0` `torch.zeros` calls)."""
+        from transformers.models.inkling2_loop import Inkling2LoopTextConfig, modeling_inkling2_loop as mil
+        from inkling_worker.attention_kernels import SwaRingAttention, _ZERO_SINK_KV_CACHE
+        from worker_common.inkling_loop_pass import (
+            FastNormsAndGatesPatchHandle,
+            patch_inkling_fast_norms_and_gates,
+        )
+
+        g = torch.Generator(device="cpu").manual_seed(20261208)
+        cfg = Inkling2LoopTextConfig(
+            hidden_size=128,
+            loop_gate_rank=16,
+            moe_intermediate_size=96,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+        )
+
+        # 1. Weighted & Unweighted RMSNorm parity across FP32, BF16, and mixed (FP32 x, BF16 weight) + mutation:
+        for x_dt in (torch.float32, torch.bfloat16):
+            x = torch.randn((2, 5, 128), generator=g, dtype=x_dt)
+            u_ctrl = mil.Inkling2LoopUnweightedRMSNorm(eps=1e-6)
+            u_wit = copy.deepcopy(u_ctrl)
+            h_u = patch_inkling_fast_norms_and_gates(u_wit)
+            self.assertIsInstance(h_u, FastNormsAndGatesPatchHandle)
+            self.assertEqual(h_u.num_patched_modules, 1)
+            self.assertEqual(float((u_wit(x).float() - u_ctrl(x).float()).abs().max().item()), 0.0)
+            h_u.unpatch()
+
+            for w_dt in (torch.float32, torch.bfloat16):
+                r_ctrl = mil.Inkling2LoopRMSNorm(128, eps=1e-6)
+                r_ctrl.weight.data = torch.randn((128,), generator=g, dtype=w_dt)
+                r_wit = copy.deepcopy(r_ctrl)
+                with patch_inkling_fast_norms_and_gates(r_wit):
+                    self.assertEqual(float((r_wit(x).float() - r_ctrl(x).float()).abs().max().item()), 0.0)
+                    r_ctrl.weight.data.add_(0.15)
+                    r_wit.weight.data.add_(0.15)
+                    self.assertEqual(float((r_wit(x).float() - r_ctrl(x).float()).abs().max().item()), 0.0)
+
+        # 2. Fused MessageGate parity, float32 output dtype, in-place `.weight.data.add_(0.1)`, param swap, & autograd:
+        mg_ctrl = mil.Inkling2LoopMessageGate(cfg).eval()
+        mg_ctrl.down_proj.weight.data = mg_ctrl.down_proj.weight.data.to(torch.bfloat16)
+        mg_wit = copy.deepcopy(mg_ctrl)
+        mg_handle = patch_inkling_fast_norms_and_gates(mg_wit)
+        # Patched MessageGate + its internal UnweightedRMSNorm:
+        self.assertGreaterEqual(mg_handle.num_patched_modules, 1)
+
+        for in_dt in (torch.float32, torch.bfloat16):
+            h_in = torch.randn((2, 3, 128), generator=g, dtype=in_dt)
+            m_in = torch.randn((2, 3, 128), generator=g, dtype=in_dt)
+            with torch.no_grad():
+                out_ctrl = mg_ctrl(h_in, m_in)
+                out_wit = mg_wit(h_in, m_in)
+            self.assertEqual(out_wit.dtype, torch.float32)
+            self.assertLess(float((out_wit - out_ctrl).abs().max().item()), 1e-6)
+
+        # Mutate `forget_gate_proj.weight.data.add_(0.1)` in-place (note: `.data.add_` leaves `_version` == 0!):
+        h_probe = torch.randn((1, 2, 128), generator=g, dtype=torch.bfloat16)
+        m_probe = torch.randn((1, 2, 128), generator=g, dtype=torch.bfloat16)
+        with torch.no_grad():
+            before_mut = mg_wit(h_probe, m_probe).clone()
+            mg_ctrl.forget_gate_proj.weight.data.add_(0.1)
+            mg_wit.forget_gate_proj.weight.data.add_(0.1)
+            after_f_wit = mg_wit(h_probe, m_probe)
+            after_f_ctrl = mg_ctrl(h_probe, m_probe)
+            self.assertGreater(float((after_f_wit - before_mut).abs().max().item()), 1e-3)
+            self.assertLess(float((after_f_wit - after_f_ctrl).abs().max().item()), 1e-6)
+
+            # Mutate `message_gate_proj.weight.data.add_(-0.12)` in-place as well:
+            mg_ctrl.message_gate_proj.weight.data.add_(-0.12)
+            mg_wit.message_gate_proj.weight.data.add_(-0.12)
+            after_m_wit = mg_wit(h_probe, m_probe)
+            after_m_ctrl = mg_ctrl(h_probe, m_probe)
+            self.assertGreater(float((after_m_wit - after_f_wit).abs().max().item()), 1e-3)
+            self.assertLess(float((after_m_wit - after_m_ctrl).abs().max().item()), 1e-6)
+
+            # Replace `forget_gate_proj.weight` with a brand-new `nn.Parameter` (`data_ptr()` changes):
+            new_fw = torch.randn_like(mg_ctrl.forget_gate_proj.weight)
+            mg_ctrl.forget_gate_proj.weight = torch.nn.Parameter(new_fw.clone())
+            mg_wit.forget_gate_proj.weight = torch.nn.Parameter(new_fw.clone())
+            after_swap_wit = mg_wit(h_probe, m_probe)
+            after_swap_ctrl = mg_ctrl(h_probe, m_probe)
+            self.assertLess(float((after_swap_wit - after_swap_ctrl).abs().max().item()), 1e-6)
+
+        # Verify activation autograd (`visit48_capture` backward compatibility):
+        h_g1 = h_probe.float().detach().requires_grad_(True)
+        m_g1 = m_probe.float().detach().requires_grad_(True)
+        h_g2 = h_probe.float().detach().requires_grad_(True)
+        m_g2 = m_probe.float().detach().requires_grad_(True)
+        mg_ctrl(h_g1, m_g1).sum().backward()
+        mg_wit(h_g2, m_g2).sum().backward()
+        assert h_g1.grad is not None and h_g2.grad is not None and m_g1.grad is not None and m_g2.grad is not None
+        self.assertLess(float((h_g1.grad - h_g2.grad).abs().max().item()), 1e-6)
+        self.assertLess(float((m_g1.grad - m_g2.grad).abs().max().item()), 1e-6)
+        mg_handle.unpatch()
+        self.assertFalse(hasattr(mg_wit, "_portia_combined_fg_cache"))
+
+        # 3. `SwaRingAttention` steady-state (`b_orig == b_pad`, `eff_len == w`) zero-sink cache (`0` `torch.zeros`):
+        w = 8
+        swa = SwaRingAttention(window_tokens=w, use_compile=False)
+        q_s = torch.randn((2, 4, 1, 16), generator=g, dtype=torch.bfloat16)
+        k_s = torch.randn((2, 2, w + 3, 16), generator=g, dtype=torch.bfloat16)
+        v_s = torch.randn((2, 2, w + 3, 16), generator=g, dtype=torch.bfloat16)
+        sink_s = torch.randn((2, 4, 1, 1), generator=g, dtype=torch.float32)
+        rb_s = torch.randn((2, 4, 1, w), generator=g, dtype=torch.float32)
+        _ = swa.forward_decode_step(q_s, k_s, v_s, sink_s, rb_s, valid_kv_len=w + 3)
+        self.assertIn((q_s.device, 2, 2, 16), _ZERO_SINK_KV_CACHE)
+        with mock.patch.object(torch, "zeros", side_effect=AssertionError("unexpected torch.zeros in SWA steady state")):
+            out_steady = swa.forward_decode_step(q_s, k_s, v_s, sink_s, rb_s, valid_kv_len=w + 3)
+        self.assertEqual(out_steady.dtype, torch.bfloat16)
+
+        # 4. `InklingCompiledDecodeKernels` detached weight-pack caching + mutation/replacement invalidation:
+        model, _, _ = build_miniature_inkling_components(seed=31, vocab_full=False, build_ll_tok=False)
+        tm = unwrap_inkling_text_model(model)
+        dk = InklingCompiledDecodeKernels(tm.config, use_compile=False)
+        c_dk = create_inkling_loop_cache(tm.config)
+        lyr0 = tm.layers[0]
+        x_1t = torch.randn((1, 1, 64), generator=g, dtype=torch.float32)
+        pos0 = torch.tensor([[0]], dtype=torch.long)
+        _ = dk.forward_layer_attn_and_post_conv_1tok(lyr0, x_1t, x_1t, x_1t, pos0, c_dk, 0)
+        _ = dk.forward_post_mlp_conv_1tok(lyr0, x_1t, c_dk, 0)
+        pack_a = dk._get_layer_pack(lyr0)
+        self.assertIs(dk._get_layer_pack(lyr0), pack_a)
+        # Replacing `.data` with a fresh tensor invalidates and rebuilds `_LayerDecodeWeightPack`:
+        lyr0.post_mlp_convolution.conv1d.weight.data = lyr0.post_mlp_convolution.conv1d.weight.data.clone() + 0.05
+        pack_b = dk._get_layer_pack(lyr0)
+        self.assertIsNot(pack_b, pack_a)
+
+    def test_triton_interpret_softcapped_swiglu_message_gate_and_short_conv_1tok_parity(self) -> None:
+        """[Witness vs Control]: Clean subprocess with `TRITON_INTERPRET=1` active prior to `import triton`
+        verifies 1-pass `@triton.jit` `_softcapped_swiglu_kernel`, `_dual_rms_norm_cat_kernel`,
+        `_message_gate_mix_kernel`, and `_short_conv_1tok_kernel` across FP32 & BF16, out-of-place & in-place
+        `conv_states[3]`, `0` `.tolist()` / `.item()` host syncs, and full `48`-visit loop parity."""
+        import subprocess
+        import textwrap
+        from worker_common.inkling_loop_pass import HAS_TRITON
+
+        if not HAS_TRITON:
+            self.skipTest("triton is not installed")
+
+        child_code = textwrap.dedent(
+            """
+            import copy
+            import os
+            from unittest.mock import patch
+            import torch
+            from transformers.models.inkling2_loop import Inkling2LoopTextConfig, modeling_inkling2_loop as mil
+
+            from inkling_worker.attention_kernels import (
+                InklingCompiledDecodeKernels,
+                _short_conv_step_raw,
+                triton_short_conv_1tok,
+            )
+            from inkling_worker.kv_snapshots import create_inkling_loop_cache
+            from inkling_worker.self_test import build_miniature_inkling_components
+            from worker_common.inkling_loop_pass import (
+                can_use_triton_fast_kernels,
+                patch_inkling_experts_sync_free,
+                patch_inkling_fast_norms_and_gates,
+                run_48_visit_pass,
+                triton_dual_rms_norm_cat,
+                triton_message_gate_mix,
+                triton_softcapped_swiglu,
+            )
+
+            assert can_use_triton_fast_kernels(torch.device("cpu")) is True
+            gen = torch.Generator(device="cpu").manual_seed(20261208)
+
+            # 1. Fused Triton `_softcapped_swiglu_kernel` across FP32 (rtol=1e-6, atol=1e-6) & BF16 + 0 host syncs:
+            c1, c2 = 4.0, 25.0
+            for dt in (torch.float32, torch.bfloat16):
+                for i_cols in (64, 300):
+                    gu = (torch.randn((5, 2 * i_cols), generator=gen, dtype=torch.float32) * 3.5).to(dt)
+                    g_ref, u_ref = gu.chunk(2, dim=-1)
+                    gf, uf = g_ref.float(), u_ref.float()
+                    ctrl = ((torch.tanh(gf / c1) * c1) * torch.sigmoid(gf) * (torch.tanh(uf / c2) * c2)).to(dt)
+                    with (
+                        patch.object(torch.Tensor, "tolist", side_effect=AssertionError("forbidden .tolist()")),
+                        patch.object(torch.Tensor, "item", side_effect=AssertionError("forbidden .item()")),
+                    ):
+                        wit = triton_softcapped_swiglu(gu, c1, c2)
+                    assert wit.dtype == dt and wit.shape == ctrl.shape
+                    if dt == torch.float32:
+                        torch.testing.assert_close(wit, ctrl, rtol=1e-6, atol=2e-6)
+                    else:
+                        torch.testing.assert_close(wit.float(), ctrl.float(), rtol=1e-2, atol=2e-2)
+
+            # 2. Fused Triton `MessageGate` (`_dual_rms_norm_cat_kernel` + `_message_gate_mix_kernel`) + weight mutation:
+            cfg = Inkling2LoopTextConfig(hidden_size=160, loop_gate_rank=16)
+            mg_ctrl = mil.Inkling2LoopMessageGate(cfg).eval()
+            mg_ctrl.down_proj.weight.data = mg_ctrl.down_proj.weight.data.to(torch.bfloat16)
+            mg_wit = copy.deepcopy(mg_ctrl)
+            patch_inkling_fast_norms_and_gates(mg_wit)
+            for dt in (torch.float32, torch.bfloat16):
+                h = torch.randn((2, 3, 160), generator=gen, dtype=dt)
+                m = torch.randn((2, 3, 160), generator=gen, dtype=dt)
+                with torch.no_grad():
+                    ref_mg = mg_ctrl(h, m)
+                    with (
+                        patch.object(torch.Tensor, "tolist", side_effect=AssertionError("forbidden .tolist()")),
+                        patch.object(torch.Tensor, "item", side_effect=AssertionError("forbidden .item()")),
+                    ):
+                        out_mg = mg_wit(h, m)
+                assert out_mg.dtype == torch.float32
+                diff_mg = float((out_mg - ref_mg).abs().max().item())
+                assert diff_mg < 1e-4, f"message_gate triton dt={dt} diff={diff_mg}"
+
+            # Mutate `forget_gate_proj.weight.data.add_(0.1)` under Triton path too:
+            with torch.no_grad():
+                mg_ctrl.forget_gate_proj.weight.data.add_(0.1)
+                mg_wit.forget_gate_proj.weight.data.add_(0.1)
+                h2 = torch.randn((1, 2, 160), generator=gen, dtype=torch.bfloat16)
+                m2 = torch.randn((1, 2, 160), generator=gen, dtype=torch.bfloat16)
+                assert float((mg_wit(h2, m2) - mg_ctrl(h2, m2)).abs().max().item()) < 1e-4
+
+            # 3. Direct 1-launch Triton `_short_conv_1tok_kernel` (out-of-place, in-place, bias/no-bias, FP32 & BF16):
+            for dt, tol in ((torch.float32, 1e-6), (torch.bfloat16, 0.0)):
+                for has_b in (False, True):
+                    for inplace in (False, True):
+                        x_c = torch.randn((3, 1, 300), generator=gen, dtype=dt)
+                        prev_c = torch.randn((3, 300, 4), generator=gen, dtype=torch.float32)
+                        w_c = torch.randn((300, 4), generator=gen, dtype=dt)
+                        b_c = torch.randn((300,), generator=gen, dtype=dt) if has_b else None
+                        c_out, c_nxt = _short_conv_step_raw(x_c, prev_c.clone(), w_c, b_c)
+                        st_buf = prev_c.clone() if inplace else None
+                        with (
+                            patch.object(torch.Tensor, "tolist", side_effect=AssertionError("forbidden .tolist()")),
+                            patch.object(torch.Tensor, "item", side_effect=AssertionError("forbidden .item()")),
+                        ):
+                            w_out, w_nxt = triton_short_conv_1tok(
+                                x_c, st_buf if inplace else prev_c, w_c, b_c, out_state=st_buf
+                            )
+                        assert w_out.dtype == dt
+                        assert float((w_out.float() - c_out.float()).abs().max().item()) <= tol
+                        assert float((w_nxt - c_nxt).abs().max().item()) == 0.0
+
+            # 4. Verify `forward_post_mlp_conv_1tok` dispatches Triton directly (`0` `_get_compiled` calls!)
+            #    and full `48`-visit patched model matches unpatched control:
+            ctrl_m, _, _ = build_miniature_inkling_components(seed=44, vocab_full=False, build_ll_tok=False)
+            wit_m = copy.deepcopy(ctrl_m)
+            patch_inkling_experts_sync_free(wit_m)
+            patch_inkling_fast_norms_and_gates(wit_m)
+            toks = torch.tensor([[10, 21, 32, 43, 54]], dtype=torch.long)
+            with torch.no_grad():
+                ctrl_logits = run_48_visit_pass(ctrl_m, toks).logits
+                wit_logits = run_48_visit_pass(wit_m, toks).logits
+            assert ctrl_logits is not None and wit_logits is not None
+            assert float((wit_logits - ctrl_logits).abs().max().item()) < 1e-5
+
+            import inkling_worker.attention_kernels as ak_mod
+            tm = wit_m.model
+            dk_ctrl = InklingCompiledDecodeKernels(tm.config, use_compile=False)
+            dk_wit = InklingCompiledDecodeKernels(tm.config, use_compile=True)
+            c_ctrl = create_inkling_loop_cache(tm.config)
+            c_wit = create_inkling_loop_cache(tm.config)
+            for step in range(3):
+                m_step = torch.randn((2, 1, 64), generator=gen, dtype=torch.bfloat16)
+                with patch.dict(os.environ, {"PORTIA_TRITON_FAST_KERNELS_CPU_INTERPRET": "0"}):
+                    o_ctrl = dk_ctrl.forward_post_mlp_conv_1tok(tm.layers[0], m_step, c_ctrl, 0)
+                with patch.object(
+                    ak_mod, "_get_compiled", side_effect=AssertionError("unexpected Dynamo _get_compiled in post_mlp_conv")
+                ):
+                    o_wit = dk_wit.forward_post_mlp_conv_1tok(tm.layers[0], m_step, c_wit, 0)
+                assert float((o_wit.float() - o_ctrl.float()).abs().max().item()) == 0.0
+                assert float((c_wit.layers[0].conv_states[3] - c_ctrl.layers[0].conv_states[3]).abs().max().item()) == 0.0
+
+            print("TRITON_FAST_NORMS_GATES_CONV_OK")
+            """
+        )
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SCRIPTS_DIR) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
+        env["TRITON_INTERPRET"] = "1"
+        env["PORTIA_TRITON_FAST_KERNELS_CPU_INTERPRET"] = "1"
+        env["PORTIA_REQUIRE_CAUSAL_CONV1D"] = "0"
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("TRITON_FAST_NORMS_GATES_CONV_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

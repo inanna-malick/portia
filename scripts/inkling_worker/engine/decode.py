@@ -67,6 +67,15 @@ class _TurnDecode:
         if resolved_bank.startswith("ExoRole:"):
             slot.role_bank = resolved_bank
 
+    def _effective_prefill_chunk_tokens(self, slot: _InklingKvSlotState) -> int:
+        chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", _pkg.PREFILL_CHUNK_TOKENS)))
+        past_seen = int(slot.cache.get_seq_length()) if slot.cache is not None else 0
+        if past_seen >= 8192:
+            return min(chunk_sz, 64)
+        if past_seen >= 2048:
+            return min(chunk_sz, 128)
+        return chunk_sz
+
     def _forward_tokens(
         self,
         bank: Any,
@@ -100,13 +109,16 @@ class _TurnDecode:
                 else self._effective_sidecar_bank_for_slot(slot)
             )
             resolved_bank = eff_sb.resolve_bank_key(bank)
-            chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", _pkg.PREFILL_CHUNK_TOKENS)))
-            if len(ids) > chunk_sz and deflator is None:
-                chunks = [ids[off : off + chunk_sz] for off in range(0, len(ids), chunk_sz)]
+            eff_chunk_sz = self._effective_prefill_chunk_tokens(slot)
+            if len(ids) > eff_chunk_sz and deflator is None:
                 last_cs: dict[str, dict[str, list[float]]] = {}
                 last_cl: dict[str, dict[str, list[float]]] = {}
-                for c_idx, sub_ids in enumerate(chunks):
-                    is_last_chunk = c_idx == len(chunks) - 1
+                off = 0
+                while off < len(ids):
+                    step_sz = self._effective_prefill_chunk_tokens(slot)
+                    sub_ids = ids[off : off + step_sz]
+                    off += len(sub_ids)
+                    is_last_chunk = off >= len(ids)
                     cs, cl = self._forward_tokens(
                         resolved_bank,
                         sub_ids,

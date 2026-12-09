@@ -282,6 +282,7 @@ def load_inkling_text_checkpoint(
                     model = model.to(resolved_dev)
             model.eval()
             _pkg.patch_inkling_experts_sync_free(model)
+            _pkg.patch_inkling_fast_norms_and_gates(model)
 
             tok_kwargs: dict[str, Any] = {"local_files_only": only_local}
             if loaded_revision is not None and not is_local_dir:

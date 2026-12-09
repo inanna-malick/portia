@@ -7,13 +7,18 @@ import math
 import os
 from pathlib import Path
 from typing import Any
+import weakref
 
 from worker_common.inkling_loop_pass import (
     ExpertsSyncFreePatchHandle,
+    HAS_TRITON,
     _cuda_sm_major,
+    _short_conv_1tok_kernel,
+    can_use_triton_fast_kernels,
     inkling_experts_bmm_forward,
     inkling_experts_grouped_mm_forward,
     patch_inkling_experts_sync_free,
+    triton_short_conv_1tok,
 )
 
 
@@ -471,13 +476,6 @@ def _gated_out_and_post_conv_raw(
 _COMPILED_FN_CACHE: dict[tuple[str, str], Any] = {}
 
 
-def _detach_tensor_arg(x: Any) -> Any:
-    """Return a plain `.detach()` `Tensor` view so `torch.compile` never specializes on `nn.Parameter` identity."""
-    import torch
-
-    return x.detach() if isinstance(x, torch.Tensor) else x
-
-
 def _get_compiled(name: str, fn: Any, device: Any, *, enabled: bool = True) -> Any:
     if not enabled:
         return fn
@@ -509,6 +507,20 @@ def _normalize_sink_logit(sink_logit: Any, b_pad: int, h_q: int) -> Any:
     return _pad_batch_dim(s, b_pad)
 
 
+_ZERO_SINK_KV_CACHE: dict[tuple[Any, int, int, int], Any] = {}
+
+
+def _get_zero_sink_kv(device: Any, b_pad: int, h_kv: int, d_h: int) -> Any:
+    import torch
+
+    key = (device, b_pad, h_kv, d_h)
+    cached = _ZERO_SINK_KV_CACHE.get(key)
+    if cached is None:
+        cached = torch.zeros((b_pad, h_kv, 1, d_h), dtype=torch.float32, device=device)
+        _ZERO_SINK_KV_CACHE[key] = cached
+    return cached
+
+
 @dataclass(frozen=True, slots=True)
 class SwaRingAttention:
     """Fixed `[B_pad, 8, W + 1, head_dim]` SWA ring + zero-KV sink column via `SDPA(enable_gqa=True)` (`ADR-10`)."""
@@ -537,56 +549,51 @@ class SwaRingAttention:
         h_kv = int(k_ring.shape[1])
         w = int(self.window_tokens)
         scale = float(d_h**-0.5 if scaling is None else scaling)
-
-        q_pad = _pad_batch_dim(q.float(), b_pad)
-        sink_pad = _normalize_sink_logit(sink_logit, b_pad, h_q)
-
         raw_len = int(k_ring.shape[2])
         eff_len = min(raw_len, w) if valid_kv_len is None else min(max(0, int(valid_kv_len)), raw_len, w)
-        k_tail = (
-            _pad_batch_dim(k_ring[:, :, -eff_len:, :].float(), b_pad)
-            if eff_len > 0
-            else torch.zeros((b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device)
-        )
-        v_tail = (
-            _pad_batch_dim(v_ring[:, :, -eff_len:, :].float(), b_pad)
-            if eff_len > 0
-            else torch.zeros((b_pad, h_kv, 0, d_h), dtype=torch.float32, device=q.device)
-        )
-        if eff_len < w:
-            z_kv = torch.zeros((b_pad, h_kv, w - eff_len, d_h), dtype=torch.float32, device=q.device)
-            k_buf = torch.cat([z_kv, k_tail], dim=2)
-            v_buf = torch.cat([z_kv, v_tail], dim=2)
+        zero_sink_kv = _get_zero_sink_kv(q.device, b_pad, h_kv, d_h)
+
+        if b_orig == b_pad and eff_len == w:
+            q_f = q if q.dtype == torch.float32 else q.float()
+            q_pad = q_f.view(b_pad, h_q, 1, d_h) if q_f.is_contiguous() else q_f.contiguous()
+            s_f = sink_logit if sink_logit.dtype == torch.float32 else sink_logit.float()
+            if s_f.ndim == 4 and tuple(s_f.shape) == (b_pad, h_q, 1, 1):
+                sink_pad = s_f.view(b_pad, h_q, 1, 1) if s_f.is_contiguous() else s_f.contiguous()
+            else:
+                sink_pad = _normalize_sink_logit(s_f, b_pad, h_q)
+            k_sl = k_ring if raw_len == w else k_ring[:, :, -w:, :]
+            v_sl = v_ring if raw_len == w else v_ring[:, :, -w:, :]
+            k_with_sink = torch.cat((k_sl if k_sl.dtype == torch.float32 else k_sl.float(), zero_sink_kv), dim=2)
+            v_with_sink = torch.cat((v_sl if v_sl.dtype == torch.float32 else v_sl.float(), zero_sink_kv), dim=2)
+            if near_rel_bias is not None and int(near_rel_bias.shape[-1]) >= w:
+                rb_f = near_rel_bias if near_rel_bias.dtype == torch.float32 else near_rel_bias.float()
+                bias_with_sink = torch.cat((rb_f if int(rb_f.shape[-1]) == w else rb_f[..., -w:], sink_pad), dim=-1)
+            else:
+                bias_ring = torch.zeros((b_pad, h_q, 1, w), dtype=torch.float32, device=q.device)
+                if near_rel_bias is not None and (rb_len := int(near_rel_bias.shape[-1])) > 0:
+                    bias_ring[..., w - rb_len :] = near_rel_bias.float()
+                bias_with_sink = torch.cat((bias_ring, sink_pad), dim=-1)
         else:
-            k_buf, v_buf = k_tail, v_tail
+            q_pad, sink_pad = _pad_batch_dim(q.float(), b_pad), _normalize_sink_logit(sink_logit, b_pad, h_q)
+            z_empty = lambda n: torch.zeros((b_pad, h_kv, n, d_h), dtype=torch.float32, device=q.device)
+            k_tail = _pad_batch_dim(k_ring[:, :, -eff_len:, :].float(), b_pad) if eff_len > 0 else z_empty(0)
+            v_tail = _pad_batch_dim(v_ring[:, :, -eff_len:, :].float(), b_pad) if eff_len > 0 else z_empty(0)
+            if eff_len < w:
+                z_kv = z_empty(w - eff_len)
+                k_tail, v_tail = torch.cat([z_kv, k_tail], dim=2), torch.cat([z_kv, v_tail], dim=2)
+            k_with_sink, v_with_sink = torch.cat([k_tail, zero_sink_kv], dim=2), torch.cat([v_tail, zero_sink_kv], dim=2)
+            bias_ring = torch.zeros((b_pad, h_q, 1, w), dtype=torch.float32, device=q.device)
+            if near_rel_bias is not None and (rb_len := int((rb := _pad_batch_dim(near_rel_bias.float(), b_pad)).shape[-1])) > 0:
+                bias_ring[..., max(0, w - rb_len) :] = rb[..., -w:]
+            if eff_len < w:
+                bias_ring[..., : w - eff_len] = float("-inf")
+            if b_orig < b_pad:
+                sink_pad = sink_pad.clone()
+                sink_pad[b_orig:] = 0.0
+            bias_with_sink = torch.cat([bias_ring, sink_pad], dim=-1)
 
-        zero_sink_kv = torch.zeros((b_pad, h_kv, 1, d_h), dtype=torch.float32, device=q.device)
-        k_with_sink = torch.cat([k_buf, zero_sink_kv], dim=2)
-        v_with_sink = torch.cat([v_buf, zero_sink_kv], dim=2)
-
-        bias_ring = torch.zeros((b_pad, h_q, 1, w), dtype=torch.float32, device=q.device)
-        if near_rel_bias is not None:
-            rb = _pad_batch_dim(near_rel_bias.float(), b_pad)
-            rb_len = int(rb.shape[-1])
-            if rb_len >= w:
-                bias_ring.copy_(rb[..., -w:])
-            elif rb_len > 0:
-                bias_ring[..., w - rb_len :] = rb
-        if eff_len < w:
-            bias_ring[..., : w - eff_len] = float("-inf")
-        if b_orig < b_pad:
-            sink_pad = sink_pad.clone()
-            sink_pad[b_orig:] = 0.0
-
-        bias_with_sink = torch.cat([bias_ring, sink_pad], dim=-1)
-        sdpa_fn = _get_compiled(
-            "swa_sdpa_zero_sink",
-            _swa_sdpa_with_zero_kv_sink_raw,
-            q.device,
-            enabled=self.use_compile,
-        )
-        out = sdpa_fn(q_pad, k_with_sink, v_with_sink, bias_with_sink, scale, h_q != h_kv)
-        return out[:b_orig].to(in_dtype)
+        sdpa_fn = _get_compiled("swa_sdpa_zero_sink", _swa_sdpa_with_zero_kv_sink_raw, q.device, enabled=self.use_compile)
+        return sdpa_fn(q_pad, k_with_sink, v_with_sink, bias_with_sink, scale, h_q != h_kv)[:b_orig].to(in_dtype)
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,6 +726,22 @@ class SplitLseGlobalAttention:
         return out[:b_orig].to(in_dtype)
 
 
+@dataclass(frozen=True, slots=True)
+class _LayerDecodeWeightPack:
+    layer_ref: Any
+    attn_mod: Any
+    post_attn_conv_mod: Any
+    post_mlp_conv_mod: Any
+    tracked_slots: tuple[tuple[dict[str, Any], str, int], ...]
+    is_sliding: bool
+    c_kv: int
+    scaling: float
+    proj_tail_args: tuple[Any, ...]
+    out_tail_args: tuple[Any, Any, Any, Any]
+    mlp_conv_w_2d: Any
+    mlp_conv_b: Any
+
+
 class InklingCompiledDecodeKernels:
     """Fast `q_len == 1` `48`-visit SWA + `Split-LSE` Global decode runner with `0` Dynamo `S`-recompiles (`ADR-10`)."""
 
@@ -726,6 +749,7 @@ class InklingCompiledDecodeKernels:
         _install_inkling_causal_conv1d_dtype_guard()
         self.text_config = text_config
         self.use_compile = bool(use_compile)
+        self._layer_pack_cache: dict[int, _LayerDecodeWeightPack] = {}
         if self.use_compile:
             try:
                 import torch._dynamo
@@ -744,6 +768,92 @@ class InklingCompiledDecodeKernels:
             near_window_tokens=int(text_config.rel_extent),
             use_compile=self.use_compile,
         )
+
+    def _get_layer_pack(self, decoder_layer: Any) -> _LayerDecodeWeightPack:
+        lid = id(decoder_layer)
+        pack = self._layer_pack_cache.get(lid)
+        if pack is not None and pack.layer_ref() is decoder_layer:
+            l_mods = decoder_layer._modules
+            if (
+                l_mods.get("self_attn") is pack.attn_mod
+                and l_mods.get("post_attention_convolution") is pack.post_attn_conv_mod
+                and l_mods.get("post_mlp_convolution") is pack.post_mlp_conv_mod
+                and all(
+                    (0 if (t := d.get(k)) is None else t.data_ptr()) == ptr
+                    for d, k, ptr in pack.tracked_slots
+                )
+            ):
+                return pack
+
+        attn = decoder_layer.self_attn
+        post_attn_conv = decoder_layer.post_attention_convolution
+        post_mlp_conv = decoder_layer.post_mlp_convolution
+        cfg = self.text_config
+        slots: list[tuple[dict[str, Any], str, int]] = []
+
+        def _track(mod: Any, name: str, *, squeeze1: bool = False) -> Any:
+            d = mod._parameters if name in mod._parameters else mod._buffers
+            t = d.get(name) if name in d else getattr(mod, name, None)
+            slots.append((d, name, 0 if t is None else t.data_ptr()))
+            if t is None:
+                return None
+            det = t.detach()
+            return det.squeeze(1) if squeeze1 else det
+
+        is_sliding = bool(attn.is_sliding)
+        c_kv = int(attn.num_key_value_heads * attn.head_dim)
+        scaling = float(attn.scaling)
+        q_w, q_sc = _track(attn.q_proj.linear, "weight"), _track(attn.q_proj.norm, "scale")
+        k_w = _track(attn.k_proj.linear, "weight")
+        if is_sliding:
+            k_c0, k_c1 = _track(attn.k_proj.sconv.conv1d, "weight", squeeze1=True), _track(attn.k_proj.sconv.conv1d, "bias")
+        else:
+            k_c0, k_c1 = _track(attn.k_proj.sconv, "static_weight"), _track(attn.k_proj.sconv.weight_proj, "weight")
+        v_w = _track(attn.v_proj.linear, "weight")
+        if is_sliding:
+            v_c0, v_c1 = _track(attn.v_proj.sconv.conv1d, "weight", squeeze1=True), _track(attn.v_proj.sconv.conv1d, "bias")
+        else:
+            v_c0, v_c1 = _track(attn.v_proj.sconv, "static_weight"), _track(attn.v_proj.sconv.weight_proj, "weight")
+        rel_args = (
+            _track(attn.relative_position_bias.linear, "weight"),
+            _track(attn.relative_position_bias.norm, "scale"),
+            _track(attn.relative_position_bias, "proj"),
+            _track(attn.sink_proj, "weight"),
+            int(attn.num_heads), int(attn.num_key_value_heads), int(attn.head_dim), int(cfg.d_rel),
+            float(cfg.qk_l2_clip_threshold), float(cfg.rel_l2_clip_threshold),
+        )
+        tail_scalars = (
+            (float(cfg.rms_norm_eps),)
+            if is_sliding
+            else (float(cfg.log_scaling_alpha), float(cfg.log_scaling_n_floor), float(cfg.rms_norm_eps))
+        )
+        proj_tail: tuple[Any, ...] = (q_w, q_sc, k_w, k_c0, k_c1, v_w, v_c0, v_c1, *rel_args, *tail_scalars)
+
+        out_tail = (
+            _track(attn.o_proj.gate_proj, "weight"),
+            _track(attn.o_proj.linear, "weight"),
+            _track(post_attn_conv.conv1d, "weight", squeeze1=True),
+            _track(post_attn_conv.conv1d, "bias"),
+        )
+        mlp_w = _track(post_mlp_conv.conv1d, "weight", squeeze1=True)
+        mlp_b = _track(post_mlp_conv.conv1d, "bias")
+
+        pack = _LayerDecodeWeightPack(
+            layer_ref=weakref.ref(decoder_layer),
+            attn_mod=attn,
+            post_attn_conv_mod=post_attn_conv,
+            post_mlp_conv_mod=post_mlp_conv,
+            tracked_slots=tuple(slots),
+            is_sliding=is_sliding,
+            c_kv=c_kv,
+            scaling=scaling,
+            proj_tail_args=proj_tail,
+            out_tail_args=out_tail,
+            mlp_conv_w_2d=mlp_w,
+            mlp_conv_b=mlp_b,
+        )
+        self._layer_pack_cache[lid] = pack
+        return pack
 
     @staticmethod
     def _read_or_zeros_conv(cache_layer: Any, state_idx: int, b_orig: int, c_dim: int, k_sz: int, device: Any) -> Any:
@@ -781,117 +891,46 @@ class InklingCompiledDecodeKernels:
         b_orig, _, d_model = q_in.shape
         b_pad = pad_batch_bucket(b_orig)
         dev = q_in.device
-        attn = decoder_layer.self_attn
-        post_attn_conv = decoder_layer.post_attention_convolution
-        cfg = self.text_config
-        k_sz = int(cfg.conv_kernel_size)
+        k_sz = int(self.text_config.conv_kernel_size)
         cache_layer = cache.layers[cache_layer_idx]
+        pack = self._get_layer_pack(decoder_layer)
 
         q_pad = _pad_batch_dim(q_in, b_pad)
         k_pad = _pad_batch_dim(k_in, b_pad)
         v_pad = _pad_batch_dim(v_in, b_pad)
-        pos_pad = _pad_batch_dim(position_ids, b_pad)
+        k_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 0, b_orig, pack.c_kv, k_sz, dev), b_pad)
+        v_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 1, b_orig, pack.c_kv, k_sz, dev), b_pad)
 
-        c_kv = int(attn.num_key_value_heads * attn.head_dim)
-        k_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 0, b_orig, c_kv, k_sz, dev), b_pad)
-        v_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 1, b_orig, c_kv, k_sz, dev), b_pad)
-
-        if attn.is_sliding:
+        if pack.is_sliding:
             proj_fn = _get_compiled("swa_proj_conv", _swa_proj_and_conv_raw, dev, enabled=self.use_compile)
             q_st, k_st, v_st, k_next, v_next, rev_rel, sink_l = proj_fn(
-                q_pad,
-                k_pad,
-                v_pad,
-                k_prev,
-                v_prev,
-                attn.q_proj.linear.weight.detach(),
-                attn.q_proj.norm.scale.detach(),
-                attn.k_proj.linear.weight.detach(),
-                attn.k_proj.sconv.conv1d.weight.detach().squeeze(1),
-                _detach_tensor_arg(attn.k_proj.sconv.conv1d.bias),
-                attn.v_proj.linear.weight.detach(),
-                attn.v_proj.sconv.conv1d.weight.detach().squeeze(1),
-                _detach_tensor_arg(attn.v_proj.sconv.conv1d.bias),
-                attn.relative_position_bias.linear.weight.detach(),
-                attn.relative_position_bias.norm.scale.detach(),
-                attn.relative_position_bias.proj.detach(),
-                attn.sink_proj.weight.detach(),
-                int(attn.num_heads),
-                int(attn.num_key_value_heads),
-                int(attn.head_dim),
-                int(cfg.d_rel),
-                float(cfg.qk_l2_clip_threshold),
-                float(cfg.rel_l2_clip_threshold),
-                float(cfg.rms_norm_eps),
+                q_pad, k_pad, v_pad, k_prev, v_prev, *pack.proj_tail_args
             )
             self._write_conv_state(cache_layer, 0, k_next[:b_orig], k_sz)
             self._write_conv_state(cache_layer, 1, v_next[:b_orig], k_sz)
             full_k, full_v = cache.update(k_st[:b_orig], v_st[:b_orig], cache_layer_idx)
             attn_out = self.swa_kernel.forward_decode_step(
-                q_st[:b_orig],
-                full_k,
-                full_v,
-                sink_l[:b_orig],
-                rev_rel[:b_orig],
-                valid_kv_len=int(full_k.shape[2]),
-                scaling=float(attn.scaling),
+                q_st[:b_orig], full_k, full_v, sink_l[:b_orig], rev_rel[:b_orig],
+                valid_kv_len=int(full_k.shape[2]), scaling=pack.scaling,
             )
         else:
+            pos_pad = _pad_batch_dim(position_ids, b_pad)
             proj_fn = _get_compiled(
                 "global_proj_dyn_conv", _global_proj_and_dyn_conv_raw, dev, enabled=self.use_compile
             )
             q_st, k_st, v_st, k_next, v_next, rev_rel, sink_l = proj_fn(
-                q_pad,
-                k_pad,
-                v_pad,
-                pos_pad,
-                k_prev,
-                v_prev,
-                attn.q_proj.linear.weight.detach(),
-                attn.q_proj.norm.scale.detach(),
-                attn.k_proj.linear.weight.detach(),
-                attn.k_proj.sconv.static_weight.detach(),
-                attn.k_proj.sconv.weight_proj.weight.detach(),
-                attn.v_proj.linear.weight.detach(),
-                attn.v_proj.sconv.static_weight.detach(),
-                attn.v_proj.sconv.weight_proj.weight.detach(),
-                attn.relative_position_bias.linear.weight.detach(),
-                attn.relative_position_bias.norm.scale.detach(),
-                attn.relative_position_bias.proj.detach(),
-                attn.sink_proj.weight.detach(),
-                int(attn.num_heads),
-                int(attn.num_key_value_heads),
-                int(attn.head_dim),
-                int(cfg.d_rel),
-                float(cfg.qk_l2_clip_threshold),
-                float(cfg.rel_l2_clip_threshold),
-                float(cfg.log_scaling_alpha),
-                float(cfg.log_scaling_n_floor),
-                float(cfg.rms_norm_eps),
+                q_pad, k_pad, v_pad, pos_pad, k_prev, v_prev, *pack.proj_tail_args
             )
             self._write_conv_state(cache_layer, 0, k_next[:b_orig], k_sz)
             self._write_conv_state(cache_layer, 1, v_next[:b_orig], k_sz)
             full_k, full_v = cache.update(k_st[:b_orig], v_st[:b_orig], cache_layer_idx)
             attn_out = self.global_kernel.forward_decode_step(
-                q_st[:b_orig],
-                full_k,
-                full_v,
-                rev_rel[:b_orig],
-                sink_l[:b_orig],
-                scaling=float(attn.scaling),
+                q_st[:b_orig], full_k, full_v, rev_rel[:b_orig], sink_l[:b_orig], scaling=pack.scaling
             )
 
         p_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 2, b_orig, d_model, k_sz, dev), b_pad)
         out_fn = _get_compiled("gated_out_post_conv", _gated_out_and_post_conv_raw, dev, enabled=self.use_compile)
-        post_attn_out, p_next = out_fn(
-            _pad_batch_dim(attn_out, b_pad),
-            q_pad,
-            p_prev,
-            attn.o_proj.gate_proj.weight.detach(),
-            attn.o_proj.linear.weight.detach(),
-            post_attn_conv.conv1d.weight.detach().squeeze(1),
-            _detach_tensor_arg(post_attn_conv.conv1d.bias),
-        )
+        post_attn_out, p_next = out_fn(_pad_batch_dim(attn_out, b_pad), q_pad, p_prev, *pack.out_tail_args)
         self._write_conv_state(cache_layer, 2, p_next[:b_orig], k_sz)
         return post_attn_out[:b_orig]
 
@@ -902,21 +941,36 @@ class InklingCompiledDecodeKernels:
         cache: Any,
         cache_layer_idx: int,
     ) -> Any:
+        import torch
+
         b_orig, _, d_model = mlp_out.shape
-        b_pad = pad_batch_bucket(b_orig)
         dev = mlp_out.device
         k_sz = int(self.text_config.conv_kernel_size)
         cache_layer = cache.layers[cache_layer_idx]
-        post_mlp_conv = decoder_layer.post_mlp_convolution
+        pack = self._get_layer_pack(decoder_layer)
 
+        if can_use_triton_fast_kernels(dev):
+            if (
+                cache_layer.is_conv_states_initialized.get(3, False)
+                and cache_layer.has_previous_state.get(3, False)
+                and (st := cache_layer.conv_states.get(3)) is not None
+            ):
+                if tuple(st.shape) == (b_orig, d_model, k_sz) and st.stride(-1) == 1:
+                    out_1tok, _ = triton_short_conv_1tok(
+                        mlp_out, st, pack.mlp_conv_w_2d, pack.mlp_conv_b, out_state=st
+                    )
+                    return out_1tok
+                m_prev = st.float()
+            else:
+                m_prev = torch.zeros((b_orig, d_model, k_sz), dtype=torch.float32, device=dev)
+            out_1tok, m_next = triton_short_conv_1tok(mlp_out, m_prev, pack.mlp_conv_w_2d, pack.mlp_conv_b)
+            self._write_conv_state(cache_layer, 3, m_next, k_sz)
+            return out_1tok
+
+        b_pad = pad_batch_bucket(b_orig)
         m_prev = _pad_batch_dim(self._read_or_zeros_conv(cache_layer, 3, b_orig, d_model, k_sz, dev), b_pad)
         conv_fn = _get_compiled("post_mlp_short_conv", _short_conv_step_raw, dev, enabled=self.use_compile)
-        out_pad, m_next = conv_fn(
-            _pad_batch_dim(mlp_out, b_pad),
-            m_prev,
-            post_mlp_conv.conv1d.weight.detach().squeeze(1),
-            _detach_tensor_arg(post_mlp_conv.conv1d.bias),
-        )
+        out_pad, m_next = conv_fn(_pad_batch_dim(mlp_out, b_pad), m_prev, pack.mlp_conv_w_2d, pack.mlp_conv_b)
         self._write_conv_state(cache_layer, 3, m_next[:b_orig], k_sz)
         return out_pad[:b_orig]
 
@@ -926,8 +980,10 @@ __all__ = [
     "InklingCompiledDecodeKernels",
     "SplitLseGlobalAttention",
     "SwaRingAttention",
+    "_short_conv_1tok_kernel",
     "inkling_experts_bmm_forward",
     "inkling_experts_grouped_mm_forward",
     "pad_batch_bucket",
     "patch_inkling_experts_sync_free",
+    "triton_short_conv_1tok",
 ]
