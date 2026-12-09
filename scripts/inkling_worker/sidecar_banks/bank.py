@@ -102,6 +102,11 @@ class VisitStepSidecarBank(_ManifestLoader):
         if key.startswith("ExoRole:"):
             if key not in _CANONICAL_EXO_ROLES:
                 raise ValueError(f"Unknown ExoRoleStance bank {key!r}")
+            if key in ("ExoRole:spec_tester", "ExoRole:reviewer") and (
+                "ExoRole:implementer" in self._phase_braked_backbones
+                or "ExoRole:implementer" in self._phase_brake_specs
+            ):
+                return "ExoRole:implementer"
             return "Base"
         if key == "OrientTrunk" or key.startswith("ModePayload:"):
             return key

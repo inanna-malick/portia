@@ -119,14 +119,20 @@ fn arb_transition_event() -> BoxedStrategy<ExoTransitionEvent> {
         3 => any::<bool>().prop_map(|tracked_diff_nonempty_vs_base| ExoTransitionEvent::EditApplied {
             tracked_diff_nonempty_vs_base,
         }),
-        3 => (any::<bool>(), any::<bool>()).prop_map(
-            |(tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
-                ExoTransitionEvent::BashCompleted {
-                    tracked_tree_mutated_during_cmd,
-                    tracked_diff_nonempty_vs_base,
-                }
-            }
-        ),
+        3 => (
+            any::<bool>(),
+            any::<bool>(),
+            proptest::option::of(-1i32..=2),
+        )
+            .prop_map(
+                |(tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base, exit_code)| {
+                    ExoTransitionEvent::BashCompleted {
+                        tracked_tree_mutated_during_cmd,
+                        tracked_diff_nonempty_vs_base,
+                        exit_code,
+                    }
+                },
+            ),
         3 => (any::<bool>(), any::<bool>()).prop_map(
             |(tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
                 ExoTransitionEvent::PythonCompleted {
@@ -301,6 +307,7 @@ proptest! {
                 ExoTransitionEvent::BashCompleted {
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
+                    exit_code: _,
                 }
                 | ExoTransitionEvent::PythonCompleted {
                     tracked_tree_mutated_during_cmd,

@@ -218,13 +218,41 @@ pub fn advance_for_profile(
         ExoTransitionEvent::BashCompleted {
             tracked_tree_mutated_during_cmd,
             tracked_diff_nonempty_vs_base,
-        } => apply_shell_or_python_completion(
-            state,
-            &legal,
-            ExoChannel::Bash,
-            *tracked_tree_mutated_during_cmd,
-            *tracked_diff_nonempty_vs_base,
-        ),
+            exit_code,
+        } => {
+            let mut next = apply_shell_or_python_completion(
+                state,
+                &legal,
+                ExoChannel::Bash,
+                *tracked_tree_mutated_during_cmd,
+                *tracked_diff_nonempty_vs_base,
+            )?;
+            if !profile.uses_exo_15_opcode_isa() {
+                if *tracked_tree_mutated_during_cmd {
+                    if !*tracked_diff_nonempty_vs_base {
+                        next.consecutive_check_failures = 0;
+                    } else if exit_code.is_some_and(|rc| rc != 0) {
+                        next.posture = WorktreePosture::DirtyCheckFailed;
+                        next.consecutive_check_failures =
+                            next.consecutive_check_failures.saturating_add(1);
+                    }
+                } else if next.posture.is_dirty() {
+                    match exit_code {
+                        Some(0) => {
+                            next.posture = WorktreePosture::VerifiedDiff;
+                            next.consecutive_check_failures = 0;
+                        }
+                        Some(_) => {
+                            next.posture = WorktreePosture::DirtyCheckFailed;
+                            next.consecutive_check_failures =
+                                next.consecutive_check_failures.saturating_add(1);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Ok(next)
+        }
         ExoTransitionEvent::PythonCompleted {
             tracked_tree_mutated_during_cmd,
             tracked_diff_nonempty_vs_base,
@@ -437,6 +465,7 @@ pub fn outcome_to_transition_event(
         (
             Some(parsed_call),
             ExoToolOutcome::Ok {
+                exit_code,
                 tracked_tree_mutated,
                 tracked_diff_nonempty_vs_base,
                 verification_passed,
@@ -451,6 +480,7 @@ pub fn outcome_to_transition_event(
             ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
                 tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                exit_code: *exit_code,
             },
             ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
                 tracked_tree_mutated_during_cmd: *tracked_tree_mutated,

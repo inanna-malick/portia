@@ -50,11 +50,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     actor: actor_id.clone(),
                 });
             };
-            revalidate_posture(
-                &self.sandbox,
-                &pre_digest,
-                &mut node.episode.epistemic.posture,
-            );
+            if node.episode.wire_profile.uses_exo_15_opcode_isa() {
+                revalidate_posture(
+                    &self.sandbox,
+                    &pre_digest,
+                    &mut node.episode.epistemic.posture,
+                );
+            }
             let t_u32 = node.episode.epistemic.turns_elapsed;
             let t_usize = usize::try_from(t_u32).unwrap_or(usize::MAX);
             let mut spec = node.episode.open_turn_spec(t_usize).map_err(|err| {

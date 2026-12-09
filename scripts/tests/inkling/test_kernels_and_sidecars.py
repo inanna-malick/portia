@@ -2109,6 +2109,27 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
             self.assertEqual(sb.resolve_bank_key("Prefill:User"), "Base")
             self.assertTrue(sb.banks_have_identical_weights("Base", "Prefill:User"))
 
+            # v1 phase_brakes backward-compat: spec_tester/reviewer fall back to mounted ExoRole:implementer
+            v1_role_pb = copy.deepcopy(phase_cartridge)
+            v1_role_pb["inkling_brakes"]["phase_brakes"]["ExoRole:implementer"] = {
+                "router_nudges": [{"layer_index": 11, "expert_index": 1, "bias_delta": 0.024}]
+            }
+            sb_v1_unbound = VisitStepSidecarBank.from_cartridge_manifest(
+                v1_role_pb, d_model=d, base_m=32
+            )
+            for rk in ("ExoRole:implementer", "ExoRole:spec_tester", "ExoRole:reviewer"):
+                self.assertEqual(sb_v1_unbound.resolve_bank_key(rk), "ExoRole:implementer")
+            self.assertEqual(sb_v1_unbound.resolve_bank_key("ExoRole:coordinator"), "Base")
+            sb_v1_unbound.bind_model(model)
+            try:
+                for rk in ("ExoRole:implementer", "ExoRole:spec_tester", "ExoRole:reviewer"):
+                    self.assertEqual(sb_v1_unbound.resolve_bank_key(rk), "ExoRole:implementer")
+                self.assertTrue(
+                    sb_v1_unbound.banks_have_identical_weights("ExoRole:implementer", "ExoRole:spec_tester")
+                )
+            finally:
+                sb_v1_unbound.unbind_model()
+
             phase_keys = ("Base", "Prefill:ToolObsError", "OrientTrunk", "ExoPayload:edit", "ModePayload:Write")
             eff_models = [sb.effective_model(model, bank=bk) for bk in phase_keys]
             self.assertIs(sb.effective_model(model), eff_models[0])

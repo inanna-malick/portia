@@ -585,12 +585,28 @@ impl ExoEpisodeState {
 impl ExoEpisodeState {
     /// `<|content_thinking|>` bank mounted for this episode's next turn: nominal stances
     /// (`Coordinator | Implementer`) project the homogeneous hylo lifecycle phase
-    /// ([`ExoEpistemicState::hylo_thinking_bank`]), while explicit `SpecTester | Reviewer`
-    /// stances stay verbatim for persisted trace compatibility.
+    /// ([`ExoEpistemicState::hylo_thinking_bank`]) on `15`-opcode `Exo` ISA profiles, and couple
+    /// [`WorktreePosture`] directly onto `Builder -> Breaker -> Pivot` (`DirtyUnverified ->
+    /// SpecTester`, `DirtyCheckFailed -> Reviewer`, `Clean | VerifiedDiff | IntegrationUnverified ->
+    /// hylo_thinking_bank`) on first-party `tml_v0` profiles (`TmlNativeBash | TmlNativeTools`),
+    /// while explicit `SpecTester | Reviewer` stances stay verbatim for persisted trace compatibility.
     #[must_use]
     pub const fn turn_role_stance_bank(&self) -> CartridgeBank {
         match self.epistemic.role_stance {
             ExoRoleStance::Coordinator | ExoRoleStance::Implementer => {
+                if !self.wire_profile.uses_exo_15_opcode_isa() {
+                    match self.epistemic.posture {
+                        WorktreePosture::DirtyUnverified => {
+                            return CartridgeBank::ExoRole(ExoRoleStance::SpecTester);
+                        }
+                        WorktreePosture::DirtyCheckFailed => {
+                            return CartridgeBank::ExoRole(ExoRoleStance::Reviewer);
+                        }
+                        WorktreePosture::Clean
+                        | WorktreePosture::VerifiedDiff
+                        | WorktreePosture::IntegrationUnverified => {}
+                    }
+                }
                 self.epistemic.hylo_thinking_bank()
             }
             explicit @ (ExoRoleStance::SpecTester | ExoRoleStance::Reviewer) => {
@@ -819,6 +835,8 @@ pub enum ExoTransitionEvent {
     BashCompleted {
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     #[serde(alias = "exploratory_python_completed")]
     PythonCompleted {
@@ -971,5 +989,114 @@ mod evidence_tests {
         assert_eq!(reading.coords.resolvability, Resolvability::PolicyOrStateBlocked);
         assert!(reading.habits.contains(&CognitiveHabit::HoldOnHardBlocker));
         assert!(!state.can_respond_cleanly());
+    }
+
+    #[test]
+    fn tml_native_posture_couples_builder_breaker_pivot_and_wrapup_banks() {
+        use super::{advance_for_profile, ExoEpisodeState, ExoTransitionEvent};
+        use crate::dom::{ContextNode, ContextTree};
+        use portia_core::{exo::ExoWireProfile, CartridgeBank, ExoRoleStance};
+
+        let empty_tree = || ContextTree {
+            label: ContextNode::RootSession,
+            children: Vec::new(),
+        };
+
+        for profile in [ExoWireProfile::TmlNativeTools, ExoWireProfile::TmlNativeBash] {
+            let mut ep = ExoEpisodeState::new(ExoEpistemicState::default(), empty_tree());
+            ep.wire_profile = profile;
+
+            // Turn 0 Clean -> Coordinator; Turn 1+ Clean (even after failing repro bash on clean tree) -> Implementer
+            assert_eq!(
+                ep.turn_role_stance_bank(),
+                CartridgeBank::ExoRole(ExoRoleStance::Coordinator)
+            );
+            ep.epistemic = advance_for_profile(
+                ep.epistemic,
+                profile,
+                &ExoTransitionEvent::BashCompleted {
+                    tracked_tree_mutated_during_cmd: false,
+                    tracked_diff_nonempty_vs_base: false,
+                    exit_code: Some(1),
+                },
+            )
+            .unwrap();
+            assert_eq!(ep.epistemic.posture, WorktreePosture::Clean);
+            assert_eq!(ep.epistemic.consecutive_check_failures, 0);
+            assert_eq!(
+                ep.turn_role_stance_bank(),
+                CartridgeBank::ExoRole(ExoRoleStance::Implementer)
+            );
+
+            // Mutation -> DirtyUnverified -> SpecTester (Post-Edit Skeptic / Breaker)
+            let mutating_ev = if profile == ExoWireProfile::TmlNativeTools {
+                ExoTransitionEvent::EditApplied {
+                    tracked_diff_nonempty_vs_base: true,
+                }
+            } else {
+                ExoTransitionEvent::BashCompleted {
+                    tracked_tree_mutated_during_cmd: true,
+                    tracked_diff_nonempty_vs_base: true,
+                    exit_code: Some(0),
+                }
+            };
+            ep.epistemic = advance_for_profile(ep.epistemic, profile, &mutating_ev).unwrap();
+            assert_eq!(ep.epistemic.posture, WorktreePosture::DirtyUnverified);
+            assert_eq!(
+                ep.turn_role_stance_bank(),
+                CartridgeBank::ExoRole(ExoRoleStance::SpecTester)
+            );
+
+            // Failing check on dirty tree -> DirtyCheckFailed -> Reviewer (Sunk-Cost Pivot)
+            ep.epistemic = advance_for_profile(
+                ep.epistemic,
+                profile,
+                &ExoTransitionEvent::BashCompleted {
+                    tracked_tree_mutated_during_cmd: false,
+                    tracked_diff_nonempty_vs_base: true,
+                    exit_code: Some(1),
+                },
+            )
+            .unwrap();
+            assert_eq!(ep.epistemic.posture, WorktreePosture::DirtyCheckFailed);
+            assert_eq!(ep.epistemic.consecutive_check_failures, 1);
+            assert_eq!(
+                ep.turn_role_stance_bank(),
+                CartridgeBank::ExoRole(ExoRoleStance::Reviewer)
+            );
+
+            // Passing check on dirty tree -> VerifiedDiff -> Implementer (clean wrap-up)
+            ep.epistemic = advance_for_profile(
+                ep.epistemic,
+                profile,
+                &ExoTransitionEvent::BashCompleted {
+                    tracked_tree_mutated_during_cmd: false,
+                    tracked_diff_nonempty_vs_base: true,
+                    exit_code: Some(0),
+                },
+            )
+            .unwrap();
+            assert_eq!(ep.epistemic.posture, WorktreePosture::VerifiedDiff);
+            assert_eq!(ep.epistemic.consecutive_check_failures, 0);
+            assert_eq!(
+                ep.turn_role_stance_bank(),
+                CartridgeBank::ExoRole(ExoRoleStance::Implementer)
+            );
+        }
+
+        // 15-opcode profiles keep homogeneous hylo projection unchanged across DirtyUnverified / DirtyCheckFailed
+        let mut legacy = ExoEpisodeState::new(
+            ExoEpistemicState {
+                turns_elapsed: 2,
+                posture: WorktreePosture::DirtyCheckFailed,
+                ..Default::default()
+            },
+            empty_tree(),
+        );
+        legacy.wire_profile = ExoWireProfile::NativeSympathetic;
+        assert_eq!(
+            legacy.turn_role_stance_bank(),
+            CartridgeBank::ExoRole(ExoRoleStance::Implementer)
+        );
     }
 }
