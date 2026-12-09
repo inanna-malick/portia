@@ -19,10 +19,12 @@ from worker_common.banks import AnchorKind, BASE_BANK
 from worker_common.tml_bash_loci import TmlBashCommandAnchorScanner
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 from .tml_native_tools import (
+    apply_wrapup_verify_spring,
     compute_tml_native_tools_coda_margin_and_map,
     decode_tml_native_bash_guided_replay,
     is_tml_native_tools_profile,
     is_tml_native_v0_profile,
+    resolve_active_wrapup_verify_tension,
     resolve_tml_native_tools_branch,
     resolve_tml_native_tools_turn_branch_and_payload,
 )
@@ -301,6 +303,12 @@ def decode_tml_native_bash_turn(turn: Any):
     scanned_first_bash_call = False
 
     is_tools = bool(getattr(turn, "is_tml_native_tools", False))
+    wrapup_tension = resolve_active_wrapup_verify_tension(
+        turn.eng,
+        getattr(turn, "req", None),
+        turn.slot.session_token_ids[: turn.seq_len_before],
+        is_tools=is_tools,
+    )
     max_budget = (
         max(max(1, int(b.max_payload_tokens)) for b in turn.branches)
         if is_tools
@@ -327,9 +335,16 @@ def decode_tml_native_bash_turn(turn: Any):
                 if hdr_plain_count == 0
                 else (TOK_INVOKE_TOOL_JSON,)
             )
+            opener_logits = (
+                apply_wrapup_verify_spring(
+                    turn.slot.last_logits, tension=wrapup_tension, tok_content_text=TOK_CONTENT_TEXT
+                )
+                if (wrapup_tension > 0.0 and block_idx == 0 and hdr_plain_count == 0)
+                else turn.slot.last_logits
+            )
             tid = _sample_plain_or_preserved_tokens(
                 turn.eng,
-                turn.slot.last_logits,
+                opener_logits,
                 allow_plain=True,
                 preserved_token_ids=allowed_openers,
                 temperature=turn.temperature,
@@ -636,6 +651,12 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
     turn.injected_hud_per_sib = [None for _ in range(k_sibs)]
 
     is_tools = bool(getattr(turn, "is_tml_native_tools", False))
+    sib_wrapup_tension = resolve_active_wrapup_verify_tension(
+        turn.eng,
+        turn,
+        turn.slot.session_token_ids[: turn.shared_prefix_seq_len],
+        is_tools=is_tools,
+    )
     init_max_b = max(max(1, int(b.max_payload_tokens)) for b in turn.branches)
     phase: list[str] = ["role_opened" for _ in range(k_sibs)]
     blocks_per_sib: list[list[TmlPostThinkBlockRecord]] = [[] for _ in range(k_sibs)]
@@ -719,9 +740,16 @@ def decode_tml_native_bash_siblings(turn: Any) -> None:
                     if hdr_plain_count[k] == 0
                     else (TOK_INVOKE_TOOL_JSON,)
                 )
+                sib_opener_logits = (
+                    apply_wrapup_verify_spring(
+                        turn.cur_logits[k], tension=sib_wrapup_tension, tok_content_text=TOK_CONTENT_TEXT
+                    )
+                    if (sib_wrapup_tension > 0.0 and len(blocks_per_sib[k]) == 0 and hdr_plain_count[k] == 0)
+                    else turn.cur_logits[k]
+                )
                 tid = _sample_plain_or_preserved_tokens(
                     turn.eng,
-                    turn.cur_logits[k],
+                    sib_opener_logits,
                     allow_plain=True,
                     preserved_token_ids=allowed_openers,
                     temperature=turn.temperature,

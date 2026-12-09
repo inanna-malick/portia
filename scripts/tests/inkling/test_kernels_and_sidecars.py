@@ -1561,6 +1561,157 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         self.assertEqual([lyr.get_seq_length() for lyr in cache.layers], [20] * 48)
         self.assertEqual([lyr.get_seq_length() for lyr in chunk_cache.layers], [9] * 48)
 
+    def test_multilayer_swa_antitilts_and_connate_router_nudges_preserve_stock_experts(self) -> None:
+        from inkling_worker.sidecar_banks.brakes import bind_brakes
+
+        model, _, _ = build_miniature_inkling_components(build_ll_tok=False)
+        d = int(model.config.hidden_size)
+        stock_state = {
+            k: v.detach().clone()
+            for k, v in list(model.named_parameters()) + list(model.named_buffers())
+        }
+        toks = torch.tensor([[12, 23, 34, 45, 56, 67]], dtype=torch.long)
+        with torch.no_grad():
+            stock_logits = run_48_visit_pass(model, toks).logits
+        assert stock_logits is not None
+
+        # 1. Legacy single-layer `antitilt` keeps strict L23 & {1, 3, 9, 12, 13} check:
+        attn23 = model.model.layers[23].self_attn
+        legacy_heads = [h for h in (1, 3, 9, 12, 13) if h < attn23.num_heads]
+        legacy_spec = {
+            "alcoves": [],
+            "antitilt": {
+                "layer_index": 23,
+                "sink_proj_rows": {str(h): [0.05] * d for h in legacy_heads},
+                "o_gate_proj_rows": {
+                    str(h * attn23.head_dim + k): [-0.04] * d
+                    for h in legacy_heads
+                    for k in range(attn23.head_dim)
+                },
+            },
+        }
+        legacy_braked = bind_brakes(model, legacy_spec)
+        with torch.no_grad():
+            legacy_logits = run_48_visit_pass(legacy_braked, toks).logits
+        assert legacy_logits is not None
+        self.assertGreater(float((legacy_logits - stock_logits).abs().max().item()), 1e-6)
+        with self.assertRaisesRegex(ValueError, "antitilt requires L23"):
+            bind_brakes(model, {"alcoves": [], "antitilt": {**legacy_spec["antitilt"], "layer_index": 17}})
+
+        # 2. Multi-layer `antitilts` across all four SWA block-exit layers {5, 11, 17, 23} with arbitrary head subsets:
+        tilts = []
+        for l_idx, chosen_heads in ((5, (0,)), (11, (1, 2)), (17, (3,)), (23, (0, 3))):
+            attn_l = model.model.layers[l_idx].self_attn
+            tilts.append(
+                {
+                    "layer_index": l_idx,
+                    "sink_proj_rows": {str(h): [0.07 * (h + 1)] * d for h in chosen_heads},
+                    "o_gate_proj_rows": {
+                        str(h * attn_l.head_dim + k): [-0.06] * d
+                        for h in chosen_heads
+                        for k in range(attn_l.head_dim)
+                    },
+                }
+            )
+        multi_braked = bind_brakes(model, {"antitilts": tilts})
+        with torch.no_grad():
+            multi_logits = run_48_visit_pass(multi_braked, toks).logits
+        assert multi_logits is not None
+        self.assertGreater(float((multi_logits - stock_logits).abs().max().item()), 1e-5)
+
+        for bad_spec in (
+            {"antitilts": [{**tilts[0], "layer_index": 4}]},
+            {"antitilts": [{**tilts[0], "layer_index": 18}]},
+            {"antitilts": [{"layer_index": 5, "sink_proj_rows": {}, "o_gate_proj_rows": {}}]},
+            {"antitilts": [{"layer_index": 5, "sink_proj_rows": {"0": [0.0] * d}, "o_gate_proj_rows": {}}]},
+            {"antitilts": [tilts[0], tilts[0]]},
+            {"antitilt": legacy_spec["antitilt"], "antitilts": [tilts[-1]]},
+        ):
+            with self.assertRaises(ValueError):
+                bind_brakes(model, bad_spec)
+
+        # 3. `router_nudges` un-starves dormant native expert on cloned `e_score_correction_bias`
+        #    while keeping `mlp.experts` 100% untouched (no `_FurnishedExperts` replacement!):
+        with torch.no_grad():
+            model.model.layers[17].mlp.gate.e_score_correction_bias[6] = -1.25
+            stock_state["model.layers.17.mlp.gate.e_score_correction_bias"] = (
+                model.model.layers[17].mlp.gate.e_score_correction_bias.detach().clone()
+            )
+            base_after_starve = run_48_visit_pass(model, toks).logits
+        assert base_after_starve is not None
+
+        nudged_braked = bind_brakes(
+            model,
+            {
+                "antitilts": [tilts[2]],  # L17 antitilt + L17 router_nudges compose on same layer!
+                "router_nudges": [
+                    {"layer_index": 17, "expert_index": 6, "bias_delta": 1.75},
+                    {"layer_index": 17, "expert_index": 2, "bias_delta": -0.5},
+                    {"layer_index": 0, "expert_index": 1, "bias_delta": 0.25},
+                ],
+            },
+        )
+        nudged_l17 = nudged_braked.text_model.layers[17]
+        self.assertIs(nudged_l17.mlp.experts, model.model.layers[17].mlp.experts)
+        self.assertIn("e_score_correction_bias", nudged_l17.mlp.gate._buffers)
+        self.assertNotIn("e_score_correction_bias", nudged_l17.mlp.gate._parameters)
+        self.assertAlmostEqual(
+            float(nudged_l17.mlp.gate.e_score_correction_bias[6].item()),
+            -1.25 + 1.75,
+            places=6,
+        )
+        self.assertIsNot(nudged_l17.self_attn.sink_proj, model.model.layers[17].self_attn.sink_proj)
+
+        only_nudge_braked = bind_brakes(
+            model, {"router_nudges": [{"layer_index": 17, "expert_index": 6, "bias_delta": 1.75}]}
+        )
+        with torch.no_grad():
+            nudged_logits = run_48_visit_pass(only_nudge_braked, toks).logits
+        assert nudged_logits is not None
+        self.assertGreater(float((nudged_logits - base_after_starve).abs().max().item()), 1e-6)
+
+        for bad_nudge in (
+            {"layer_index": 24, "expert_index": 0, "bias_delta": 0.1},
+            {"layer_index": -1, "expert_index": 0, "bias_delta": 0.1},
+            {"layer_index": 0, "expert_index": 99, "bias_delta": 0.1},
+            {"layer_index": 0, "expert_index": 0, "bias_delta": 2.01},
+            {"layer_index": 0, "expert_index": 0, "bias_delta": -2.5},
+            {"layer_index": 0, "expert_index": 0, "bias_delta": float("nan")},
+            {"layer_index": 0, "expert_index": 0, "bias_delta": True},
+        ):
+            with self.assertRaises(ValueError):
+                bind_brakes(model, {"router_nudges": [bad_nudge]})
+        with self.assertRaises(ValueError):
+            bind_brakes(
+                model,
+                {
+                    "router_nudges": [
+                        {"layer_index": 0, "expert_index": 1, "bias_delta": 0.2},
+                        {"layer_index": 0, "expert_index": 1, "bias_delta": 0.2},
+                    ]
+                },
+            )
+
+        # Zero drift on stock model parameters and buffers:
+        for k, v in list(model.named_parameters()) + list(model.named_buffers()):
+            self.assertTrue(torch.equal(v, stock_state[k]), f"stock drift in {k}")
+
+        # Verify `VisitStepSidecarBank.from_cartridge_manifest` accepts `router_nudges`-only manifests:
+        sb_nudge = VisitStepSidecarBank.from_cartridge_manifest(
+            {
+                "schema_version": "portia-cartridge-manifest-v1",
+                "header": {"model_family": "thinkingmachines/Inkling-2-Mini", "hidden_dim": d},
+                "widened_slots": 0,
+                "vocab_patches": [],
+                "banks": {},
+                "permanent_static": {},
+                "inkling_brakes": {"router_nudges": [{"layer_index": 17, "expert_index": 6, "bias_delta": 0.06}]},
+            },
+            d_model=d,
+            base_m=int(model.config.intermediate_size),
+        )
+        self.assertIsNotNone(sb_nudge._brakes)
+
 
 if __name__ == "__main__":
     unittest.main()

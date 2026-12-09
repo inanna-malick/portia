@@ -1454,6 +1454,216 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertLess(conv_d2, 1e-5)
         self.assertLess(kl_from_logits(engine._kv_slots["wm_ref_2"].last_logits, slot.last_logits), 1e-5)
 
+    def test_ok_but_be_sure_hairsprings_read_echopraxia_and_wrapup_verify(self) -> None:
+        from inkling_worker.batching.tml_native_tools import (
+            ENV_SPRING_READ_ECHOPRAXIA,
+            ENV_SPRING_WRAPUP_VERIFY,
+            count_consecutive_trailing_reads,
+            has_unverified_wrapup_tool_history,
+            resolve_read_echopraxia_spring,
+            resolve_tool_header_token_ids,
+            resolve_wrapup_verify_spring,
+        )
+        from inkling_worker.engine import TOK_CONTENT_TOOL_ERROR, TOK_INVOKE_TOOL_JSON
+
+        _, _, engine = fresh_mini_engine()
+        enc = engine.plain_codec.encode_plain
+
+        def tool_obs(name: str, body: str = "ok", *, error: bool = False) -> list[int]:
+            tag = TOK_CONTENT_TOOL_ERROR if error else TOK_CONTENT_TEXT
+            hdr = resolve_tool_header_token_ids(engine, name) if name else []
+            return [TOK_MESSAGE_TOOL, *hdr, tag, *enc(body), TOK_END_MESSAGE]
+
+        def model_tool_turn(name: str, args_json: str = "{}") -> list[int]:
+            hdr = resolve_tool_header_token_ids(engine, name)
+            return [
+                TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING, *enc("check"), TOK_END_MESSAGE,
+                TOK_MESSAGE_MODEL, *hdr, TOK_INVOKE_TOOL_JSON, *enc(args_json), TOK_END_MESSAGE,
+                TOK_MODEL_END_SAMPLING,
+            ]
+
+        user_msg = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *enc("fix bug"), TOK_END_MESSAGE]
+        one_read_tape = [*user_msg, *model_tool_turn("read"), *tool_obs("read", "line 1")]
+        two_reads_tape = [*one_read_tape, *model_tool_turn("read"), *tool_obs("read", "line 2")]
+        broken_streak_tape = [*two_reads_tape, *model_tool_turn("grep"), *tool_obs("grep", "hit")]
+        user_reset_tape = [*two_reads_tape, *user_msg]
+
+        self.assertEqual(count_consecutive_trailing_reads(engine, one_read_tape), 1)
+        self.assertEqual(count_consecutive_trailing_reads(engine, two_reads_tape), 2)
+        self.assertEqual(count_consecutive_trailing_reads(engine, broken_streak_tape), 0)
+        self.assertEqual(count_consecutive_trailing_reads(engine, user_reset_tape), 0)
+
+        # Config parsing & defaults OFF:
+        self.assertIsNone(resolve_read_echopraxia_spring({}))
+        self.assertIsNone(resolve_wrapup_verify_spring({}))
+        with mock.patch.dict("os.environ", {ENV_SPRING_READ_ECHOPRAXIA: "1", ENV_SPRING_WRAPUP_VERIFY: "1"}):
+            r_cfg = resolve_read_echopraxia_spring({})
+            w_cfg = resolve_wrapup_verify_spring({})
+            assert r_cfg is not None and w_cfg is not None
+            self.assertEqual((r_cfg.tension, r_cfg.horizon_tokens, r_cfg.min_reads), (4.0, 35, 2))
+            self.assertEqual(w_cfg.tension, 4.5)
+            # Explicit per-request False overrides env:
+            self.assertIsNone(resolve_read_echopraxia_spring({"hairsprings": {"read_echopraxia": False}}))
+            self.assertIsNone(resolve_wrapup_verify_spring({"hairsprings": {"wrapup_verify": False}}))
+        with mock.patch.dict("os.environ", {ENV_SPRING_READ_ECHOPRAXIA: "3.0:10:3", ENV_SPRING_WRAPUP_VERIFY: "2.25"}):
+            r_cfg2 = resolve_read_echopraxia_spring({})
+            w_cfg2 = resolve_wrapup_verify_spring({})
+            assert r_cfg2 is not None and w_cfg2 is not None
+            self.assertEqual((r_cfg2.tension, r_cfg2.horizon_tokens, r_cfg2.min_reads), (3.0, 10, 3))
+            self.assertEqual(w_cfg2.tension, 2.25)
+        for bad_t in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                resolve_read_echopraxia_spring({"hairsprings": {"read_echopraxia": {"tension": bad_t}}})
+            with self.assertRaises(ValueError):
+                resolve_wrapup_verify_spring({"hairsprings": {"wrapup_verify": {"tension": bad_t}}})
+
+        # Wrapup history scanner state machine:
+        self.assertFalse(has_unverified_wrapup_tool_history(engine, two_reads_tape))
+        unverified_edit_tape = [*two_reads_tape, *model_tool_turn("edit"), *tool_obs("edit", "applied")]
+        self.assertTrue(has_unverified_wrapup_tool_history(engine, unverified_edit_tape))
+        edit_then_read_tape = [*unverified_edit_tape, *model_tool_turn("read"), *tool_obs("read", "re-read")]
+        self.assertTrue(has_unverified_wrapup_tool_history(engine, edit_then_read_tape))
+        verified_bash_tape = [*edit_then_read_tape, *model_tool_turn("bash"), *tool_obs("bash", "PASS")]
+        self.assertFalse(has_unverified_wrapup_tool_history(engine, verified_bash_tape))
+        trailing_err_tape = [*verified_bash_tape, *model_tool_turn("bash"), *tool_obs("bash", "ERR", error=True)]
+        self.assertTrue(has_unverified_wrapup_tool_history(engine, trailing_err_tape))
+        self.assertFalse(has_unverified_wrapup_tool_history(engine, [*unverified_edit_tape, *user_msg]))
+        self.assertFalse(has_unverified_wrapup_tool_history(engine, [*trailing_err_tape, *user_msg]))
+
+        # Live generate_span verification for Spring 1 (off by default, proportional decay, finite passthrough):
+        tools_branches = [
+            {"channel": ch, "payload_bank": "Base", "payload_grammar": {"LarkGrammar": 'start: "{}"'}, "max_payload_tokens": 8}
+            for ch in ("bash", "read", "edit", "rg", "respond")
+        ]
+        think_tok = enc("a")[0]
+        bash_tok = resolve_tool_header_token_ids(engine, "bash")[0]
+        body_tok = enc("{}")[0]
+
+        def run_orient_probe(tape: list[int], hairsprings: dict[str, object] | None, end_margin: float) -> tuple[list[float], str]:
+            handle_inkling_worker_request(
+                engine, {"op": "prefill", "kv_slot": "hs_s1", "bank": "Base", "token_batches": [tape], "reset_kv": True}
+            )
+            observed_deltas: list[float] = []
+            orient_done = False
+
+            def sampler(logits: torch.Tensor, **kwargs: object) -> int:
+                nonlocal orient_done
+                if not orient_done:
+                    raw_end = float(engine._kv_slots["hs_s1"].last_logits[TOK_END_MESSAGE].item())
+                    observed_deltas.append(float(logits[TOK_END_MESSAGE].item()) - raw_end)
+                    eff_end = end_margin + observed_deltas[-1]
+                    if eff_end > 0.0 or len(observed_deltas) >= 5:
+                        orient_done = True
+                    return TOK_END_MESSAGE if eff_end > 0.0 else think_tok
+                if torch.isfinite(logits[TOK_CONTENT_TEXT]):
+                    return TOK_CONTENT_TEXT
+                if torch.isfinite(logits[TOK_END_MESSAGE]):
+                    return TOK_END_MESSAGE
+                return TOK_MODEL_END_SAMPLING
+
+            req: dict[str, object] = {
+                "op": "generate_span",
+                "kv_slot": "hs_s1",
+                "wire_profile": "TmlNativeTools",
+                "effort": 990,
+                "max_orient_thinking_tokens": 5,
+                "thinking_budget_policy": "force_close_at_budget",
+                "branches": tools_branches,
+                "sampling": {"temperature": 0.0, "seed": 7},
+            }
+            if hairsprings is not None:
+                req["hairsprings"] = hairsprings
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=sampler):
+                out = handle_inkling_worker_request(engine, req)
+            return observed_deltas, str(out["orient_thinking_md"])
+
+        # 1a. Default OFF -> exact 0.000 logit delta even after 2 consecutive reads:
+        d_off, md_off = run_orient_probe(two_reads_tape, None, end_margin=1.5)
+        self.assertEqual(d_off, [0.0])
+        self.assertEqual(md_off, "")
+
+        # 1b. Spring 1 ON (tension=4.0, horizon=4, min_reads=2) -> decays [-4.0, -3.0, -2.0, -1.0] then 0.0 past horizon:
+        hs_s1 = {"read_echopraxia": {"tension": 4.0, "horizon_tokens": 4, "min_reads": 2}}
+        d_s1, md_s1 = run_orient_probe(two_reads_tape, hs_s1, end_margin=0.5)
+        self.assertEqual(len(d_s1), 5)
+        for got, exp in zip(d_s1, [-4.0, -3.0, -2.0, -1.0, 0.0], strict=True):
+            self.assertAlmostEqual(got, exp, places=5)
+        self.assertEqual(len(md_s1), 4)
+
+        # 1c. High-conviction (+12.0) passthrough closes immediately on step 0 despite -4.0 finite spring:
+        d_hi, md_hi = run_orient_probe(two_reads_tape, hs_s1, end_margin=12.0)
+        self.assertEqual(len(d_hi), 1)
+        self.assertAlmostEqual(d_hi[0], -4.0, places=5)
+        self.assertEqual(md_hi, "")
+
+        # 1d. Only 1 trailing read -> inactive (0.000 delta):
+        d_one, _ = run_orient_probe(one_read_tape, hs_s1, end_margin=1.5)
+        self.assertEqual(d_one, [0.0])
+
+        # Live generate_span verification for Spring 2 (wrapup_verify):
+        def run_wrapup_probe(tape: list[int], hairsprings: dict[str, object] | None, respond_margin: float) -> tuple[float, str]:
+            handle_inkling_worker_request(
+                engine, {"op": "prefill", "kv_slot": "hs_s2", "bank": "Base", "token_batches": [tape], "reset_kv": True}
+            )
+            opener_delta: list[float] = []
+            stage = 0
+
+            def sampler(logits: torch.Tensor, **kwargs: object) -> int:
+                nonlocal stage
+                if stage == 0:
+                    stage = 1
+                    raw_txt = float(engine._kv_slots["hs_s2"].last_logits[TOK_CONTENT_TEXT].item())
+                    delta = float(logits[TOK_CONTENT_TEXT].item()) - raw_txt
+                    opener_delta.append(delta)
+                    return TOK_CONTENT_TEXT if (respond_margin + delta) > 0.0 else bash_tok
+                if stage == 1 and torch.isfinite(logits[TOK_INVOKE_TOOL_JSON]) and not torch.isfinite(logits[TOK_END_MESSAGE]):
+                    stage = 2
+                    return TOK_INVOKE_TOOL_JSON
+                if stage in (1, 2) and torch.isfinite(logits[TOK_END_MESSAGE]):
+                    if stage < 3:
+                        stage = 3
+                        return body_tok
+                    return TOK_END_MESSAGE
+                return TOK_MODEL_END_SAMPLING
+
+            req: dict[str, object] = {
+                "op": "generate_span",
+                "kv_slot": "hs_s2",
+                "wire_profile": "TmlNativeTools",
+                "open_thinking_envelope": False,
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
+                "branches": tools_branches,
+                "sampling": {"temperature": 0.0, "seed": 11},
+            }
+            if hairsprings is not None:
+                req["hairsprings"] = hairsprings
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=sampler):
+                out = handle_inkling_worker_request(engine, req)
+            return opener_delta[0], str(out["channel"])
+
+        # 2a. Off by default -> 0.000 delta even with unverified edit:
+        delta_off, ch_off = run_wrapup_probe(unverified_edit_tape, None, respond_margin=1.0)
+        self.assertEqual((delta_off, ch_off), (0.0, "respond"))
+
+        # 2b. Spring 2 ON (4.5 logits): +1.0 premature wrapup pivots to bash, +12.0 high-conviction still responds:
+        hs_s2: dict[str, object] = {"wrapup_verify": True}
+        delta_piv, ch_piv = run_wrapup_probe(unverified_edit_tape, hs_s2, respond_margin=1.0)
+        self.assertAlmostEqual(delta_piv, -4.5, places=5)
+        self.assertEqual(ch_piv, "bash")
+
+        delta_doc, ch_doc = run_wrapup_probe(unverified_edit_tape, hs_s2, respond_margin=12.0)
+        self.assertAlmostEqual(delta_doc, -4.5, places=5)
+        self.assertEqual(ch_doc, "respond")
+
+        # 2c. Trailing tool error triggers -4.5; bash verification clears back to 0.000:
+        delta_err, ch_err = run_wrapup_probe(trailing_err_tape, hs_s2, respond_margin=1.0)
+        self.assertAlmostEqual(delta_err, -4.5, places=5)
+        self.assertEqual(ch_err, "bash")
+
+        delta_clr, ch_clr = run_wrapup_probe(verified_bash_tape, hs_s2, respond_margin=1.0)
+        self.assertEqual((delta_clr, ch_clr), (0.0, "respond"))
+
 
 if __name__ == "__main__":
     unittest.main()

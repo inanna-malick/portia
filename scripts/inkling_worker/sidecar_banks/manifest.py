@@ -68,7 +68,12 @@ class _ManifestLoader:
 
         passthrough = verified_release is not None and not verified_release.steered
         brakes = raw.get("inkling_brakes")
-        has_brakes = brakes is not None and (brakes.get("alcoves") or brakes.get("antitilt") is not None)
+        has_brakes = isinstance(brakes, dict) and bool(
+            brakes.get("alcoves")
+            or brakes.get("antitilt") is not None
+            or brakes.get("antitilts")
+            or brakes.get("router_nudges")
+        )
         is_vocab_only = bool(raw_vpatches or has_brakes) and not bank_map and not permanent
         capacity = raw.get("widened_slots", 0 if is_vocab_only else None)
         if (
