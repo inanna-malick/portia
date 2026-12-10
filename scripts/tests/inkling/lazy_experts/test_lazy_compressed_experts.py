@@ -1842,6 +1842,287 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
             finally:
                 pinned_mdl._portia_lazy_shard_pool.close()
 
+    def test_triton_fused_in_sram_nvfp4_and_mxfp8_moe_zero_dequant_dram_and_parity(self) -> None:
+        """[Witness vs Control]: Under `PORTIA_TRITON_CPU_INTERPRET=1` (`TRITON_INTERPRET=1`), verify:
+        1. Direct `fused_{nvfp4,mxfp8}_{gate_up_swiglu,down_proj}` parity (`atol=1e-2, rtol=1e-2` in BF16 and
+           `< 1e-5` in FP32) across `INTERLEAVE=True` & `False`, multi-tile `K` (`D=288`) & `I` (`I=288`) tails,
+           `B = 1, 4, 8`, `-1` invalid expert sentinels, softcapped `(4.0, 25.0)` SwiGLU, and uncapped `SiLU` (`None`).
+        2. Pinned `MmapLazyCompressedExperts.forward` without overlays executes the fused in-SRAM path with
+           `0` calls to `_dequantize_proj_tensor` (`0` BF16 weight tensors materialized in DRAM), falls back cleanly
+           when overlays are active, and resumes `0`-DRAM-dequant execution once `clear_overlays()` runs."""
+        import subprocess
+        import torch.nn.functional as F
+        from worker_common.inkling_loop_pass import (
+            HAS_TRITON,
+            can_use_triton_fused_moe,
+            fused_mxfp8_down_proj,
+            fused_mxfp8_gate_up_swiglu,
+            fused_nvfp4_down_proj,
+            fused_nvfp4_gate_up_swiglu,
+            patch_inkling_fast_norms_and_gates,
+        )
+        from worker_common.inkling_loop_pass.triton_dequant import triton as _triton_mod
+        from worker_common import lazy_experts as le
+
+        if not HAS_TRITON:
+            self.skipTest("triton is not installed")
+
+        # Triton 3.9 decorates `@triton.jit` stdlib helpers (`tl.cdiv`, `_triton_tanh_f32`) as `InterpretedFunction`
+        # only when `TRITON_INTERPRET=1` is set prior to `import triton`; re-enter cleanly if unset in parent runner.
+        if not bool(getattr(getattr(_triton_mod, "knobs", None), "runtime", None) and _triton_mod.knobs.runtime.interpret):
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SCRIPTS_DIR) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["TRITON_INTERPRET"] = "1"
+            env["PORTIA_TRITON_CPU_INTERPRET"] = "1"
+            env["PORTIA_REQUIRE_CAUSAL_CONV1D"] = "0"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    "tests.inkling.lazy_experts.test_lazy_compressed_experts.TestMmapLazyCompressedExperts."
+                    "test_triton_fused_in_sram_nvfp4_and_mxfp8_moe_zero_dequant_dram_and_parity",
+                ],
+                cwd=str(SCRIPTS_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            return
+
+        cpu_dev = torch.device("cpu")
+        with patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "0"}):
+            self.assertFalse(can_use_triton_fused_moe(cpu_dev, torch.bfloat16))
+
+        with patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "1", "TRITON_INTERPRET": "1"}):
+            self.assertTrue(can_use_triton_fused_moe(cpu_dev, torch.bfloat16))
+            self.assertTrue(can_use_triton_fused_moe(cpu_dev, torch.float32))
+
+            gen = torch.Generator(device="cpu").manual_seed(20261209)
+            e2m1_16 = torch.tensor(le.E2M1_VALUES, dtype=torch.float32)
+            byte_codes = torch.arange(256)
+            e2m1_byte_lut = torch.stack((e2m1_16[byte_codes & 0xF], e2m1_16[byte_codes >> 4]), dim=-1)
+
+            def _py_deq_nvfp4(
+                w_u8: torch.Tensor, s_f8: torch.Tensor, fac: torch.Tensor, idx: torch.Tensor, dt: torch.dtype, inter: bool
+            ) -> torch.Tensor:
+                m_sz, rows, c_h = int(idx.numel()), int(w_u8.shape[1]), int(w_u8.shape[2])
+                w_sub = w_u8.index_select(0, idx).long()
+                s_sub = le._index_select_dim0(s_f8, idx).to(dt).float()
+                f_sub = fac.index_select(0, idx)
+                out = (e2m1_byte_lut[w_sub].view(*s_sub.shape, 16) * s_sub[..., None] * f_sub[:, None, None, None]).reshape(
+                    m_sz, rows, 2 * c_h
+                ).to(dt)
+                return le._deinterleave_w13_dim1(out) if inter else out
+
+            def _py_deq_mxfp8(
+                w_f8: torch.Tensor, s_u8: torch.Tensor, idx: torch.Tensor, dt: torch.dtype, inter: bool
+            ) -> torch.Tensor:
+                m_sz, rows, cols = int(idx.numel()), int(w_f8.shape[1]), int(w_f8.shape[2])
+                w_sub = le._index_select_dim0(w_f8, idx).to(dt).float()
+                s_sub = s_u8.index_select(0, idx).to(dt).float()
+                out = (w_sub.view(*s_sub.shape, 32) * torch.exp2(s_sub - 127.0)[..., None]).reshape(m_sz, rows, cols).to(dt)
+                return le._deinterleave_w13_dim1(out) if inter else out
+
+            # 1. Direct kernel verification across FP32 (< 1e-5) & BF16 (<= 1e-2), INTERLEAVE={False, True},
+            #    softcapped (4.0, 25.0) & standard SiLU (None, None), B={1, 4, 8}, and multi-tile K (D=288) & I (I=288):
+            cases = [
+                (64, 32, 1, 2, (4.0, 25.0)),
+                (64, 32, 4, 2, (4.0, 25.0)),
+                (64, 32, 8, 2, (4.0, 25.0)),
+                (64, 32, 4, 2, (None, None)),
+                (288, 32, 1, 2, (4.0, 25.0)),
+                (32, 288, 1, 2, (4.0, 25.0)),
+            ]
+            n_exp = 8
+            for dt in (torch.float32, torch.bfloat16):
+                fp8_256 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(dt).float().contiguous()
+                exp2_256 = torch.exp2(torch.arange(256, dtype=torch.uint8).to(dt).float() - 127.0).contiguous()
+
+                for d_dim, i_dim, b_toks, top_k, (g_cap, u_cap) in cases:
+                    x_in = torch.randn((b_toks, d_dim), generator=gen, dtype=dt) * 0.5
+                    raw_idx = torch.randint(0, n_exp, (b_toks, top_k), generator=gen, dtype=torch.long)
+                    raw_idx[0, -1] = -1
+                    if b_toks >= 4:
+                        raw_idx[b_toks - 1, 0] = -1
+                    flat_idx = raw_idx.reshape(-1)
+                    valid = (flat_idx >= 0) & (flat_idx < n_exp)
+                    safe_idx = flat_idx.clamp(0, n_exp - 1)
+                    top_w = torch.softmax(torch.randn((b_toks, top_k), generator=gen, dtype=torch.float32), dim=-1).to(dt)
+                    scaled_w = (top_w.reshape(-1).float() * valid.float()).contiguous()
+
+                    w13_4 = torch.randint(0, 256, (n_exp, 2 * i_dim, d_dim // 2), generator=gen, dtype=torch.uint8)
+                    s13_4 = (torch.randn((n_exp, 2 * i_dim, d_dim // 16), generator=gen).clamp(-3.0, 3.0) * 0.25).to(
+                        torch.float8_e4m3fn
+                    )
+                    fac13 = (
+                        torch.linspace(0.65, 2.15, n_exp, dtype=torch.float32).to(dt).float()
+                        / torch.tensor([2687.1235], dtype=torch.float32).to(dt).float()
+                    ).contiguous()
+                    w2_4 = torch.randint(0, 256, (n_exp, d_dim, i_dim // 2), generator=gen, dtype=torch.uint8)
+                    s2_4 = (torch.randn((n_exp, d_dim, i_dim // 16), generator=gen).clamp(-3.0, 3.0) * 0.25).to(
+                        torch.float8_e4m3fn
+                    )
+                    fac2 = (
+                        torch.linspace(0.55, 1.95, n_exp, dtype=torch.float32).to(dt).float()
+                        / torch.tensor([2687.1235], dtype=torch.float32).to(dt).float()
+                    ).contiguous()
+
+                    w13_8 = (torch.randn((n_exp, 2 * i_dim, d_dim), generator=gen).clamp(-3.0, 3.0) * 0.25).to(
+                        torch.float8_e4m3fn
+                    )
+                    s13_8 = torch.randint(123, 128, (n_exp, 2 * i_dim, d_dim // 32), generator=gen, dtype=torch.uint8)
+                    w2_8 = (torch.randn((n_exp, d_dim, i_dim), generator=gen).clamp(-3.0, 3.0) * 0.25).to(
+                        torch.float8_e4m3fn
+                    )
+                    s2_8 = torch.randint(123, 128, (n_exp, d_dim, i_dim // 32), generator=gen, dtype=torch.uint8)
+
+                    x_rep = x_in.unsqueeze(1).expand(b_toks, top_k, d_dim).reshape(b_toks * top_k, 1, d_dim)
+
+                    def _ref_bmm(gu_w: torch.Tensor, dn_w: torch.Tensor) -> torch.Tensor:
+                        gu = torch.bmm(x_rep, gu_w.transpose(1, 2)).squeeze(1)
+                        g, u = gu.chunk(2, dim=-1)
+                        gf, uf = g.float(), u.float()
+                        if g_cap is not None and u_cap is not None:
+                            act_ref = ((torch.tanh(gf / g_cap) * g_cap) * torch.sigmoid(gf) * (torch.tanh(uf / u_cap) * u_cap)).to(dt)
+                        else:
+                            act_ref = (F.silu(gf) * uf).to(dt)
+                        dn = torch.bmm(act_ref.unsqueeze(1), dn_w.transpose(1, 2)).squeeze(1)
+                        return (dn.float() * scaled_w.unsqueeze(1)).view(b_toks, top_k, d_dim).sum(dim=1).to(dt)
+
+                    dn_ref4 = _py_deq_nvfp4(w2_4, s2_4, fac2, safe_idx, dt, False)
+                    dn_ref8 = _py_deq_mxfp8(w2_8, s2_8, safe_idx, dt, False)
+                    for interleave in (False, True):
+                        ref4 = _ref_bmm(_py_deq_nvfp4(w13_4, s13_4, fac13, safe_idx, dt, interleave), dn_ref4)
+                        act4 = fused_nvfp4_gate_up_swiglu(
+                            x_in, safe_idx, valid, w13_4, s13_4, fac13, e2m1_16, fp8_256,
+                            top_k=top_k, interleave=interleave, gate_cap=g_cap, up_cap=u_cap, compute_dtype=dt,
+                        )
+                        self.assertEqual(float(act4[~valid].float().abs().max().item()), 0.0)
+                        dw4 = fused_nvfp4_down_proj(
+                            act4, safe_idx, valid, scaled_w, w2_4, s2_4, fac2, e2m1_16, fp8_256
+                        )
+                        self.assertEqual(float(dw4[~valid].abs().max().item()), 0.0)
+                        wit4 = dw4.view(b_toks, top_k, d_dim).sum(dim=1).to(dt)
+
+                        ref8 = _ref_bmm(_py_deq_mxfp8(w13_8, s13_8, safe_idx, dt, interleave), dn_ref8)
+                        act8 = fused_mxfp8_gate_up_swiglu(
+                            x_in, safe_idx, valid, w13_8, s13_8, fp8_256, exp2_256,
+                            top_k=top_k, interleave=interleave, gate_cap=g_cap, up_cap=u_cap, compute_dtype=dt,
+                        )
+                        self.assertEqual(float(act8[~valid].float().abs().max().item()), 0.0)
+                        dw8 = fused_mxfp8_down_proj(
+                            act8, safe_idx, valid, scaled_w, w2_8, s2_8, fp8_256, exp2_256
+                        )
+                        self.assertEqual(float(dw8[~valid].abs().max().item()), 0.0)
+                        wit8 = dw8.view(b_toks, top_k, d_dim).sum(dim=1).to(dt)
+
+                        if dt == torch.float32:
+                            self.assertLess(float((wit4 - ref4).abs().max().item()), 1e-5)
+                            self.assertLess(float((wit8 - ref8).abs().max().item()), 1e-5)
+                        else:
+                            torch.testing.assert_close(wit4, ref4, atol=1e-2, rtol=1e-2)
+                            torch.testing.assert_close(wit8, ref8, atol=1e-2, rtol=1e-2)
+
+            # 2. End-to-end MmapLazyCompressedExperts.forward: 0 `_dequantize_proj_tensor` calls without overlays,
+            #    parity vs eager `Inkling2LoopDequantizeExperts` & unfused bmm across B = 1, 4, 8 in BF16 & FP32,
+            #    and clean fallback when overlays are mounted:
+            with tempfile.TemporaryDirectory() as td:
+                ckpt_dir = Path(td) / "ckpt_fused_moe"
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                _write_synthetic_tml_checkpoint(ckpt_dir, n_routed_experts=12, num_experts_per_tok=2)
+
+                for dt in (torch.bfloat16, torch.float32):
+                    with patch.dict(os.environ, {"PORTIA_LAZY_EXPERTS": "0", "PORTIA_REQUIRE_CAUSAL_CONV1D": "0"}):
+                        eager_mdl, _, _ = load_inkling_text_checkpoint(
+                            ckpt_dir, device="cpu", dtype=dt, local_files_only=True, require_causal_conv1d=False
+                        )
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "PORTIA_LAZY_EXPERTS": "1",
+                            "PORTIA_PIN_COMPRESSED_GPU": "force",
+                            "PORTIA_EXPERT_GPU_CACHE_MB": "0",
+                            "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                        },
+                    ):
+                        pinned_mdl, _, _ = load_inkling_text_checkpoint(
+                            ckpt_dir, device="cpu", dtype=dt, local_files_only=True, require_causal_conv1d=False
+                        )
+
+                    fast_handle = patch_inkling_fast_norms_and_gates(pinned_mdl)
+                    try:
+                        for l_idx in (0, 2):  # L0 = NVFP4, L2 = MXFP8
+                            e_exp = eager_mdl.model.layers[l_idx].mlp.experts
+                            p_exp: MmapLazyCompressedExperts = pinned_mdl.model.layers[l_idx].mlp.experts
+                            self.assertTrue(p_exp.is_pinned)
+
+                            for b_toks in (1, 4, 8):
+                                x_b = torch.randn((b_toks, p_exp.hidden_dim), generator=gen, dtype=dt) * 0.5
+                                idx_b = torch.randint(0, 12, (b_toks, 2), generator=gen, dtype=torch.long)
+                                idx_b[0, 1] = -1
+                                w_b = torch.softmax(
+                                    torch.randn((b_toks, 2), generator=gen, dtype=torch.float32), dim=-1
+                                ).to(dt)
+
+                                with torch.no_grad():
+                                    e_out = e_exp(x_b, idx_b, w_b)
+                                    with patch.dict(os.environ, {"PORTIA_TRITON_CPU_INTERPRET": "0"}):
+                                        unfused_out = p_exp.forward(x_b, idx_b, w_b)
+
+                                    dequant_calls = 0
+                                    orig_deq = MmapLazyCompressedExperts._dequantize_proj_tensor
+
+                                    def _spy_deq(self_e: MmapLazyCompressedExperts, *a: object, **kw: object) -> torch.Tensor:
+                                        nonlocal dequant_calls
+                                        dequant_calls += 1
+                                        return orig_deq(self_e, *a, **kw)  # type: ignore[arg-type]
+
+                                    with patch.object(MmapLazyCompressedExperts, "_dequantize_proj_tensor", _spy_deq):
+                                        fused_out = p_exp.forward(x_b, idx_b, w_b)
+                                    self.assertEqual(dequant_calls, 0, f"expected 0 DRAM dequant calls for layer {l_idx} B={b_toks}")
+
+                                if dt == torch.float32:
+                                    self.assertLess(float((fused_out - e_out).abs().max().item()), 1e-5)
+                                    self.assertLess(float((fused_out - unfused_out).abs().max().item()), 1e-5)
+                                else:
+                                    torch.testing.assert_close(fused_out, e_out, atol=1e-2, rtol=1e-2)
+                                    torch.testing.assert_close(fused_out, unfused_out, atol=1e-2, rtol=1e-2)
+
+                            # Mounting an overlay falls back cleanly to `_dequantize_proj_tensor + torch.bmm`,
+                            # and `clear_overlays()` immediately restores 0-DRAM-dequant fused execution:
+                            ov_gu = torch.randn((64, 64), generator=gen, dtype=dt)
+                            x_ov = torch.randn((1, 64), generator=gen, dtype=dt)
+                            idx_ov = torch.tensor([[7, -1]], dtype=torch.long)
+                            w_ov = torch.softmax(torch.randn((1, 2), generator=gen, dtype=torch.float32), dim=-1).to(dt)
+                            p_exp.set_expert_gate_up_overlay(7, ov_gu)
+                            e_exp.gate_up_proj.data[7].copy_(ov_gu)
+                            with torch.no_grad():
+                                ov_deq_calls = 0
+                                orig_deq2 = MmapLazyCompressedExperts._dequantize_proj_tensor
+
+                                def _spy_deq2(self_e: MmapLazyCompressedExperts, *a: object, **kw: object) -> torch.Tensor:
+                                    nonlocal ov_deq_calls
+                                    ov_deq_calls += 1
+                                    return orig_deq2(self_e, *a, **kw)  # type: ignore[arg-type]
+
+                                with patch.object(MmapLazyCompressedExperts, "_dequantize_proj_tensor", _spy_deq2):
+                                    p_ov_out = p_exp.forward(x_ov, idx_ov, w_ov)
+                                    e_ov_out = e_exp(x_ov, idx_ov, w_ov)
+                                    self.assertEqual(ov_deq_calls, 2)
+                                    self.assertEqual(float((p_ov_out.float() - e_ov_out.float()).abs().max().item()), 0.0)
+
+                                    p_exp.clear_overlays()
+                                    ov_deq_calls = 0
+                                    _ = p_exp.forward(x_ov, idx_ov, w_ov)
+                                    self.assertEqual(ov_deq_calls, 0)
+                    finally:
+                        fast_handle.unpatch()
+                        pinned_mdl._portia_lazy_shard_pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()

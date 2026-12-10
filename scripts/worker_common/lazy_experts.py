@@ -3,9 +3,9 @@
 
 Skips `49.1 GiB` eager BF16 expert expansion during `from_pretrained`, pins compressed expert slabs
 in visit-frequency order (`L06..L17` Core Loop -> non-loop `NVFP4` -> `MXFP8`) down to
-`PORTIA_PIN_VRAM_FLOOR_MB` (`4.5 GiB` default), runs zero-sync 1-pass Triton gather-dequantization on
-pinned layers, caches unpinned compressed CPU slabs for single-`index_select` host gathers, and streams
-wide-prefill misses in `16`-expert tiles without BF16 LRU thrash (`0.0` BF16 bit-drift).
+`PORTIA_PIN_VRAM_FLOOR_MB` (`4.5 GiB` default), runs zero-sync fused in-SRAM Triton `W4A16`/`W8A16` MoE
+kernels (and 1-pass Triton gather-dequantization) on pinned layers, caches unpinned compressed CPU slabs for
+single-`index_select` host gathers, and streams wide-prefill misses in `16`-expert tiles without BF16 LRU thrash.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from torch import nn
 from .inkling_loop_pass.triton_dequant import (
     can_use_triton_gather_dequant, triton_gather_dequant_mxfp8, triton_gather_dequant_nvfp4,
 )
+from .inkling_loop_pass.triton_fused_moe import try_triton_fused_pinned_moe_slice
 
 _LAZY_LOAD_LOCK = threading.Lock()
 E2M1_VALUES: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -530,10 +531,12 @@ class MmapLazyCompressedExperts(nn.Module):
         m = int(idx_1d.numel())
         if m == 0:
             return self._empty_proj(is_down=is_down, device=device)
-        if m > _DEQUANT_EXPERT_TILE:
+        use_triton = self.compression_format in ("nvfp4", "mxfp8") and can_use_triton_gather_dequant(device, self.target_dtype)
+        max_batch = max(_DEQUANT_EXPERT_TILE, self.num_experts, _BMM_TOKEN_CHUNK * 8) if use_triton else _DEQUANT_EXPERT_TILE
+        if m > max_batch:
             return torch.cat([
-                self._dequantize_proj_tensor(idx_1d[i : i + _DEQUANT_EXPERT_TILE], is_down=is_down, device=device, apply_overlays=apply_overlays)
-                for i in range(0, m, _DEQUANT_EXPERT_TILE)
+                self._dequantize_proj_tensor(idx_1d[i : i + max_batch], is_down=is_down, device=device, apply_overlays=apply_overlays)
+                for i in range(0, m, max_batch)
             ], dim=0)
         pinned_w = self._pinned_w2 if is_down else self._pinned_w13
         pinned_s = self._pinned_w2_scale if is_down else self._pinned_w13_scale
@@ -791,6 +794,9 @@ class MmapLazyCompressedExperts(nn.Module):
     def _forward_pinned_bmm_slice(
         self, x_slice: torch.Tensor, safe_idx_slice: torch.Tensor, valid_slice: torch.Tensor, w_slice: torch.Tensor, *, top_k: int, out_dtype: torch.dtype,
     ) -> torch.Tensor:
+        fused = try_triton_fused_pinned_moe_slice(self, x_slice, safe_idx_slice, valid_slice, w_slice, top_k=top_k, out_dtype=out_dtype)
+        if fused is not None:
+            return fused
         n_tok, d_model = int(x_slice.shape[0]), int(x_slice.shape[1])
         dev = x_slice.device
         gu_w = self._dequantize_proj_tensor(safe_idx_slice, is_down=False, device=dev)

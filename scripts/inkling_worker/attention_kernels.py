@@ -318,6 +318,8 @@ def _short_conv_step_raw(
     import torch
     import torch.nn.functional as F
 
+    if can_use_triton_fast_kernels(x_1tok.device) and not torch.compiler.is_compiling():
+        return triton_short_conv_1tok(x_1tok, conv_prev, conv_weight_2d, conv_bias)
     in_dtype = x_1tok.dtype
     x_f = x_1tok.float()
     c_dim = x_f.shape[-1]

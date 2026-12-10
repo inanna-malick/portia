@@ -11,6 +11,10 @@ from enum import Enum
 
 import torch
 
+from ...batched_decode_1tok import (
+    forward_batched_base_attn_and_post_conv_1tok,
+    forward_batched_post_mlp_conv_1tok,
+)
 from ...sidecar_banks import SidecarMoEWrapper
 from ...sidecar_banks.batched_gather import resolve_decode_batch_fusion
 from ..gpu_deflator import GpuVisit41DeflationStepper
@@ -476,6 +480,10 @@ class _BatchLoop:
                         [c.slot.cache for c in cursors],
                         eng.decode_kernels,
                     )
+                elif b_sz > 1 and hasattr(eng.decode_kernels, "_get_layer_pack"):
+                    out_cat = forward_batched_base_attn_and_post_conv_1tok(
+                        eng.decode_kernels, lyr, c_idx, q_in, k_in, v_in, pos_ids_per_slot, [c.slot.cache for c in cursors]
+                    )
                 else:
                     attn_parts = [
                         eng.decode_kernels.forward_layer_attn_and_post_conv_1tok(
@@ -517,6 +525,10 @@ class _BatchLoop:
                 return out_cat
 
             def _post_mlp_conv_batched(ctx: VisitCallContext, mlp_out: torch.Tensor) -> torch.Tensor:
+                if b_sz > 1 and hasattr(eng.decode_kernels, "_get_layer_pack"):
+                    return forward_batched_post_mlp_conv_1tok(
+                        eng.decode_kernels, ctx.decoder_layer, ctx.cache_layer_idx, mlp_out, [c.slot.cache for c in cursors]
+                    )
                 post_parts = [
                     eng.decode_kernels.forward_post_mlp_conv_1tok(
                         ctx.decoder_layer, mlp_out[b_i : b_i + 1], cursors[b_i].slot.cache, ctx.cache_layer_idx

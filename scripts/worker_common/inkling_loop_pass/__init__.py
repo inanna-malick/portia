@@ -89,6 +89,15 @@ from .triton_dequant import (
     triton_short_conv_1tok,
     triton_softcapped_swiglu,
 )
+from .triton_fused_moe import (
+    can_use_triton_fused_moe,
+    fused_mxfp8_down_proj,
+    fused_mxfp8_gate_up_swiglu,
+    fused_nvfp4_down_proj,
+    fused_nvfp4_gate_up_swiglu,
+    resolve_swiglu_softcaps,
+    try_triton_fused_pinned_moe_slice,
+)
 
 __all__ = [
     "AnchorKind",
@@ -112,9 +121,14 @@ __all__ = [
     "_BoundedSlidingLayer",
     "apply_1pass_clock4_exit_polarity",
     "can_use_triton_fast_kernels",
+    "can_use_triton_fused_moe",
     "can_use_triton_gather_dequant",
     "clamp_blas_threads_to_one",
     "execute_visit_subblocks",
+    "fused_mxfp8_down_proj",
+    "fused_mxfp8_gate_up_swiglu",
+    "fused_nvfp4_down_proj",
+    "fused_nvfp4_gate_up_swiglu",
     "inkling_experts_bmm_forward",
     "inkling_experts_grouped_mm_forward",
     "load_inkling_text_checkpoint",
@@ -123,6 +137,7 @@ __all__ = [
     "patch_inkling_fast_norms_and_gates",
     "prepare_sync_free_inkling_cache",
     "reconcile_inkling_cache_for_loop_passes",
+    "resolve_swiglu_softcaps",
     "run_48_visit_pass",
     "sync_unvisited_loop_pass_caches",
     "triton_dual_rms_norm_cat",
@@ -130,6 +145,7 @@ __all__ = [
     "triton_gather_dequant_nvfp4",
     "triton_message_gate_mix",
     "triton_softcapped_swiglu",
+    "try_triton_fused_pinned_moe_slice",
     "unwrap_inkling_text_backbone",
     "upgrade_inkling_cache_inplace",
     "verify_cuda_causal_conv1d",
